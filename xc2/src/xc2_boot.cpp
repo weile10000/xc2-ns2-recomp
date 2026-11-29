@@ -1245,6 +1245,257 @@ static bool is_leader_cycle_state_ready_301(bool log_reason) {
     return true;
 }
 
+static int g_suppress_tm_reset_frames = 0;
+
+static nxrt::GuestFn g_orig_tm_on_reset = nullptr;
+
+static void wrap_tm_on_reset_301(::Ctx* c) {
+    if (g_suppress_tm_reset_frames > 0) {
+        NXLOG_I("party", "suppressed TargetManager::onReset during live battle switch");
+        return;
+    }
+    if (g_orig_tm_on_reset) g_orig_tm_on_reset(c);
+}
+
+// Battle Special / Blade Combo HUD (UI window 0x3e) slot remapping:
+// f_71000993c0 computes btn_idx = table[player_slot * 3 + party_slot] (0=A, 1=ZL, 2=ZR)
+// for the button prompt icon, but passes party_slot (0, 1, 2) as msg+8 to UI window 0x3e
+// via f_71004f65c0 (0x101 show), f_71004f6670 (0x102 hide), f_71004f6700 (0x103 update).
+// Those helpers are direct static calls in lifted C++, whereas window 0x3e's message handler
+// f_71004f5570 (0x4f5570) is virtual (dispatched via call_indirect).
+// Widget 0 = Bottom (East face / A), Widget 1 = Left (ZL), Widget 2 = Right (ZR).
+// Remap msg+8 on 0x101/0x102/0x103 so the currently controlled Driver always owns the
+// Bottom (A) widget and the two AI allies always own Left (ZL) and Right (ZR).
+static nxrt::GuestFn g_orig_special_hud_on_msg_301 = nullptr;  // 0x4f5570
+static nxrt::GuestFn g_orig_blade_hud_binder_301 = nullptr;    // 0x3ab7b0
+static nxrt::GuestFn g_orig_blade_name_binder_301 = nullptr;   // 0x3b1580
+static bool g_raw_special_hud_call = false;
+
+static int get_battle_player_party_slot_301() {
+    if (!g_main_base) return 0;
+    const uint64_t bm_ptr_addr = g_main_base + 0xe65000ull + 3416ull;
+    const uint64_t pm_addr = g_main_base + 0xf26000ull + 2672ull;
+    if (!nxrt::mem::is_mapped(bm_ptr_addr, 8) || !nxrt::mem::is_mapped(pm_addr, 8)) return 0;
+    uint64_t bm_slot = 0, pm = 0;
+    std::memcpy(&bm_slot, reinterpret_cast<const void*>(bm_ptr_addr), 8);
+    std::memcpy(&pm, reinterpret_cast<const void*>(pm_addr), 8);
+    if (!bm_slot || !pm || !nxrt::mem::is_mapped(bm_slot, 8)) return 0;
+    uint64_t bm = 0;
+    std::memcpy(&bm, reinterpret_cast<const void*>(bm_slot), 8);
+    if (!bm || !nxrt::mem::is_mapped(bm + 16, 8) || !nxrt::mem::is_mapped(pm + 176, 8)) return 0;
+    uint64_t player_h = ~0ull;
+    std::memcpy(&player_h, reinterpret_cast<const void*>(bm + 16), 8);
+    if (player_h == ~0ull) return 0;
+    for (int s = 0; s < 3; ++s) {
+        uint64_t slot_h = ~0ull;
+        std::memcpy(&slot_h, reinterpret_cast<const void*>(pm + 16ull + static_cast<uint64_t>(s) * 80ull), 8);
+        if (slot_h == player_h) return s;
+    }
+    return 0;
+}
+
+static uint16_t remap_special_hud_slot_301(uint16_t party_slot) {
+    if (g_raw_special_hud_call || party_slot >= 3u) return party_slot;
+    static constexpr uint8_t kMap[3][3] = {
+        { 0, 1, 2 }, // player_slot 0 -> slot0=Bottom(0), slot1=Left(1),   slot2=Right(2)
+        { 1, 0, 2 }, // player_slot 1 -> slot0=Left(1),   slot1=Bottom(0), slot2=Right(2)
+        { 1, 2, 0 }, // player_slot 2 -> slot0=Left(1),   slot1=Right(2),  slot2=Bottom(0)
+    };
+    const int ps = get_battle_player_party_slot_301();
+    if (ps < 0 || ps >= 3) return party_slot;
+    return kMap[ps][party_slot];
+}
+
+static bool is_blade_ui_cache_invalid_301(uint32_t party_slot) {
+    if (!g_main_base || party_slot >= 3u) return false;
+    const uint64_t ptr_addr = g_main_base + 0x1071000ull + 240ull;
+    if (!nxrt::mem::is_mapped(ptr_addr, 8)) return false;
+    uint64_t tbl = 0;
+    std::memcpy(&tbl, reinterpret_cast<const void*>(ptr_addr), 8);
+    if (!tbl || !nxrt::mem::is_mapped(tbl + 20ull + static_cast<uint64_t>(party_slot) * 4ull, 4)) return false;
+    uint32_t val = 0;
+    std::memcpy(&val, reinterpret_cast<const void*>(tbl + 20ull + static_cast<uint64_t>(party_slot) * 4ull), 4);
+    return val == ~0u;
+}
+
+static void wrap_blade_hud_binder_301(::Ctx* c) {
+    uint64_t obj = 0;
+    bool patched_slot = false;
+    bool patched_flag = false;
+    uint8_t orig_flag = 0;
+    if (c && c->x[0] && nxrt::mem::is_mapped(c->x[0] + 8, 10)) {
+        obj = c->x[0];
+        uint32_t orig_slot = 0;
+        std::memcpy(&orig_slot, reinterpret_cast<const void*>(obj + 8), 4);
+        std::memcpy(&orig_flag, reinterpret_cast<const void*>(obj + 17), 1);
+        uint32_t target_slot = orig_slot;
+        if (orig_slot == 0u) {
+            const int ps = get_battle_player_party_slot_301();
+            if (ps > 0 && ps < 3) {
+                target_slot = static_cast<uint32_t>(ps);
+                std::memcpy(reinterpret_cast<void*>(obj + 8), &target_slot, 4);
+                patched_slot = true;
+            }
+        }
+        // When f_710031dcd0(target_slot) is -1 (cleared by f_710031dd00), f_710052b540 computes
+        // (-1 + blade_slot), hiding slot 0 and shifting the remaining Blades off the diamond.
+        // Temporarily clear flag bit 0 so f_710052b540 reads the live active Blade index instead.
+        if ((orig_flag & 1u) != 0 && is_blade_ui_cache_invalid_301(target_slot)) {
+            const uint8_t no_flag = static_cast<uint8_t>(orig_flag & ~1u);
+            std::memcpy(reinterpret_cast<void*>(obj + 17), &no_flag, 1);
+            patched_flag = true;
+        }
+    }
+    if (g_orig_blade_hud_binder_301) g_orig_blade_hud_binder_301(c);
+    if (patched_flag) {
+        std::memcpy(reinterpret_cast<void*>(obj + 17), &orig_flag, 1);
+    }
+    if (patched_slot) {
+        const uint32_t zero = 0u;
+        std::memcpy(reinterpret_cast<void*>(obj + 8), &zero, 4);
+    }
+}
+
+static void wrap_blade_name_binder_301(::Ctx* c) {
+    uint64_t obj = 0;
+    bool patched_slot = false;
+    bool patched_flag = false;
+    uint8_t orig_flag = 0;
+    if (c && c->x[0] && nxrt::mem::is_mapped(c->x[0] + 8, 9)) {
+        obj = c->x[0];
+        uint32_t orig_slot = 0;
+        std::memcpy(&orig_slot, reinterpret_cast<const void*>(obj + 8), 4);
+        std::memcpy(&orig_flag, reinterpret_cast<const void*>(obj + 16), 1);
+        uint32_t target_slot = orig_slot;
+        if (orig_slot == 0u) {
+            const int ps = get_battle_player_party_slot_301();
+            if (ps > 0 && ps < 3) {
+                target_slot = static_cast<uint32_t>(ps);
+                std::memcpy(reinterpret_cast<void*>(obj + 8), &target_slot, 4);
+                patched_slot = true;
+            }
+        }
+        if ((orig_flag & 1u) != 0 && is_blade_ui_cache_invalid_301(target_slot)) {
+            const uint8_t no_flag = static_cast<uint8_t>(orig_flag & ~1u);
+            std::memcpy(reinterpret_cast<void*>(obj + 16), &no_flag, 1);
+            patched_flag = true;
+        }
+    }
+    if (g_orig_blade_name_binder_301) g_orig_blade_name_binder_301(c);
+    if (patched_flag) {
+        std::memcpy(reinterpret_cast<void*>(obj + 16), &orig_flag, 1);
+    }
+    if (patched_slot) {
+        const uint32_t zero = 0u;
+        std::memcpy(reinterpret_cast<void*>(obj + 8), &zero, 4);
+    }
+}
+
+static void wrap_special_hud_on_msg_301(::Ctx* c) {
+    uint64_t msg_addr = 0;
+    uint16_t orig_slot = 0;
+    bool patched = false;
+    if (c && c->x[1] && nxrt::mem::is_mapped(c->x[1], 10)) {
+        msg_addr = c->x[1];
+        uint16_t msg_id = 0;
+        std::memcpy(&msg_id, reinterpret_cast<const void*>(msg_addr + 0), 2);
+        if (msg_id == 0x101u || msg_id == 0x102u || msg_id == 0x103u) {
+            std::memcpy(&orig_slot, reinterpret_cast<const void*>(msg_addr + 8), 2);
+            const uint16_t new_slot = remap_special_hud_slot_301(orig_slot);
+            if (new_slot != orig_slot) {
+                std::memcpy(reinterpret_cast<void*>(msg_addr + 8), &new_slot, 2);
+                patched = true;
+            }
+        }
+    }
+    if (g_orig_special_hud_on_msg_301) g_orig_special_hud_on_msg_301(c);
+    if (patched) {
+        std::memcpy(reinterpret_cast<void*>(msg_addr + 8), &orig_slot, 2);
+    }
+}
+
+static void refresh_special_hud_on_switch_301(::Ctx* c, uint64_t scratch_buf) {
+    if (!c || !g_main_base) return;
+    const int ps = get_battle_player_party_slot_301();
+    // Rebind the 3 Driver face portraits (IMG_combo_req2_face@01..03) on UI window 0x3e
+    // so Widget 0 (Bottom/A) shows the active Driver, Widget 1 (Left/ZL) shows AI Ally 1,
+    // and Widget 2 (Right/ZR) shows AI Ally 2.
+    static constexpr uint8_t kWidgetToParty[3][3] = {
+        { 0, 1, 2 }, // ps=0 -> @01=slot0, @02=slot1, @03=slot2
+        { 1, 0, 2 }, // ps=1 -> @01=slot1, @02=slot0, @03=slot2
+        { 2, 0, 1 }, // ps=2 -> @01=slot2, @02=slot0, @03=slot1
+    };
+    if (ps >= 0 && ps < 3 && scratch_buf && nxrt::mem::is_mapped(scratch_buf, 0x80)) {
+        c->x[0] = 0x3eu;
+        nxrt::dispatch_call(c, g_main_base + 0x3e1300ull);  // getUiWindowId(0x3e)
+        const uint32_t win_id = static_cast<uint32_t>(c->x[0]);
+        if (win_id != 0u && win_id != ~0u) {
+            static const char* const kFaceNames[3] = {
+                "IMG_combo_req2_face@01",
+                "IMG_combo_req2_face@02",
+                "IMG_combo_req2_face@03",
+            };
+            const uint64_t handle_buf = scratch_buf;
+            const uint64_t name_buf = scratch_buf + 0x40ull;
+            for (int w = 0; w < 3; ++w) {
+                std::memcpy(reinterpret_cast<void*>(name_buf), kFaceNames[w], 23);
+                std::memset(reinterpret_cast<void*>(handle_buf), 0, 0x30);
+                c->x[0] = handle_buf;
+                c->x[1] = win_id;
+                c->x[2] = name_buf;
+                nxrt::dispatch_call(c, g_main_base + 0x789200ull);  // openUiObjectByName
+                uint64_t obj_ptr = 0;
+                uint32_t obj_id = 0;
+                std::memcpy(&obj_ptr, reinterpret_cast<const void*>(handle_buf + 8), 8);
+                std::memcpy(&obj_id, reinterpret_cast<const void*>(handle_buf + 16), 4);
+                if (obj_ptr != 0 && obj_id != 0u) {
+                    c->x[0] = obj_id;
+                    c->x[1] = 0x28u;
+                    c->x[2] = kWidgetToParty[ps][w];
+                    c->x[3] = 0u;
+                    nxrt::dispatch_call(c, g_main_base + 0x3a9f90ull);  // bindPartyDriverPortrait
+                }
+                c->x[0] = handle_buf;
+                nxrt::dispatch_call(c, g_main_base + 0x7892a0ull);  // closeUiObjectHandle
+            }
+        }
+    }
+    // Clear BattleComboManager's per-slot cached Special UI state so f_71000993c0
+    // immediately re-emits show/update for ready Specials (and hide for unready ones)
+    // at their new widget positions without a competing manual hide animation.
+    const uint64_t cm_ptr_addr = g_main_base + 0xe65000ull + 3544ull;
+    if (!nxrt::mem::is_mapped(cm_ptr_addr, 8)) return;
+    uint64_t cm_slot = 0;
+    std::memcpy(&cm_slot, reinterpret_cast<const void*>(cm_ptr_addr), 8);
+    if (!cm_slot || !nxrt::mem::is_mapped(cm_slot, 8)) return;
+    uint64_t cm = 0;
+    std::memcpy(&cm, reinterpret_cast<const void*>(cm_slot), 8);
+    if (!cm) return;
+    for (uint64_t s = 0; s < 3ull; ++s) {
+        const uint64_t slot_ptr = cm + 0x14108ull + s * 0x148ull;
+        if (!nxrt::mem::is_mapped(slot_ptr + 322ull, 6)) continue;
+        const uint16_t zero16 = 0u;
+        std::memcpy(reinterpret_cast<void*>(slot_ptr + 322ull), &zero16, 2);
+        uint16_t fl = 0;
+        std::memcpy(&fl, reinterpret_cast<const void*>(slot_ptr + 325ull), 2);
+        fl &= static_cast<uint16_t>(~0x0030u);
+        std::memcpy(reinterpret_cast<void*>(slot_ptr + 325ull), &fl, 2);
+    }
+}
+
+static uint64_t read_actor_target_handle_301(uint64_t actor) {
+    if (!actor || !nxrt::mem::is_mapped(actor + 104, 8)) return ~0ull;
+    uint64_t comp = 0;
+    std::memcpy(&comp, reinterpret_cast<const void*>(actor + 104), 8);
+    if (!comp || !nxrt::mem::is_mapped(comp + 24, 8)) return ~0ull;
+    uint64_t tgt_ptr = 0;
+    std::memcpy(&tgt_ptr, reinterpret_cast<const void*>(comp + 24), 8);
+    if (!tgt_ptr || !nxrt::mem::is_mapped(tgt_ptr, 8)) return ~0ull;
+    uint64_t tgt = ~0ull;
+    std::memcpy(&tgt, reinterpret_cast<const void*>(tgt_ptr), 8);
+    return tgt;
+}
+
 static void try_cycle_leader_301(::Ctx* c, int mode) {
     if (!c || !g_main_base) return;
     if (!is_leader_cycle_state_ready_301(true)) return;
@@ -1276,14 +1527,377 @@ static void try_cycle_leader_301(::Ctx* c, int mode) {
         return;
     }
 
-    // Blade cycling (modes 2 & 4) is field-only; Driver cycling (modes 1 & 3) is allowed in combat too.
+    // Blade cycling (modes 2 & 4) is field-only; Driver cycling (modes 1 & 3) uses live handoff in combat.
     const bool is_blade_mode = (mode == 2 || mode == 4);
     nxrt::dispatch_call(c, g_main_base + 0x012fe0ull);  // getBattlePcNum()
     const uint32_t battle_pc_num = static_cast<uint32_t>(c->x[0]);
-    if (is_blade_mode && battle_pc_num != 0) {
-        NXLOG_I("party", "blade cycle skipped: currently in battle");
+    if (battle_pc_num != 0) {
+        if (is_blade_mode) {
+            NXLOG_I("party", "blade cycle skipped: currently in battle");
+            *c = saved;
+            return;
+        }
+
+        // In-battle live Driver handoff: rotate controlOrder (+2 in save_data+0xe9884) among alive active
+        // Drivers without tearing down the party or ending the battle.
+        // 1. Block during Chain Attack / Special override (same check as BattleManager::update 0x7100006b38).
+        const uint64_t chain_slot_ptr = g_main_base + 0xe65000ull + 3576ull;
+        if (nxrt::mem::is_mapped(chain_slot_ptr, 8)) {
+            uint64_t chain_slot = 0;
+            std::memcpy(&chain_slot, reinterpret_cast<const void*>(chain_slot_ptr), 8);
+            if (chain_slot && nxrt::mem::is_mapped(chain_slot, 8)) {
+                uint64_t chain_mgr = 0;
+                std::memcpy(&chain_mgr, reinterpret_cast<const void*>(chain_slot), 8);
+                if (chain_mgr) {
+                    c->x[0] = chain_mgr;
+                    c->x[1] = 0u;
+                    nxrt::dispatch_call(c, g_main_base + 0x024fa0ull);  // isChainOrSpecialOverride(0)
+                    if ((c->x[0] & 1ull) != 0) {
+                        NXLOG_I("party", "battle driver cycle skipped: chain/special override active");
+                        *c = saved;
+                        return;
+                    }
+                }
+            }
+        }
+
+        // 2. Get current controlled actor handle.
+        nxrt::dispatch_call(c, g_main_base + 0x305d30ull);  // getControlActor()
+        const uint64_t cur_handle = c->x[0];
+        if (cur_handle == ~0ull) {
+            NXLOG_I("party", "battle driver cycle skipped: no controlled actor handle");
+            *c = saved;
+            return;
+        }
+
+        // 3. Resolve BattleActorList for alive/KO checks on candidate Drivers.
+        uint64_t btl_actor_list = 0;
+        const uint64_t btl_list_slot_ptr = g_main_base + 0xe65000ull + 3536ull;
+        if (nxrt::mem::is_mapped(btl_list_slot_ptr, 8)) {
+            uint64_t btl_list_slot = 0;
+            std::memcpy(&btl_list_slot, reinterpret_cast<const void*>(btl_list_slot_ptr), 8);
+            if (btl_list_slot && nxrt::mem::is_mapped(btl_list_slot, 8)) {
+                std::memcpy(&btl_actor_list, reinterpret_cast<const void*>(btl_list_slot), 8);
+            }
+        }
+
+        // 4. Inspect save_data party slots 0..2 via f_7100298f10(slot, 0) and check alive status.
+        uint64_t entry_addr[3] = {};
+        uint64_t slot_handle[3] = {~0ull, ~0ull, ~0ull};
+        uint16_t drv_id[3] = {};
+        uint16_t ctrl_ord[3] = {};
+        uint16_t blade_ord[3] = {};
+        bool alive[3] = {};
+        int active = 0;
+        int cur_slot = -1;
+        for (int s = 0; s < 3; ++s) {
+            c->x[0] = static_cast<uint64_t>(s);
+            c->x[1] = 0u;
+            nxrt::dispatch_call(c, g_main_base + 0x298f10ull);  // getPartySlotInfo(s, 0)
+            entry_addr[s] = c->x[0];
+            if (!entry_addr[s] || !nxrt::mem::is_mapped(entry_addr[s], 6)) break;
+            std::memcpy(&drv_id[s], reinterpret_cast<const void*>(entry_addr[s] + 0), 2);
+            std::memcpy(&ctrl_ord[s], reinterpret_cast<const void*>(entry_addr[s] + 2), 2);
+            std::memcpy(&blade_ord[s], reinterpret_cast<const void*>(entry_addr[s] + 4), 2);
+            if (drv_id[s] == 0) break;
+            active = s + 1;
+            if (ctrl_ord[s] == 1u || blade_ord[s] == 1u) cur_slot = s;
+
+            c->x[0] = static_cast<uint64_t>(s);
+            c->x[1] = 0u;
+            nxrt::dispatch_call(c, g_main_base + 0x316440ull);  // getPartySlotHandle(s, 0)
+            const uint64_t h = c->x[0];
+            slot_handle[s] = h;
+            if (h != ~0ull && btl_actor_list) {
+                c->x[0] = btl_actor_list;
+                c->x[1] = h;
+                nxrt::dispatch_call(c, g_main_base + 0x07b280ull);  // findBattleActor(list, handle)
+                const uint64_t ba = c->x[0];
+                if (ba) {
+                    c->x[0] = ba;
+                    nxrt::dispatch_call(c, g_main_base + 0x02ab50ull);  // isInBattle
+                    const bool in_btl = (c->x[0] & 1ull) != 0;
+                    c->x[0] = ba;
+                    c->x[1] = 0u;
+                    nxrt::dispatch_call(c, g_main_base + 0x02cd80ull);  // isDead/KO
+                    const bool is_dead = (c->x[0] & 1ull) != 0;
+                    c->x[0] = ba;
+                    nxrt::dispatch_call(c, g_main_base + 0x02f8d0ull);  // isHidden/inactive
+                    const bool is_hidden = (c->x[0] & 1ull) != 0;
+                    alive[s] = in_btl && !is_dead && !is_hidden;
+                }
+            }
+        }
+        if (active < 2) {
+            NXLOG_I("party", "battle driver cycle skipped: only %d active driver(s)", active);
+            *c = saved;
+            return;
+        }
+        if (cur_slot < 0 || cur_slot >= active) cur_slot = 0;
+
+        const int dir = (mode == 1) ? 1 : (active - 1);
+        int next_slot = -1;
+        for (int step = 1; step < active; ++step) {
+            const int cand = (cur_slot + step * dir) % active;
+            if (alive[cand]) {
+                next_slot = cand;
+                break;
+            }
+        }
+        if (next_slot < 0) {
+            NXLOG_I("party", "battle driver cycle skipped: no other alive driver (cur_slot=%d alive=[%d,%d,%d])",
+                    cur_slot, alive[0] ? 1 : 0, alive[1] ? 1 : 0, alive[2] ? 1 : 0);
+            *c = saved;
+            return;
+        }
+
+        // Capture current battle target handle before swapping anything so we can hand it off cleanly
+        // to the new leader's actorComp->targetPtr, BattleActor, BattleManager, and battle camera.
+        const uint64_t old_h = slot_handle[cur_slot];
+        const uint64_t new_h = slot_handle[next_slot];
+        uint64_t btl_mgr = 0;
+        const uint64_t btl_mgr_slot_ptr = g_main_base + 0xe65000ull + 3416ull;
+        if (nxrt::mem::is_mapped(btl_mgr_slot_ptr, 8)) {
+            uint64_t btl_mgr_slot = 0;
+            std::memcpy(&btl_mgr_slot, reinterpret_cast<const void*>(btl_mgr_slot_ptr), 8);
+            if (btl_mgr_slot && nxrt::mem::is_mapped(btl_mgr_slot, 8)) {
+                std::memcpy(&btl_mgr, reinterpret_cast<const void*>(btl_mgr_slot), 8);
+            }
+        }
+        uint64_t old_actor = 0, new_actor = 0;
+        uint64_t old_behav = 0, new_behav = 0;
+        if (old_h != ~0ull) {
+            c->x[0] = old_h;
+            nxrt::dispatch_call(c, g_main_base + 0x6335f0ull);
+            old_actor = c->x[0];
+            if (old_actor && nxrt::mem::is_mapped(old_actor + 112, 8))
+                std::memcpy(&old_behav, reinterpret_cast<const void*>(old_actor + 112), 8);
+        }
+        if (new_h != ~0ull) {
+            c->x[0] = new_h;
+            nxrt::dispatch_call(c, g_main_base + 0x6335f0ull);
+            new_actor = c->x[0];
+            if (new_actor && nxrt::mem::is_mapped(new_actor + 112, 8))
+                std::memcpy(&new_behav, reinterpret_cast<const void*>(new_actor + 112), 8);
+        }
+        uint64_t old_ba = 0, new_ba = 0;
+        if (btl_actor_list && old_h != ~0ull) {
+            c->x[0] = btl_actor_list;
+            c->x[1] = old_h;
+            nxrt::dispatch_call(c, g_main_base + 0x07b280ull);
+            old_ba = c->x[0];
+        }
+        if (btl_actor_list && new_h != ~0ull) {
+            c->x[0] = btl_actor_list;
+            c->x[1] = new_h;
+            nxrt::dispatch_call(c, g_main_base + 0x07b280ull);
+            new_ba = c->x[0];
+        }
+        const uint64_t old_act_tgt = read_actor_target_handle_301(old_actor);
+        const uint64_t new_act_tgt_before = read_actor_target_handle_301(new_actor);
+        uint64_t old_ba_tgt = ~0ull, bm_tgt = ~0ull;
+        if (old_ba && nxrt::mem::is_mapped(old_ba + 288, 8))
+            std::memcpy(&old_ba_tgt, reinterpret_cast<const void*>(old_ba + 288), 8);
+        if (btl_mgr && nxrt::mem::is_mapped(btl_mgr + 24, 8))
+            std::memcpy(&bm_tgt, reinterpret_cast<const void*>(btl_mgr + 24), 8);
+        uint64_t live_tgt = old_act_tgt;
+        if (live_tgt == ~0ull) live_tgt = old_ba_tgt;
+        if (live_tgt == ~0ull) live_tgt = bm_tgt;
+
+        // Reassign driver/blade order pairs (+2, +4):
+        //   next_slot  -> (1, 2)  (Player Driver = 1, Player Blade = 2)
+        //   next+1     -> (3, 4)  (Ally 1 Driver = 3, Ally 1 Blade = 4)
+        //   next+2     -> (5, 6)  (Ally 2 Driver = 5, Ally 2 Blade = 6)
+        // Preserving (odd, even) pairs matches f_710031aec0 so Blades keep valid order indices.
+        for (int step = 0; step < active; ++step) {
+            const int s = (next_slot + step) % active;
+            const uint16_t d_ord = static_cast<uint16_t>(step * 2 + 1);
+            const uint16_t b_ord = static_cast<uint16_t>(step * 2 + 2);
+            std::memcpy(reinterpret_cast<void*>(entry_addr[s] + 2), &d_ord, 2);
+            std::memcpy(reinterpret_cast<void*>(entry_addr[s] + 4), &b_ord, 2);
+        }
+
+        // Refresh BattleManager's playerHandle (+8, +16) immediately via f_7100007330(battleMgr),
+        // and invalidate the cached isPlayer bits (0x300 at BattleActor + 3838) on all active
+        // party Drivers and Blades so every inlined BattleActor::isPlayer() re-evaluates immediately.
+        if (btl_mgr) {
+            c->x[0] = btl_mgr;
+            nxrt::dispatch_call(c, g_main_base + 0x007330ull);  // updatePlayerHandle(battleMgr)
+        }
+        int cleared_ba = 0;
+        if (btl_actor_list) {
+            for (int s = 0; s < active; ++s) {
+                for (uint32_t kind = 0; kind < 2; ++kind) {
+                    c->x[0] = static_cast<uint64_t>(s);
+                    c->x[1] = kind;
+                    nxrt::dispatch_call(c, g_main_base + 0x316440ull);  // getPartySlotHandle(s, kind)
+                    const uint64_t h = c->x[0];
+                    if (h == ~0ull) continue;
+                    c->x[0] = btl_actor_list;
+                    c->x[1] = h;
+                    nxrt::dispatch_call(c, g_main_base + 0x07b280ull);  // findBattleActor(list, h)
+                    const uint64_t ba = c->x[0];
+                    if (ba && nxrt::mem::is_mapped(ba + 3838, 8)) {
+                        uint64_t ba_flags = 0;
+                        std::memcpy(&ba_flags, reinterpret_cast<const void*>(ba + 3838), 8);
+                        ba_flags &= ~0x300ull;
+                        std::memcpy(reinterpret_cast<void*>(ba + 3838), &ba_flags, 8);
+                        ++cleared_ba;
+                    }
+                }
+            }
+        }
+
+        // Transfer live player-control slot and swap PlayerCtrl <-> AICtrl (actor + 112 -> +128)
+        // between old and new Driver actors.
+        int32_t ctrl_idx_old = -1;
+        int32_t ctrl_idx_new = -1;
+        uint64_t old_ctrl_vt = 0;
+        uint64_t new_ctrl_vt = 0;
+        bool swapped_ctrl_comp = false;
+        const uint64_t ctrl_mgr_slot = g_main_base + 0x1070000ull + 4048ull;
+        if (old_h != ~0ull && new_h != ~0ull && nxrt::mem::is_mapped(ctrl_mgr_slot, 8)) {
+            // Swap behavComp->ctrlComp (actor + 112 -> +128) so the new leader gets PlayerCtrl
+            // and the old leader gets AICtrl (never running Follower BT on ctrl_mgr slot 0).
+            if (old_behav && new_behav &&
+                nxrt::mem::is_mapped(old_behav + 128, 8) && nxrt::mem::is_mapped(new_behav + 128, 8)) {
+                uint64_t old_ctrl = 0, new_ctrl = 0;
+                std::memcpy(&old_ctrl, reinterpret_cast<const void*>(old_behav + 128), 8);
+                std::memcpy(&new_ctrl, reinterpret_cast<const void*>(new_behav + 128), 8);
+                if (old_ctrl && new_ctrl && old_ctrl != new_ctrl) {
+                    if (nxrt::mem::is_mapped(old_ctrl, 8))
+                        std::memcpy(&old_ctrl_vt, reinterpret_cast<const void*>(old_ctrl), 8);
+                    if (nxrt::mem::is_mapped(new_ctrl, 8))
+                        std::memcpy(&new_ctrl_vt, reinterpret_cast<const void*>(new_ctrl), 8);
+                    std::memcpy(reinterpret_cast<void*>(old_behav + 128), &new_ctrl, 8);
+                    std::memcpy(reinterpret_cast<void*>(new_behav + 128), &old_ctrl, 8);
+                    swapped_ctrl_comp = true;
+                }
+            }
+
+            uint64_t ctrl_mgr = 0;
+            std::memcpy(&ctrl_mgr, reinterpret_cast<const void*>(ctrl_mgr_slot), 8);
+            if (ctrl_mgr) {
+                c->x[0] = ctrl_mgr;
+                c->x[1] = old_h;
+                nxrt::dispatch_call(c, g_main_base + 0x31ff20ull);  // findControlSlot(ctrl_mgr, old_h)
+                ctrl_idx_old = static_cast<int32_t>(static_cast<uint32_t>(c->x[0]));
+
+                c->x[0] = ctrl_mgr;
+                c->x[1] = new_h;
+                nxrt::dispatch_call(c, g_main_base + 0x31ff20ull);  // findControlSlot(ctrl_mgr, new_h)
+                ctrl_idx_new = static_cast<int32_t>(static_cast<uint32_t>(c->x[0]));
+
+                if (ctrl_idx_old >= 0 && ctrl_idx_new >= 0 && ctrl_idx_old != ctrl_idx_new) {
+                    c->x[0] = ctrl_mgr;
+                    c->x[1] = static_cast<uint32_t>(ctrl_idx_old);
+                    c->x[2] = static_cast<uint32_t>(ctrl_idx_new);
+                    nxrt::dispatch_call(c, g_main_base + 0x31ffe0ull);  // swapControlSlots + send event 0x0100001d
+                }
+            }
+            c->x[0] = old_h;
+            nxrt::dispatch_call(c, g_main_base + 0x6374e0ull);  // updateActorControllerSlot(old_h)
+            c->x[0] = new_h;
+            nxrt::dispatch_call(c, g_main_base + 0x6374e0ull);  // updateActorControllerSlot(new_h)
+
+            // Update ActorComponent isPlayer flag (bit 10 = 0x400 at actorComp+272) and movement
+            // parameter tables via f_71005f47a0(actorComp, isPlayer). Without bit 10 set on the
+            // new player, f_71005e0890 treats the incoming Driver as AI and wipes targetHandle to ~0ULL.
+            if (old_actor && nxrt::mem::is_mapped(old_actor + 104, 8)) {
+                uint64_t old_comp = 0;
+                std::memcpy(&old_comp, reinterpret_cast<const void*>(old_actor + 104), 8);
+                if (old_comp) {
+                    c->x[0] = old_comp;
+                    c->x[1] = 0u;
+                    nxrt::dispatch_call(c, g_main_base + 0x5f47a0ull);
+                }
+            }
+            if (new_actor && nxrt::mem::is_mapped(new_actor + 104, 8)) {
+                uint64_t new_comp = 0;
+                std::memcpy(&new_comp, reinterpret_cast<const void*>(new_actor + 104), 8);
+                if (new_comp) {
+                    c->x[0] = new_comp;
+                    c->x[1] = 1u;
+                    nxrt::dispatch_call(c, g_main_base + 0x5f47a0ull);
+                }
+            }
+
+            nxrt::dispatch_call(c, g_main_base + 0x3964a0ull);  // notifyListeners()
+
+            // Ensure TargetManager switches its cached playerHandle (+168) and target sensors (+152/+160)
+            // to new_h before we restore live_tgt.
+            const uint64_t tm_slot_ptr = g_main_base + 0xe9a000ull + 568ull;
+            if (nxrt::mem::is_mapped(tm_slot_ptr, 8)) {
+                uint64_t tm = 0;
+                std::memcpy(&tm, reinterpret_cast<const void*>(tm_slot_ptr), 8);
+                if (tm && nxrt::mem::is_mapped(tm + 168, 8)) {
+                    uint64_t tm_pl = ~0ull;
+                    std::memcpy(&tm_pl, reinterpret_cast<const void*>(tm + 168), 8);
+                    if (tm_pl != new_h) {
+                        c->x[0] = tm;
+                        nxrt::dispatch_call(c, g_main_base + 0x3381b0ull);  // TargetManager::onChangePlayer
+                    }
+                }
+            }
+        }
+
+        // Preserve enemy target lock across the handoff: BattleActor::updateTarget reads the new
+        // player's actorComp->targetPtr (+24) and propagates it to BattleManager (+24) and all allies.
+        if (live_tgt != ~0ull) {
+            if (old_behav) {
+                c->x[0] = old_behav;
+                c->x[1] = live_tgt;
+                nxrt::dispatch_call(c, g_main_base + 0x5f5f30ull);  // restore old_behav targetHandle
+            }
+            if (new_behav) {
+                c->x[0] = new_behav;
+                c->x[1] = live_tgt;
+                nxrt::dispatch_call(c, g_main_base + 0x5f5f30ull);  // setTargetHandle(new_behav, live_tgt)
+            }
+            if (new_ba && nxrt::mem::is_mapped(new_ba + 288, 24)) {
+                std::memcpy(reinterpret_cast<void*>(new_ba + 288), &live_tgt, 8);
+                std::memcpy(reinterpret_cast<void*>(new_ba + 304), &live_tgt, 8);
+            }
+            if (btl_mgr && nxrt::mem::is_mapped(btl_mgr + 24, 8)) {
+                std::memcpy(reinterpret_cast<void*>(btl_mgr + 24), &live_tgt, 8);
+            }
+            c->x[0] = live_tgt;
+            nxrt::dispatch_call(c, g_main_base + 0x31e900ull);  // setBattleCameraTarget(live_tgt)
+        }
+        // Suppress TargetManager::onReset (f_7100338170) for 2 frames while PartyManager::update
+        // broadcasts f_7100396ec0(new_h) to other listeners, so TargetManager keeps the live lock-on
+        // instead of clearing tm->tg to ~0ULL and triggering StateBattlePutAwayWeapon (st=3).
+        g_suppress_tm_reset_frames = 2;
+        refresh_special_hud_on_switch_301(c, req);
+
+        NXLOG_I("party", "battle live switch (%s): slot %d (drv=%u, ctrl=%d, vt=0x%llx) -> slot %d (drv=%u, ctrl=%d, vt=0x%llx) [swap=%d clr=%d tgt=0x%llx (oldA=0x%llx newA=0x%llx oldBA=0x%llx bm=0x%llx) ord=%u/%u,%u/%u,%u/%u alive=%d,%d,%d]",
+                mode == 1 ? "next" : "prev", cur_slot, drv_id[cur_slot], ctrl_idx_old,
+                static_cast<unsigned long long>(old_ctrl_vt),
+                next_slot, drv_id[next_slot], ctrl_idx_new,
+                static_cast<unsigned long long>(new_ctrl_vt),
+                swapped_ctrl_comp ? 1 : 0, cleared_ba,
+                static_cast<unsigned long long>(live_tgt),
+                static_cast<unsigned long long>(old_act_tgt),
+                static_cast<unsigned long long>(new_act_tgt_before),
+                static_cast<unsigned long long>(old_ba_tgt),
+                static_cast<unsigned long long>(bm_tgt),
+                ctrl_ord[0], blade_ord[0], ctrl_ord[1], blade_ord[1], ctrl_ord[2], blade_ord[2],
+                alive[0] ? 1 : 0, alive[1] ? 1 : 0, alive[2] ? 1 : 0);
         *c = saved;
         return;
+    }
+
+    // Field mode: check which active slot currently has controlOrder == 1 (may be 1 or 2 after a battle switch).
+    int field_ctrl_slot = 0;
+    for (int s = 0; s < 3; ++s) {
+        c->x[0] = static_cast<uint64_t>(s);
+        c->x[1] = 0u;
+        nxrt::dispatch_call(c, g_main_base + 0x298f10ull);
+        if (c->x[0] && nxrt::mem::is_mapped(c->x[0], 6)) {
+            uint16_t ord = 0;
+            std::memcpy(&ord, reinterpret_cast<const void*>(c->x[0] + 2), 2);
+            if (ord == 1u) { field_ctrl_slot = s; break; }
+        }
     }
 
     // Initialize and snapshot the current party into req.
@@ -1294,6 +1908,26 @@ static void try_cycle_leader_301(::Ctx* c, int mode) {
     nxrt::dispatch_call(c, g_main_base + 0x319500ull);  // PartyChangeRequest::fillFromCurrentParty
 
     auto* slots = reinterpret_cast<uint8_t*>(req);
+
+    // If a battle switch left controlOrder == 1 on slot 1 or 2, rotate slots[0..active-1] so the
+    // currently controlled Driver is at index 0 before applying the field Driver or Blade cycle.
+    if (field_ctrl_slot > 0) {
+        int active_tmp = 0;
+        for (int i = 0; i < 3; ++i) {
+            uint32_t id = 0;
+            std::memcpy(&id, slots + i * 20, sizeof(uint32_t));
+            if (id != 0) ++active_tmp;
+            else break;
+        }
+        if (field_ctrl_slot < active_tmp) {
+            uint8_t rotated[60];
+            for (int i = 0; i < active_tmp; ++i) {
+                const int src = (field_ctrl_slot + i) % active_tmp;
+                std::memcpy(rotated + i * 20, slots + src * 20, 20);
+            }
+            std::memcpy(slots, rotated, static_cast<size_t>(active_tmp) * 20);
+        }
+    }
 
     if (mode == 1 || mode == 3) {
         // Driver cycle: count active drivers in slots 0..2 and rotate left (next, mode 1) or right (prev, mode 3).
@@ -1444,6 +2078,7 @@ static void try_cycle_leader_301(::Ctx* c, int mode) {
 static void wrap_game_applet_update_301(::Ctx* c) {
     g_leader_chord_ready.store(is_leader_cycle_state_ready_301(false), std::memory_order_relaxed);
     if (c) {
+        if (g_suppress_tm_reset_frames > 0) --g_suppress_tm_reset_frames;
         const int req_mode = g_cycle_leader_req.exchange(0, std::memory_order_acq_rel);
         if (req_mode != 0) try_cycle_leader_301(c, req_mode);
     }
@@ -1451,6 +2086,30 @@ static void wrap_game_applet_update_301(::Ctx* c) {
 }
 
 static void arm_leader_cycle_301(uint64_t main_base) {
+    g_orig_tm_on_reset = nxrt::fn_lookup(main_base + 0x338170ull);
+    if (g_orig_tm_on_reset) nxrt::fn_register(main_base + 0x338170ull, wrap_tm_on_reset_301);
+
+    g_orig_special_hud_on_msg_301 = nxrt::fn_lookup(main_base + 0x4f5570ull);
+    if (g_orig_special_hud_on_msg_301) {
+        nxrt::fn_register(main_base + 0x4f5570ull, wrap_special_hud_on_msg_301);
+        NXLOG_I("party", "special HUD onMessage hook armed (0x%llx)",
+                static_cast<unsigned long long>(main_base + 0x4f5570ull));
+    } else {
+        NXLOG_W("party", "special HUD onMessage 0x%llx NOT found in dispatch table",
+                static_cast<unsigned long long>(main_base + 0x4f5570ull));
+    }
+
+    g_orig_blade_hud_binder_301 = nxrt::fn_lookup(main_base + 0x3ab7b0ull);
+    if (g_orig_blade_hud_binder_301) {
+        nxrt::fn_register(main_base + 0x3ab7b0ull, wrap_blade_hud_binder_301);
+        NXLOG_I("party", "blade HUD binder armed (0x%llx)", static_cast<unsigned long long>(main_base + 0x3ab7b0ull));
+    }
+    g_orig_blade_name_binder_301 = nxrt::fn_lookup(main_base + 0x3b1580ull);
+    if (g_orig_blade_name_binder_301) {
+        nxrt::fn_register(main_base + 0x3b1580ull, wrap_blade_name_binder_301);
+        NXLOG_I("party", "blade name binder armed (0x%llx)", static_cast<unsigned long long>(main_base + 0x3b1580ull));
+    }
+
     g_orig_game_applet_update = nxrt::fn_lookup(main_base + 0x149250ull);
     if (g_orig_game_applet_update) {
         nxrt::fn_register(main_base + 0x149250ull, wrap_game_applet_update_301);
