@@ -278,6 +278,7 @@ constexpr uint64_t kMainBase = 0x7100000000ull;
 // Module bases, filled from the table the exe hands over. File scope because the hook callbacks below are plain
 // function pointers and cannot capture anything.
 static uint64_t g_main_base = 0, g_sdk_base = 0, g_rtld_base = 0;
+static std::atomic<int> g_cycle_leader_req{0};
 
 // The module table: the exe owns it (it links the lifted libraries) and the DLL is handed it, so a small range
 // wrapper lets the loop below read the same in both builds.
@@ -551,6 +552,14 @@ void LiveInput::live(nxrt::hid::InputSnapshot &out) {
             const bool f8 = down(VK_F8) || tapped(VK_F8);
             if (f8 && !f8_was_down) xc2::voice::toggle_mock_combat_mode();
             f8_was_down = f8;
+        } else {
+            static bool f6_leader_was_down = false;
+            const bool f6 = down(VK_F6) || tapped(VK_F6);
+            if (f6 && !f6_leader_was_down) {
+                g_cycle_leader_req.store(1, std::memory_order_release);
+                NXLOG_I("party", "F6: cycle leading driver requested");
+            }
+            f6_leader_was_down = f6;
         }
         if (shot_raw) {
             if (f12_left > 0 && shot_raw_have) {
@@ -1127,6 +1136,144 @@ static void arm_teardown_cadence_301(uint64_t main_base, int64_t fps) {
     NXLOG_I("xc2", "teardown cadence: wrapped indirect dispatch 821b40=%d 822570=%d 822600=%d for >60 fps safety (target %lld fps, scale %lldx)",
             g_orig_821b40 != nullptr, g_orig_822570 != nullptr, g_orig_822600 != nullptr,
             static_cast<long long>(fps), static_cast<long long>((fps + 59) / 60));
+}
+
+// ---- on-the-fly leading driver cycle (3.0.1) ------------------------------------------------------------------------
+// Cycles the active 3 party slots (0..2) on the fly by snapshotting the current party into a 0x240-byte
+// PartyChangeRequest (0x71002e77e0 + 0x7100319500), left-rotating the active driver slots, and submitting
+// the request through the same async party-change queue the Character Order menu uses (0x710063ddb0).
+static nxrt::GuestFn g_orig_game_applet_update = nullptr;
+
+static void try_cycle_leading_driver_301(::Ctx* c) {
+    if (!c || !g_main_base) return;
+
+    // 1. Check GameMain state is active and not paused/transitioning (same check as GameMain::update 0x7100399420).
+    const uint64_t game_state_slot = g_main_base + 0x11a9000ull + 2944ull;
+    if (!nxrt::mem::is_mapped(game_state_slot, 8)) return;
+    uint64_t game_state = 0;
+    std::memcpy(&game_state, reinterpret_cast<const void*>(game_state_slot), 8);
+    if (!game_state || !nxrt::mem::is_mapped(game_state, 128)) {
+        NXLOG_I("party", "cycle skipped: game state not active");
+        return;
+    }
+    const uint8_t state_active = *reinterpret_cast<const uint8_t*>(game_state + 72);
+    const uint8_t state_paused = *reinterpret_cast<const uint8_t*>(game_state + 97);
+    if (state_active != 1 || (state_paused & 1) != 0) {
+        NXLOG_I("party", "cycle skipped: game state active=%u paused=%u", state_active, state_paused);
+        return;
+    }
+
+    // 2. Check party-change task manager is alive, unlocked, and idle (same fields as 0x7100641460).
+    const uint64_t mgr_slot = g_main_base + 0x11a9000ull + 2984ull;
+    if (!nxrt::mem::is_mapped(mgr_slot, 8)) return;
+    uint64_t mgr = 0;
+    std::memcpy(&mgr, reinterpret_cast<const void*>(mgr_slot), 8);
+    if (!mgr || !nxrt::mem::is_mapped(mgr, 6224)) {
+        NXLOG_I("party", "cycle skipped: party manager not ready");
+        return;
+    }
+    if (*reinterpret_cast<const uint8_t*>(mgr + 0x1840) == 1) {
+        NXLOG_I("party", "cycle skipped: party manager locked");
+        return;
+    }
+    uint64_t queued_tasks = 0;
+    std::memcpy(&queued_tasks, reinterpret_cast<const void*>(mgr + 6184), 8);
+    if (queued_tasks != 0) {
+        NXLOG_I("party", "cycle skipped: party change already in progress (queued=%llu)",
+                static_cast<unsigned long long>(queued_tasks));
+        return;
+    }
+
+    const ::Ctx saved = *c;
+    const uint64_t req = (c->x[31] & ~0xfull) - 0x280ull;
+    if (!nxrt::mem::is_mapped(req, 0x240)) {
+        NXLOG_W("party", "cycle skipped: guest stack buffer unmapped");
+        return;
+    }
+    c->x[31] = req;
+
+    // 3. Base game only (skip in Torna/Ira for now) and skip during active combat.
+    nxrt::dispatch_call(c, g_main_base + 0x305bc0ull);  // isIra()
+    if ((c->x[0] & 1ull) != 0) {
+        NXLOG_I("party", "cycle skipped: Torna/Ira mode");
+        *c = saved;
+        return;
+    }
+    nxrt::dispatch_call(c, g_main_base + 0x012fe0ull);  // getBattlePcNum()
+    if (static_cast<uint32_t>(c->x[0]) != 0) {
+        NXLOG_I("party", "cycle skipped: currently in battle");
+        *c = saved;
+        return;
+    }
+
+    // 4. Initialize and snapshot the current party into req.
+    std::memset(reinterpret_cast<void*>(req), 0, 0x240);
+    c->x[0] = req;
+    nxrt::dispatch_call(c, g_main_base + 0x2e77e0ull);  // PartyChangeRequest::ctor
+    c->x[0] = req;
+    nxrt::dispatch_call(c, g_main_base + 0x319500ull);  // PartyChangeRequest::fillFromCurrentParty
+
+    // 5. Count active drivers in slots 0..2 and left-rotate them by 1 (preserving each 20-byte slot + Blades).
+    auto* slots = reinterpret_cast<uint8_t*>(req);
+    uint32_t ids[3] = {};
+    int active = 0;
+    for (int i = 0; i < 3; ++i) {
+        std::memcpy(&ids[i], slots + i * 20, sizeof(uint32_t));
+        if (ids[i] != 0) ++active;
+        else break;
+    }
+    if (active < 2) {
+        NXLOG_I("party", "cycle skipped: only %d active driver(s) (slot0=%u)", active, ids[0]);
+        *c = saved;
+        return;
+    }
+
+    uint8_t first_slot[20];
+    std::memcpy(first_slot, slots, 20);
+    for (int i = 0; i < active - 1; ++i) {
+        std::memcpy(slots + i * 20, slots + (i + 1) * 20, 20);
+    }
+    std::memcpy(slots + (active - 1) * 20, first_slot, 20);
+
+    uint32_t new_leader_id = 0;
+    std::memcpy(&new_leader_id, slots, sizeof(uint32_t));
+
+    // Driver leader (type 3), default to slot 0 (matches Character Order menu commit in c_005a.cpp).
+    const uint32_t leader_type = 3u;
+    const uint32_t leader_id = 0u;
+    std::memcpy(reinterpret_cast<void*>(req + 260), &leader_type, 4);
+    std::memcpy(reinterpret_cast<void*>(req + 264), &leader_id, 4);
+    std::memcpy(reinterpret_cast<void*>(req + 268), &leader_type, 4);
+    std::memcpy(reinterpret_cast<void*>(req + 272), &leader_id, 4);
+
+    // 6. Enqueue the party change task.
+    c->x[0] = req;
+    nxrt::dispatch_call(c, g_main_base + 0x63ddb0ull);  // enqueuePartyChange(req)
+    const uint32_t task_id = static_cast<uint32_t>(c->x[0]);
+
+    NXLOG_I("party", "cycled active %d drivers: leader %u -> %u (task=%u)",
+            active, ids[0], new_leader_id, task_id);
+
+    *c = saved;
+}
+
+static void wrap_game_applet_update_301(::Ctx* c) {
+    if (c && g_cycle_leader_req.exchange(0, std::memory_order_acq_rel) != 0) {
+        try_cycle_leading_driver_301(c);
+    }
+    if (g_orig_game_applet_update) g_orig_game_applet_update(c);
+}
+
+static void arm_leader_cycle_301(uint64_t main_base) {
+    g_orig_game_applet_update = nxrt::fn_lookup(main_base + 0x149250ull);
+    if (g_orig_game_applet_update) {
+        nxrt::fn_register(main_base + 0x149250ull, wrap_game_applet_update_301);
+        NXLOG_I("party", "leader cycle armed on GameApplet::update (0x%llx), hotkey=F6",
+                static_cast<unsigned long long>(main_base + 0x149250ull));
+    } else {
+        NXLOG_W("party", "leader cycle: 0x%llx not found in dispatch table",
+                static_cast<unsigned long long>(main_base + 0x149250ull));
+    }
 }
 
 static void arm_frame_rate(uint64_t main_base) {
@@ -3067,6 +3214,7 @@ int main(int argc, char **argv) {
     if (std::getenv("XC2_MODEL_PROBE")) arm_model_probe(main_base);
     arm_frame_rate(main_base);
     arm_native_res(main_base);
+    arm_leader_cycle_301(main_base);
     // XC2_BUMP_MENU_RESOURCE=<bytes>: raise the compiled-in MenuResource budget (HANDOVER 84, DIAGNOSTIC). The 3.0.0 content
     // needs more than the 76,800 KB this build was built with, and the 64 region budgets use only 5,440 MiB of the 10,642 MiB
     // heap, so there is ~5.1 GiB of slack. The midhook sits on the bl that creates the region: x1 is the size.
