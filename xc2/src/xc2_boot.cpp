@@ -278,7 +278,8 @@ constexpr uint64_t kMainBase = 0x7100000000ull;
 // Module bases, filled from the table the exe hands over. File scope because the hook callbacks below are plain
 // function pointers and cannot capture anything.
 static uint64_t g_main_base = 0, g_sdk_base = 0, g_rtld_base = 0;
-static std::atomic<int> g_cycle_leader_req{0};
+static std::atomic<int> g_cycle_leader_req{0};        // 1=next driver, 2=next blade, 3=prev driver, 4=prev blade
+static std::atomic<bool> g_leader_chord_ready{false}; // true when in-game (not paused / not in menu)
 
 // The module table: the exe owns it (it links the lifted libraries) and the DLL is handed it, so a small range
 // wrapper lets the loop below read the same in both builds.
@@ -556,15 +557,17 @@ void LiveInput::live(nxrt::hid::InputSnapshot &out) {
             static bool f6_leader_was_down = false;
             const bool f6 = down(VK_F6) || tapped(VK_F6);
             if (f6 && !f6_leader_was_down) {
-                g_cycle_leader_req.store(1, std::memory_order_release);
-                NXLOG_I("party", "F6: cycle leading driver requested");
+                const bool prev = down(VK_SHIFT);
+                g_cycle_leader_req.store(prev ? 3 : 1, std::memory_order_release);
+                NXLOG_I("party", "%sF6: cycle leading driver (%s) requested", prev ? "Shift+" : "", prev ? "prev" : "next");
             }
             f6_leader_was_down = f6;
             static bool f7_blade_was_down = false;
             const bool f7 = down(VK_F7) || tapped(VK_F7);
             if (f7 && !f7_blade_was_down) {
-                g_cycle_leader_req.store(2, std::memory_order_release);
-                NXLOG_I("party", "F7: cycle blade leader requested");
+                const bool prev = down(VK_SHIFT);
+                g_cycle_leader_req.store(prev ? 4 : 2, std::memory_order_release);
+                NXLOG_I("party", "%sF7: cycle blade leader (%s) requested", prev ? "Shift+" : "", prev ? "prev" : "next");
             }
             f7_blade_was_down = f7;
         }
@@ -642,6 +645,7 @@ void LiveInput::live(nxrt::hid::InputSnapshot &out) {
     const nxrt::play::LivePadConfig pcfg = nxrt::play::live_pad_config();
     int px = 0, py = 0, prx = 0, pry = 0;
     uint64_t pb = 0;
+    uint8_t phys_face = 0;   // physical face positions: bit0=south(Xbox A/Sw B), bit1=east(Xbox B/Sw A), bit2=west(Xbox X/Sw Y), bit3=north(Xbox Y/Sw X)
     uint32_t raw_buttons = 0;   // the SDL button mask as the pads report it (XC2_PAD_DEBUG)
     uint32_t raw_unmapped = 0;  // the device's own mask, before SDL's gamepad mapping
     if (nxrt::input::gamepad_count()) {
@@ -669,6 +673,10 @@ void LiveInput::live(nxrt::hid::InputSnapshot &out) {
             auto has = [&](int bit) { return (m >> bit) & 1u; };
             auto hasr = [&](int bit) { return (raw.raw_buttons >> bit) & 1u; };
             auto map_face = [&](bool south, bool east, bool west, bool north) {
+                if (south) phys_face |= 0x1u;
+                if (east)  phys_face |= 0x2u;
+                if (west)  phys_face |= 0x4u;
+                if (north) phys_face |= 0x8u;
                 if (pcfg.label_abxy) {
                     if (south) pb |= btn(kBtnA);
                     if (east)  pb |= btn(kBtnB);
@@ -795,7 +803,39 @@ void LiveInput::live(nxrt::hid::InputSnapshot &out) {
         nav_pad_mask &= pb;
         nav_pad_prev = pb;
     }
-    const uint64_t menu_mask = nxrt::play::note_external_pad(b_all, sx, sy, rx, ry) | nav_pad_mask;
+    // Gamepad chords for on-the-fly leader switching (LB + physical face buttons):
+    //   LB + West  (Xbox X / Switch Y) = previous active Driver
+    //   LB + East  (Xbox B / Switch A) = next active Driver
+    //   LB + South (Xbox A / Switch B) = previous Blade (field only)
+    //   LB + North (Xbox Y / Switch X) = next Blade (field only)
+    // While LB is held in-game (not in menus), face buttons are suppressed from reaching the game until released.
+    static uint8_t leader_face_prev = 0;
+    static uint64_t leader_pad_mask = 0;
+    {
+        const uint64_t all_face = btn(kBtnA) | btn(kBtnB) | btn(kBtnX) | btn(kBtnY);
+        const bool lb_held = (pb & btn(kBtnL)) != 0;
+        const bool ready = !menu_blocked && g_leader_chord_ready.load(std::memory_order_relaxed);
+        if (ready && lb_held) {
+            leader_pad_mask |= (pb & all_face);
+            const uint8_t fresh_face = static_cast<uint8_t>(phys_face & ~leader_face_prev);
+            if (fresh_face & 0x4u) {
+                g_cycle_leader_req.store(3, std::memory_order_release);
+                NXLOG_I("party", "LB+West: cycle leading driver (prev) requested");
+            } else if (fresh_face & 0x2u) {
+                g_cycle_leader_req.store(1, std::memory_order_release);
+                NXLOG_I("party", "LB+East: cycle leading driver (next) requested");
+            } else if (fresh_face & 0x1u) {
+                g_cycle_leader_req.store(4, std::memory_order_release);
+                NXLOG_I("party", "LB+South: cycle blade leader (prev) requested");
+            } else if (fresh_face & 0x8u) {
+                g_cycle_leader_req.store(2, std::memory_order_release);
+                NXLOG_I("party", "LB+North: cycle blade leader (next) requested");
+            }
+        }
+        leader_pad_mask &= pb;
+        leader_face_prev = phys_face;
+    }
+    const uint64_t menu_mask = nxrt::play::note_external_pad(b_all, sx, sy, rx, ry) | nav_pad_mask | leader_pad_mask;
     if (menu_blocked) return;
     const uint64_t b = b_all & ~menu_mask;
     if (!b && !sx && !sy && !rx && !ry) return;
@@ -1146,44 +1186,72 @@ static void arm_teardown_cadence_301(uint64_t main_base, int64_t fps) {
 }
 
 // ---- on-the-fly leading driver / blade cycle (3.0.1) ----------------------------------------------------------------
-// Mode 1 (F6): Cycles the active 3 party slots (0..2) on the fly, defaulting to Driver leader (leaderType=3).
-// Mode 2 (F7): Cycles the slot-0 leader between Driver -> Blade 1 -> Blade 2 -> Blade 3 -> Driver (leaderType=4/3).
-// Both snapshot the current party into a 0x240-byte PartyChangeRequest (0x71002e77e0 + 0x7100319500) and submit
-// through the same async party-change queue the Character Order menu uses (0x710063ddb0).
+// Mode 1 (F6 / LB+East):  Next active Driver (slots 0..2), defaults to Driver leader (leaderType=3). Allowed in combat.
+// Mode 3 (Shift+F6 / LB+South): Prev active Driver (slots 0..2), defaults to Driver leader (leaderType=3). Allowed in combat.
+// Mode 2 (F7 / LB+North): Next Blade leader (Driver -> Blade 0 -> 1 -> 2 -> Driver). Field only (blocked in combat).
+// Mode 4 (Shift+F7 / LB+West):  Prev Blade leader (Driver -> last Blade -> ... -> 0 -> Driver). Field only.
 static nxrt::GuestFn g_orig_game_applet_update = nullptr;
 
-static void try_cycle_leader_301(::Ctx* c, int mode) {
-    if (!c || !g_main_base) return;
+static bool is_event_active_301() {
+    if (!g_main_base) return false;
+    const uint64_t slot = g_main_base + 0x11a8db8ull;   // kEventSingleton
+    if (!nxrt::mem::is_mapped(slot, 8)) return false;
+    uint64_t ev = 0;
+    std::memcpy(&ev, reinterpret_cast<const void*>(slot), 8);
+    if (!ev || !nxrt::mem::is_mapped(ev + 0x78, 4)) return false;
+    uint32_t flags = 0;
+    std::memcpy(&flags, reinterpret_cast<const void*>(ev + 0x78), 4);
+    return (flags & 2u) != 0;   // GfGameEvent::isEvent()
+}
+
+static bool is_leader_cycle_state_ready_301(bool log_reason) {
+    if (!g_main_base) return false;
 
     // 1. Check GameMain state is active and not paused/transitioning (same check as GameMain::update 0x7100399420).
     const uint64_t game_state_slot = g_main_base + 0x11a9000ull + 2944ull;
-    if (!nxrt::mem::is_mapped(game_state_slot, 8)) return;
+    if (!nxrt::mem::is_mapped(game_state_slot, 8)) return false;
     uint64_t game_state = 0;
     std::memcpy(&game_state, reinterpret_cast<const void*>(game_state_slot), 8);
     if (!game_state || !nxrt::mem::is_mapped(game_state, 128)) {
-        NXLOG_I("party", "cycle skipped: game state not active");
-        return;
+        if (log_reason) NXLOG_I("party", "cycle skipped: game state not active");
+        return false;
     }
     const uint8_t state_active = *reinterpret_cast<const uint8_t*>(game_state + 72);
     const uint8_t state_paused = *reinterpret_cast<const uint8_t*>(game_state + 97);
     if (state_active != 1 || (state_paused & 1) != 0) {
-        NXLOG_I("party", "cycle skipped: game state active=%u paused=%u", state_active, state_paused);
-        return;
+        if (log_reason) NXLOG_I("party", "cycle skipped: game state active=%u paused=%u", state_active, state_paused);
+        return false;
     }
 
-    // 2. Check party-change task manager is alive, unlocked, and idle (same fields as 0x7100641460).
+    // 2. Skip during cutscenes/events.
+    if (is_event_active_301()) {
+        if (log_reason) NXLOG_I("party", "cycle skipped: event/cutscene active");
+        return false;
+    }
+
+    // 3. Check party-change task manager is alive and unlocked (same fields as 0x7100641460).
     const uint64_t mgr_slot = g_main_base + 0x11a9000ull + 2984ull;
-    if (!nxrt::mem::is_mapped(mgr_slot, 8)) return;
+    if (!nxrt::mem::is_mapped(mgr_slot, 8)) return false;
     uint64_t mgr = 0;
     std::memcpy(&mgr, reinterpret_cast<const void*>(mgr_slot), 8);
     if (!mgr || !nxrt::mem::is_mapped(mgr, 6224)) {
-        NXLOG_I("party", "cycle skipped: party manager not ready");
-        return;
+        if (log_reason) NXLOG_I("party", "cycle skipped: party manager not ready");
+        return false;
     }
     if (*reinterpret_cast<const uint8_t*>(mgr + 0x1840) == 1) {
-        NXLOG_I("party", "cycle skipped: party manager locked");
-        return;
+        if (log_reason) NXLOG_I("party", "cycle skipped: party manager locked");
+        return false;
     }
+    return true;
+}
+
+static void try_cycle_leader_301(::Ctx* c, int mode) {
+    if (!c || !g_main_base) return;
+    if (!is_leader_cycle_state_ready_301(true)) return;
+
+    // Ensure no party-change task is already queued/in-progress.
+    uint64_t mgr = 0;
+    std::memcpy(&mgr, reinterpret_cast<const void*>(g_main_base + 0x11a9000ull + 2984ull), 8);
     uint64_t queued_tasks = 0;
     std::memcpy(&queued_tasks, reinterpret_cast<const void*>(mgr + 6184), 8);
     if (queued_tasks != 0) {
@@ -1200,21 +1268,25 @@ static void try_cycle_leader_301(::Ctx* c, int mode) {
     }
     c->x[31] = req;
 
-    // 3. Base game only (skip in Torna/Ira for now) and skip during active combat.
+    // Base game only (skip in Torna/Ira for now).
     nxrt::dispatch_call(c, g_main_base + 0x305bc0ull);  // isIra()
     if ((c->x[0] & 1ull) != 0) {
         NXLOG_I("party", "cycle skipped: Torna/Ira mode");
         *c = saved;
         return;
     }
+
+    // Blade cycling (modes 2 & 4) is field-only; Driver cycling (modes 1 & 3) is allowed in combat too.
+    const bool is_blade_mode = (mode == 2 || mode == 4);
     nxrt::dispatch_call(c, g_main_base + 0x012fe0ull);  // getBattlePcNum()
-    if (static_cast<uint32_t>(c->x[0]) != 0) {
-        NXLOG_I("party", "cycle skipped: currently in battle");
+    const uint32_t battle_pc_num = static_cast<uint32_t>(c->x[0]);
+    if (is_blade_mode && battle_pc_num != 0) {
+        NXLOG_I("party", "blade cycle skipped: currently in battle");
         *c = saved;
         return;
     }
 
-    // 4. Initialize and snapshot the current party into req.
+    // Initialize and snapshot the current party into req.
     std::memset(reinterpret_cast<void*>(req), 0, 0x240);
     c->x[0] = req;
     nxrt::dispatch_call(c, g_main_base + 0x2e77e0ull);  // PartyChangeRequest::ctor
@@ -1223,8 +1295,8 @@ static void try_cycle_leader_301(::Ctx* c, int mode) {
 
     auto* slots = reinterpret_cast<uint8_t*>(req);
 
-    if (mode == 1) {
-        // 5a. F6: Count active drivers in slots 0..2 and left-rotate them by 1, defaulting back to Driver leader.
+    if (mode == 1 || mode == 3) {
+        // Driver cycle: count active drivers in slots 0..2 and rotate left (next, mode 1) or right (prev, mode 3).
         uint32_t ids[3] = {};
         int active = 0;
         for (int i = 0; i < 3; ++i) {
@@ -1233,22 +1305,33 @@ static void try_cycle_leader_301(::Ctx* c, int mode) {
             else break;
         }
         if (active < 2) {
-            NXLOG_I("party", "cycle skipped: only %d active driver(s) (slot0=%u)", active, ids[0]);
+            NXLOG_I("party", "driver cycle skipped: only %d active driver(s) (slot0=%u)", active, ids[0]);
             *c = saved;
             return;
         }
 
-        uint8_t first_slot[20];
-        std::memcpy(first_slot, slots, 20);
-        for (int i = 0; i < active - 1; ++i) {
-            std::memcpy(slots + i * 20, slots + (i + 1) * 20, 20);
+        if (mode == 1) {
+            // Next driver: [0, 1, 2] -> [1, 2, 0]
+            uint8_t first_slot[20];
+            std::memcpy(first_slot, slots, 20);
+            for (int i = 0; i < active - 1; ++i) {
+                std::memcpy(slots + i * 20, slots + (i + 1) * 20, 20);
+            }
+            std::memcpy(slots + (active - 1) * 20, first_slot, 20);
+        } else {
+            // Prev driver: [0, 1, 2] -> [2, 0, 1]
+            uint8_t last_slot[20];
+            std::memcpy(last_slot, slots + (active - 1) * 20, 20);
+            for (int i = active - 1; i > 0; --i) {
+                std::memcpy(slots + i * 20, slots + (i - 1) * 20, 20);
+            }
+            std::memcpy(slots, last_slot, 20);
         }
-        std::memcpy(slots + (active - 1) * 20, first_slot, 20);
 
         uint32_t new_leader_id = 0;
         std::memcpy(&new_leader_id, slots, sizeof(uint32_t));
 
-        // Driver leader (type 3), default to slot 0 (matches Character Order menu commit in c_005a.cpp).
+        // Always default back to Driver leader (type 3, id 0 -> slot 0).
         const uint32_t leader_type = 3u;
         const uint32_t leader_id = 0u;
         std::memcpy(reinterpret_cast<void*>(req + 260), &leader_type, 4);
@@ -1260,10 +1343,10 @@ static void try_cycle_leader_301(::Ctx* c, int mode) {
         nxrt::dispatch_call(c, g_main_base + 0x63ddb0ull);  // enqueuePartyChange(req)
         const uint32_t task_id = static_cast<uint32_t>(c->x[0]);
 
-        NXLOG_I("party", "cycled active %d drivers: leader %u -> %u (task=%u)",
-                active, ids[0], new_leader_id, task_id);
-    } else if (mode == 2) {
-        // 5b. F7: Cycle slot-0 leader through Driver -> Blade 0 -> Blade 1 -> Blade 2 -> Driver.
+        NXLOG_I("party", "cycled active %d drivers (%s, battle=%u): leader %u -> %u (task=%u)",
+                active, mode == 1 ? "next" : "prev", battle_pc_num, ids[0], new_leader_id, task_id);
+    } else if (mode == 2 || mode == 4) {
+        // Blade cycle: Driver -> Blade 0 -> Blade 1 -> Blade 2 -> Driver (mode 2 = next, mode 4 = prev).
         uint32_t driver0 = 0;
         std::memcpy(&driver0, slots, sizeof(uint32_t));
         if (driver0 == 0) {
@@ -1274,18 +1357,27 @@ static void try_cycle_leader_301(::Ctx* c, int mode) {
 
         uint16_t raw_blades[3] = {};
         std::memcpy(raw_blades, slots + 8, sizeof(raw_blades));
+        uint32_t cur_active_blade_idx = 0;
+        std::memcpy(&cur_active_blade_idx, slots + 4, sizeof(uint32_t));
         uint32_t eq_blades[3] = {};
         uint32_t eq_slot_idx[3] = {};
         int num_blades = 0;
+        int dromarch_ring_pos = -1;     // 1-based position of Dromarch (1004) in the ring when Nia leads
+        int non_dromarch_slot_idx = -1; // slot index (0..2) of Nia's first non-Dromarch blade
         for (int i = 0; i < 3; ++i) {
             if (raw_blades[i] != 0) {
                 eq_blades[num_blades] = raw_blades[i];
                 eq_slot_idx[num_blades] = static_cast<uint32_t>(i);
+                if (driver0 == 2u) {
+                    if (raw_blades[i] == 1004u) dromarch_ring_pos = num_blades + 1;
+                    else if (non_dromarch_slot_idx < 0) non_dromarch_slot_idx = i;
+                }
                 ++num_blades;
             }
         }
-        if (num_blades == 0) {
-            NXLOG_I("party", "blade cycle skipped: driver %u has no equipped blades", driver0);
+        // If Nia only has Dromarch equipped, she can only appear mounted on Dromarch (no other form to cycle to).
+        if (num_blades == 0 || (driver0 == 2u && dromarch_ring_pos >= 0 && non_dromarch_slot_idx < 0)) {
+            NXLOG_I("party", "blade cycle skipped: driver %u has no distinct blades to cycle", driver0);
             *c = saved;
             return;
         }
@@ -1294,28 +1386,42 @@ static void try_cycle_leader_301(::Ctx* c, int mode) {
         std::memcpy(&cur_type, reinterpret_cast<const void*>(req + 260), 4);
         std::memcpy(&cur_id, reinterpret_cast<const void*>(req + 264), 4);
 
+        // Ring order: index 0 = Driver (on-foot Nia when Nia has Dromarch + another blade),
+        // indices 1..num_blades = equipped blades 0..num_blades-1 (with Dromarch = Mounted Nia).
+        int cur_pos = 0;
+        if (cur_type == 4u) {
+            for (int i = 0; i < num_blades; ++i) {
+                if (eq_blades[i] == cur_id) { cur_pos = i + 1; break; }
+            }
+        } else if (driver0 == 2u && dromarch_ring_pos >= 0 &&
+                   cur_active_blade_idx < 3u && raw_blades[cur_active_blade_idx] == 1004u) {
+            // Nia leading as Driver with Dromarch active is visually Mounted Nia (same as Dromarch's slot).
+            cur_pos = dromarch_ring_pos;
+        }
+        const int ring_len = num_blades + 1;
+        const int next_pos = (mode == 2) ? ((cur_pos + 1) % ring_len) : ((cur_pos + ring_len - 1) % ring_len);
+
         uint32_t next_type = 3u;
         uint32_t next_id = 0u;
-        if (cur_type != 4u) {
-            // Driver -> first equipped blade
+        if (next_pos > 0) {
             next_type = 4u;
-            next_id = eq_blades[0];
-            std::memcpy(slots + 4, &eq_slot_idx[0], sizeof(uint32_t));
-        } else {
-            int cur_idx = -1;
-            for (int i = 0; i < num_blades; ++i) {
-                if (eq_blades[i] == cur_id) { cur_idx = i; break; }
-            }
-            if (cur_idx >= 0 && cur_idx + 1 < num_blades) {
-                // Next equipped blade
-                next_type = 4u;
-                next_id = eq_blades[cur_idx + 1];
-                std::memcpy(slots + 4, &eq_slot_idx[cur_idx + 1], sizeof(uint32_t));
-            } else {
-                // Last blade -> wrap back to Driver
-                next_type = 3u;
-                next_id = 0u;
-            }
+            next_id = eq_blades[next_pos - 1];
+            std::memcpy(slots + 4, &eq_slot_idx[next_pos - 1], sizeof(uint32_t));
+        } else if (driver0 == 2u && dromarch_ring_pos >= 0 && non_dromarch_slot_idx >= 0) {
+            // Returning to Driver (on-foot Nia): ensure a non-Dromarch blade is active so Nia dismounts Dromarch.
+            const uint32_t want_idx = static_cast<uint32_t>(non_dromarch_slot_idx);
+            std::memcpy(slots + 4, &want_idx, sizeof(uint32_t));
+            const uint64_t drv_handle = req + 0x240ull;   // scratch space within our 0x280 stack frame
+            c->x[0] = drv_handle;
+            c->x[1] = 3u;
+            c->x[2] = driver0;
+            c->x[3] = 0u;
+            nxrt::dispatch_call(c, g_main_base + 0x263150ull);  // open Driver handle
+            c->x[0] = drv_handle;
+            c->x[1] = want_idx;
+            nxrt::dispatch_call(c, g_main_base + 0x264850ull);  // setActiveBladeSlot(non-Dromarch)
+            c->x[0] = drv_handle;
+            nxrt::dispatch_call(c, g_main_base + 0x263170ull);  // close Driver handle
         }
 
         std::memcpy(reinterpret_cast<void*>(req + 260), &next_type, 4);
@@ -1327,8 +1433,8 @@ static void try_cycle_leader_301(::Ctx* c, int mode) {
         nxrt::dispatch_call(c, g_main_base + 0x63ddb0ull);  // enqueuePartyChange(req)
         const uint32_t task_id = static_cast<uint32_t>(c->x[0]);
 
-        NXLOG_I("party", "blade cycle (driver=%u, blades=[%u,%u,%u]): type %u(id=%u) -> type %u(id=%u) (task=%u)",
-                driver0, raw_blades[0], raw_blades[1], raw_blades[2],
+        NXLOG_I("party", "blade cycle (%s, driver=%u, blades=[%u,%u,%u]): type %u(id=%u) -> type %u(id=%u) (task=%u)",
+                mode == 2 ? "next" : "prev", driver0, raw_blades[0], raw_blades[1], raw_blades[2],
                 cur_type, cur_id, next_type, next_id, task_id);
     }
 
@@ -1336,6 +1442,7 @@ static void try_cycle_leader_301(::Ctx* c, int mode) {
 }
 
 static void wrap_game_applet_update_301(::Ctx* c) {
+    g_leader_chord_ready.store(is_leader_cycle_state_ready_301(false), std::memory_order_relaxed);
     if (c) {
         const int req_mode = g_cycle_leader_req.exchange(0, std::memory_order_acq_rel);
         if (req_mode != 0) try_cycle_leader_301(c, req_mode);
@@ -1347,7 +1454,7 @@ static void arm_leader_cycle_301(uint64_t main_base) {
     g_orig_game_applet_update = nxrt::fn_lookup(main_base + 0x149250ull);
     if (g_orig_game_applet_update) {
         nxrt::fn_register(main_base + 0x149250ull, wrap_game_applet_update_301);
-        NXLOG_I("party", "leader cycle armed on GameApplet::update (0x%llx), hotkeys=F6(driver)/F7(blade)",
+        NXLOG_I("party", "leader cycle armed on GameApplet::update (0x%llx), hotkeys=F6/F7 + LB+ABXY",
                 static_cast<unsigned long long>(main_base + 0x149250ull));
     } else {
         NXLOG_W("party", "leader cycle: 0x%llx not found in dispatch table",
