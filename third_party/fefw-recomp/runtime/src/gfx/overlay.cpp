@@ -21,6 +21,7 @@
 #include <chrono>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <filesystem>
 #include <string>
@@ -747,12 +748,12 @@ std::unique_ptr<Overlay> Overlay::create(const Context& ctx, std::string* error)
     // Load crisp system CJK font (ImGui 1.92 dynamic atlas rasterizes glyphs on demand at native DPI).
     {
         bool font_loaded = false;
+        std::error_code ec;
         static const char* const kCjkFonts[] = {
             "C:\\Windows\\Fonts\\msyh.ttc",
             "C:\\Windows\\Fonts\\Deng.ttf",
             "C:\\Windows\\Fonts\\simhei.ttf",
         };
-        std::error_code ec;
         for (const char* path : kCjkFonts) {
             if (std::filesystem::exists(path, ec) && !ec) {
                 ImFontConfig fc;
@@ -761,6 +762,81 @@ std::unique_ptr<Overlay> Overlay::create(const Context& ctx, std::string* error)
                     NXLOG_I(kTag, "overlay font loaded: %s", path);
                     font_loaded = true;
                     break;
+                }
+            }
+        }
+        // The face this build ships (Source Han Sans SC, SIL OFL-1.1): one pan-CJK font covers Latin, kana, Hangul and
+        // the CJK ideographs, so a machine with no Chinese or Korean system font still draws text instead of a row of
+        // '?'. It is the primary font when no system CJK face was found, and merged last otherwise - a glyph the system
+        // font has still wins, so the native look is unchanged where it is available. The package puts it in fonts/
+        // next to the exe (same convention as fonts/DejaVuSans.ttf for the shared-font service); a checkout run finds it
+        // under assets/fonts.
+        static const char* const kBundledFont = "SourceHanSansSC-Regular.otf";
+        const auto exe_dir_for_fonts = [] {
+            char b[MAX_PATH];
+            const DWORD n = GetModuleFileNameA(nullptr, b, MAX_PATH);
+            if (!n || n >= MAX_PATH) return std::filesystem::path();
+            return std::filesystem::path(std::string(b, n)).parent_path();
+        };
+        std::vector<std::filesystem::path> bundled;
+        if (const std::filesystem::path ex = exe_dir_for_fonts(); !ex.empty()) {
+            bundled.push_back(ex / "fonts" / kBundledFont);
+            bundled.push_back(ex / "assets" / "fonts" / kBundledFont);
+        }
+        bundled.push_back(std::filesystem::current_path(ec) / "assets" / "fonts" / kBundledFont);
+        if (!font_loaded) {
+            for (const auto& p : bundled) {
+                if (!std::filesystem::exists(p, ec) || ec) continue;
+                ImFontConfig fc;
+                fc.FontNo = 0;
+                if (io.Fonts->AddFontFromFileTTF(p.string().c_str(), 0.0f, &fc) != nullptr) {
+                    NXLOG_I(kTag, "overlay font loaded (bundled): %s", p.string().c_str());
+                    font_loaded = true;
+                    break;
+                }
+            }
+        }
+        // The CJK faces above carry no Hangul, so with a Korean game language every HUD string that comes from the
+        // game's own message tables (map / sub-area / landmark names) drew as a row of '?'. Merge the missing scripts
+        // into the same ImFont: a glyph the first font has still wins, and MergeMode only fills the gaps.
+        if (font_loaded) {
+            static const char* const kMergeFonts[] = {
+                "C:\\Windows\\Fonts\\malgun.ttf",   // Hangul (Korean)
+                "C:\\Windows\\Fonts\\segoeui.ttf",  // Greek / Cyrillic and the punctuation the CJK faces lack
+            };
+            for (const char* path : kMergeFonts) {
+                if (!std::filesystem::exists(path, ec) || ec) continue;
+                ImFontConfig mc;
+                mc.MergeMode = true;
+                mc.FontNo = 0;
+                if (io.Fonts->AddFontFromFileTTF(path, 0.0f, &mc) != nullptr) {
+                    NXLOG_I(kTag, "overlay font merged: %s", path);
+                }
+            }
+            // Only pay for the bundled face when the system chain cannot draw what the game ships: probe one glyph per
+            // script (Hangul syllable, kana, a common ideograph). A normal Chinese or Korean Windows covers all three,
+            // so the 16 MB font is not read at all there.
+            // NXRT_OVERLAY_FONT_BUNDLED=1 forces the bundled face on: that is how to prove it renders on a machine
+            // that happens to have every system font, and the switch to ask for when a player reports broken text.
+            const bool force_bundled = std::getenv("NXRT_OVERLAY_FONT_BUNDLED") != nullptr;
+            ImFont* primary = io.Fonts->Fonts.empty() ? nullptr : io.Fonts->Fonts[0];
+            const bool has_hangul = primary && primary->IsGlyphInFont(0xAC00);
+            const bool has_kana = primary && primary->IsGlyphInFont(0x3042);
+            const bool has_cjk = primary && primary->IsGlyphInFont(0x76F4);
+            const bool need_bundled = force_bundled || !has_hangul || !has_kana || !has_cjk;
+            NXLOG_I(kTag, "overlay font: system chain hangul=%d kana=%d cjk=%d -> bundled %s%s", has_hangul ? 1 : 0,
+                    has_kana ? 1 : 0, has_cjk ? 1 : 0, need_bundled ? "yes" : "no",
+                    force_bundled ? " (forced by NXRT_OVERLAY_FONT_BUNDLED)" : "");
+            if (need_bundled) {
+                for (const auto& p : bundled) {
+                    if (!std::filesystem::exists(p, ec) || ec) continue;
+                    ImFontConfig mc;
+                    mc.MergeMode = true;
+                    mc.FontNo = 0;
+                    if (io.Fonts->AddFontFromFileTTF(p.string().c_str(), 0.0f, &mc) != nullptr) {
+                        NXLOG_I(kTag, "overlay font merged (bundled, system faces lacked a script): %s", p.string().c_str());
+                        break;
+                    }
                 }
             }
         }

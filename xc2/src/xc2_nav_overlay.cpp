@@ -15,6 +15,7 @@
 #include "nxrt/config.h"
 #include "nxrt/log.h"
 #include "nxrt/memory.h"
+#include "nxrt/services.h"
 
 namespace xc2::nav {
 namespace {
@@ -1056,43 +1057,135 @@ void draw_edge_arrow(const nxrt::gfx::HudCanvas& c, float sx, float sy, float sc
     }
 }
 
-enum class NavUILang : uint8_t { Zh = 0, En = 1, Ja = 2 };
+// Every string the overlay prints itself, in the language the game runs in. The game's own text (map / sub-area /
+// landmark names) already follows the game language; these are ours. "Skip Travel" is the game's own term for fast
+// travel, so each row uses the wording that language's release uses.
+struct NavStrings {
+    const char* key_hint;       // bottom-right key hint on every banner
+    const char* custom;         // banner label: a custom pin is set
+    const char* skip;           // banner label: the objective is on another map
+    const char* nav;            // banner label: map-entry self-discovery
+    const char* status_full;    // map-entry status: beacon + ground ribbon
+    const char* status_beacon;  // map-entry status: beacon only
+    const char* toast_full;     // F3 toast, mode 2
+    const char* toast_beacon;   // F3 toast, mode 1
+    const char* toast_off;      // F3 toast, off
+};
 
-NavUILang nav_ui_lang() {
-    static const NavUILang s_lang = []() -> NavUILang {
-        const std::string sys = nxrt::config_get_str("system", "language", "auto");
-        if (sys == "SimplifiedChinese" || sys == "TraditionalChinese" || sys == "Chinese" || sys == "Taiwanese") {
-            return NavUILang::Zh;
+const NavStrings kNavEn = {
+    "F3 / ZL+L3 Mode  ·  F4 / ZL+R3 Pick",
+    "Custom Pin", "Skip Travel", "3D Navigation",
+    "Beacon & Ground Ribbon active", "3D Beacon active",
+    "3D Navigation: Beacon + Ground Ribbon   [F3 / ZL+L3]",
+    "3D Navigation: 3D Beacon Only   [F3 / ZL+L3]",
+    "3D Navigation: OFF   [F3 / ZL+L3]",
+};
+
+const NavStrings kNavJa = {
+    "F3 / ZL+L3 切替  ·  F4 / ZL+R3 選択",
+    "カスタム案内", "スキップトラベル", "3D ナビ",
+    "ビーコン・地面ガイド有効", "3D ビーコンのみ有効",
+    "3D ナビ：ビーコン + 地面ガイド   [F3 / ZL+L3]",
+    "3D ナビ：3D ビーコンのみ   [F3 / ZL+L3]",
+    "3D ナビ：オフ   [F3 / ZL+L3]",
+};
+
+const NavStrings kNavZhHans = {
+    "F3 / ZL+L3 切换  ·  F4 / ZL+R3 选点",
+    "自定义导航", "跳跃旅行", "3D 导航",
+    "已开启信标与地面引导带", "仅显示 3D 信标",
+    "3D 导航：信标 + 地面引导带   [F3 / ZL+L3]",
+    "3D 导航：仅 3D 信标   [F3 / ZL+L3]",
+    "3D 导航：已关闭   [F3 / ZL+L3]",
+};
+
+const NavStrings kNavZhHant = {
+    "F3 / ZL+L3 切換  ·  F4 / ZL+R3 選點",
+    "自訂導航", "跳躍旅行", "3D 導航",
+    "已開啟信標與地面引導帶", "僅顯示 3D 信標",
+    "3D 導航：信標 + 地面引導帶   [F3 / ZL+L3]",
+    "3D 導航：僅 3D 信標   [F3 / ZL+L3]",
+    "3D 導航：已關閉   [F3 / ZL+L3]",
+};
+
+const NavStrings kNavKo = {
+    "F3 / ZL+L3 전환  ·  F4 / ZL+R3 선택",
+    "사용자 지정 안내", "스킵 트래블", "3D 내비",
+    "비콘 및 지면 가이드 활성", "3D 비콘만 표시",
+    "3D 내비: 비콘 + 지면 가이드   [F3 / ZL+L3]",
+    "3D 내비: 3D 비콘만   [F3 / ZL+L3]",
+    "3D 내비: 꺼짐   [F3 / ZL+L3]",
+};
+
+const NavStrings kNavFr = {
+    "F3 / ZL+L3 Mode  ·  F4 / ZL+R3 Choix",
+    "Repère perso", "Voyage rapide", "Navigation 3D",
+    "Balise et guide au sol actifs", "Balise 3D active",
+    "Navigation 3D : balise + guide au sol   [F3 / ZL+L3]",
+    "Navigation 3D : balise 3D seule   [F3 / ZL+L3]",
+    "Navigation 3D : désactivée   [F3 / ZL+L3]",
+};
+
+const NavStrings kNavDe = {
+    "F3 / ZL+L3 Modus  ·  F4 / ZL+R3 Auswahl",
+    "Eigene Markierung", "Schnellreise", "3D-Navigation",
+    "Leuchtfeuer und Bodenführung aktiv", "Nur 3D-Leuchtfeuer aktiv",
+    "3D-Navigation: Leuchtfeuer + Bodenführung   [F3 / ZL+L3]",
+    "3D-Navigation: nur Leuchtfeuer   [F3 / ZL+L3]",
+    "3D-Navigation: AUS   [F3 / ZL+L3]",
+};
+
+const NavStrings kNavIt = {
+    "F3 / ZL+L3 Modalità  ·  F4 / ZL+R3 Scelta",
+    "Segnaposto", "Viaggio rapido", "Navigazione 3D",
+    "Segnalatore e guida a terra attivi", "Solo segnalatore 3D attivo",
+    "Navigazione 3D: segnalatore + guida a terra   [F3 / ZL+L3]",
+    "Navigazione 3D: solo segnalatore 3D   [F3 / ZL+L3]",
+    "Navigazione 3D: disattivata   [F3 / ZL+L3]",
+};
+
+const NavStrings kNavEs = {
+    "F3 / ZL+L3 Modo  ·  F4 / ZL+R3 Elegir",
+    "Marca propia", "Viaje rápido", "Navegación 3D",
+    "Baliza y guía en el suelo activas", "Solo baliza 3D activa",
+    "Navegación 3D: baliza + guía en el suelo   [F3 / ZL+L3]",
+    "Navegación 3D: solo baliza 3D   [F3 / ZL+L3]",
+    "Navegación 3D: desactivada   [F3 / ZL+L3]",
+};
+
+// The language the game itself runs in, resolved the way the runtime resolves it: [system] language, else the player's
+// pick in controls.ini [tweaks] language, else the Windows display language, then the nearest sibling the title ships.
+// Reading [xc2] voice_lang here was wrong twice over: it is the *voice* language, and it is only consulted when
+// [system] language is "auto" - the default - so a Chinese UI with English voices drew "Skip Travel" in English
+// (reported 2026-11-29). Languages the title does not ship fall back to English.
+const NavStrings& nav_strings() {
+    static const NavStrings s = []() -> NavStrings {
+        using L = nxrt::services::Language;
+        switch (nxrt::services::profile().language) {
+        case L::Japanese: return kNavJa;
+        case L::SimplifiedChinese: return kNavZhHans;
+        case L::TraditionalChinese:
+        case L::Chinese:
+        case L::Taiwanese: return kNavZhHant;
+        case L::Korean: return kNavKo;
+        case L::French:
+        case L::CanadianFrench: return kNavFr;
+        case L::German: return kNavDe;
+        case L::Italian: return kNavIt;
+        case L::Spanish:
+        case L::LatinAmericanSpanish: return kNavEs;
+        default: return kNavEn;
         }
-        if (sys == "Japanese") return NavUILang::Ja;
-        if (!sys.empty() && sys != "auto") return NavUILang::En;
-        const std::string ui = nxrt::config_get_str("xc2", "voice_lang", "en");
-        if (ui == "zh" || ui.rfind("zh_", 0) == 0 || ui.rfind("zh-", 0) == 0) return NavUILang::Zh;
-        if (ui == "ja" || ui == "jp") return NavUILang::Ja;
-        return NavUILang::En;
     }();
-    return s_lang;
+    return s;
 }
 
 void draw_toast(const nxrt::gfx::HudCanvas& c, float scale) {
     const int64_t until = g_toast_until_ms.load(std::memory_order_relaxed);
     if (until <= 0 || now_ms() > until) return;
     const int mode = g_mode.load(std::memory_order_relaxed);
-    const NavUILang lang = nav_ui_lang();
-    const char* msg = nullptr;
-    if (lang == NavUILang::En) {
-        msg = (mode == 2) ? "3D Navigation: Beacon + Ground Ribbon   [F3 / ZL+L3]"
-            : (mode == 1) ? "3D Navigation: 3D Beacon Only   [F3 / ZL+L3]"
-                          : "3D Navigation: OFF   [F3 / ZL+L3]";
-    } else if (lang == NavUILang::Ja) {
-        msg = (mode == 2) ? "3D ナビ：ビーコン + 地面ガイド   [F3 / ZL+L3]"
-            : (mode == 1) ? "3D ナビ：3D ビーコンのみ   [F3 / ZL+L3]"
-                          : "3D ナビ：オフ   [F3 / ZL+L3]";
-    } else {
-        msg = (mode == 2) ? "3D 导航：信标 + 地面引导带   [F3 / ZL+L3]"
-            : (mode == 1) ? "3D 导航：仅 3D 信标   [F3 / ZL+L3]"
-                          : "3D 导航：已关闭   [F3 / ZL+L3]";
-    }
+    const NavStrings& S = nav_strings();
+    const char* msg = (mode == 2) ? S.toast_full : (mode == 1) ? S.toast_beacon : S.toast_off;
     const float sz = 16.0f * scale;
     float tw = 0.f, th = 0.f;
     c.measure_text(sz, msg, &tw, &th);
@@ -1443,16 +1536,11 @@ void draw(const nxrt::gfx::HudCanvas& c) {
         s_hint_map_id = map_id;
         s_hint_start_ms = cur_ms;
     }
-    const NavUILang lang = nav_ui_lang();
-    const char* nav_key_hint = (lang == NavUILang::En) ? "F3 / ZL+L3 Mode  ·  F4 / ZL+R3 Pick"
-                             : (lang == NavUILang::Ja) ? "F3 / ZL+L3 切替  ·  F4 / ZL+R3 選択"
-                                                       : "F3 / ZL+L3 切换  ·  F4 / ZL+R3 选点";
-    const char* lbl_custom = (lang == NavUILang::En) ? "Custom Pin"
-                           : (lang == NavUILang::Ja) ? "カスタム案内" : "自定义导航";
-    const char* lbl_skip   = (lang == NavUILang::En) ? "Skip Travel"
-                           : (lang == NavUILang::Ja) ? "スキップトラベル" : "跨图传送";
-    const char* lbl_nav    = (lang == NavUILang::En) ? "3D Navigation"
-                           : (lang == NavUILang::Ja) ? "3D ナビ" : "3D 导航";
+    const NavStrings& S = nav_strings();
+    const char* nav_key_hint = S.key_hint;
+    const char* lbl_custom = S.custom;
+    const char* lbl_skip = S.skip;
+    const char* lbl_nav = S.nav;
     char cross_map_name[96] = {};
     char cross_sub_name[96] = {};
     char cross_lm_name[96] = {};
@@ -1471,14 +1559,7 @@ void draw(const nxrt::gfx::HudCanvas& c) {
         const float elapsed_s = static_cast<float>(cur_ms - s_hint_start_ms) * 0.001f;
         if (elapsed_s < 12.0f) {
             const float fade = (elapsed_s <= 10.0f) ? 1.0f : std::clamp((12.0f - elapsed_s) * 0.5f, 0.f, 1.f);
-            const char* status_txt = nullptr;
-            if (lang == NavUILang::En) {
-                status_txt = (mode >= 2) ? "Beacon & Ground Ribbon active" : "3D Beacon active";
-            } else if (lang == NavUILang::Ja) {
-                status_txt = (mode >= 2) ? "ビーコン・地面ガイド有効" : "3D ビーコンのみ有効";
-            } else {
-                status_txt = (mode >= 2) ? "已开启信标与地面引导带" : "仅显示 3D 信标";
-            }
+            const char* status_txt = (mode >= 2) ? S.status_full : S.status_beacon;
             draw_cross_map_banner(c, scale, s_vis_alpha * fade, lbl_nav,
                                   status_txt, "", "", nav_key_hint, 0x56C8FA00u);
         }

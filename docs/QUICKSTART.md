@@ -15,8 +15,10 @@ The release is a self-contained package: no MSVC, no Python, no .NET, no Zig —
    log below it move the whole time; a slower machine takes longer, and it is not hung.
 5. **Play**. The first launch after that compiles GPU pipelines for about 20 seconds, once per driver.
 
-DLC is picked up from the dump automatically; saves land in `save/` next to the launcher. Everything below is
-the source path — clone and build it yourself.
+DLC is picked up from the dump automatically; saves land in `save/` next to the launcher. The folder is
+self-contained in the file sense — setup writes `exefs`/`romfs`/`dlc` and the launcher writes `save_dir = save`,
+all relative to it, so moving or renaming it moves the game and its saves together. It still holds your own dump;
+that is what makes it run. Everything below is the source path — clone and build it yourself.
 
 ## Before you start
 

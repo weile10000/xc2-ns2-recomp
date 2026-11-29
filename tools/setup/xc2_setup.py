@@ -613,8 +613,15 @@ def save_install_manifest(install, data, dry=False):
     out = dict(data)
     out["version"] = MANIFEST_VERSION
     tmp = p.with_suffix(".tmp")
-    tmp.write_text(json.dumps(out, indent=2, sort_keys=True) + "\n", encoding="utf-8")
-    os.replace(tmp, p)
+    try:
+        tmp.write_text(json.dumps(out, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+        os.replace(tmp, p)
+    except OSError:
+        try:
+            tmp.unlink()
+        except OSError:
+            pass
+        raise
 
 
 def _sha256_bytes(blob):
@@ -951,6 +958,186 @@ def drop_preload_pack(r, spirv):
     return removed
 
 
+def _files_equal(a, b):
+    """Stream-compare two files (length first, then 256 KiB chunks). Returns False on I/O errors."""
+    try:
+        sa = os.stat(a)
+        sb = os.stat(b)
+        if sa.st_size != sb.st_size:
+            return False
+        with open(a, "rb") as fa, open(b, "rb") as fb:
+            while True:
+                ba = fa.read(262144)
+                bb = fb.read(262144)
+                if ba != bb:
+                    return False
+                if not ba:
+                    return True
+    except OSError:
+        return False
+
+
+def check_package_manifest(repo, install, cpu_var=None, seed_legacy=False):
+    """Compare an install folder against the current package's manifest inputs.
+
+    Single source of truth used by the launcher's setup.rs gate (and update.rs) to decide whether
+    an existing install is aligned with the current package or needs to run incremental Set up
+    ("Finish upgrade"). Never modifies game data or shader caches; when `seed_legacy=True` and a
+    legacy install without `install-manifest.json` is already aligned, records the manifest baseline
+    in `<install>/build/install-manifest.json` so subsequent upgrades detect drift accurately.
+    """
+    repo = Path(repo)
+    install = Path(install)
+    tools = package_tools(repo)
+    if not tools:
+        return {
+            "mode": "checkout",
+            "ok": True,
+            "upgrade_needed": False,
+            "stale_steps": [],
+            "reasons": [],
+            "reason": "",
+            "seeded": False,
+        }
+    _, zig, rtlib = tools
+    exe = install / "xc2_boot.exe"
+    if not exe.is_file():
+        return {
+            "mode": "package",
+            "ok": False,
+            "upgrade_needed": False,
+            "stale_steps": ["link"],
+            "reasons": ["xc2_boot.exe is not built yet"],
+            "reason": "xc2_boot.exe is not built yet",
+            "seeded": False,
+        }
+
+    patched = install / "build" / "exefs-patched"
+    exefs_dir = patched if (patched / "m3_state.json").is_file() and (patched / "main").is_file() else install / "exefs"
+    manifest = load_install_manifest(install)
+    stale_steps = []
+    reasons = []
+
+    # 1. Lift inputs (lifter + per-module sites + exefs)
+    want_lift = lift_inputs_hash(repo, exefs_dir)
+    prev_lift = manifest.get("lift")
+    lift_dir = install / "build" / "lift"
+    all_lifted = all((lift_dir / m / ("module_%s.cpp" % m)).is_file() for m in MODULES)
+    if isinstance(prev_lift, dict) and prev_lift != want_lift:
+        stale_steps.append("lift")
+        if prev_lift.get("tool") != want_lift.get("tool"):
+            reasons.append("lifter tool changed")
+        else:
+            prev_mods = prev_lift.get("modules") if isinstance(prev_lift.get("modules"), dict) else {}
+            changed = [m for m in MODULES if prev_mods.get(m) != want_lift["modules"].get(m)]
+            if changed:
+                reasons.append("hook tables or exefs changed (%s)" % ", ".join(changed))
+            else:
+                reasons.append("lift inputs changed")
+
+    # 2. Link inputs (xc2_rt.dll exported ABI + xc2_stub.cpp + lift + cpu) and runtime DLLs beside xc2_boot.exe
+    cpu_v = cpu_var or cpu_variant(zig)
+    want_link = link_inputs_hash(repo, install, rtlib, want_lift, cpu_v)
+    prev_link = manifest.get("link")
+    stamp = install / "build" / "link-stamp.json"
+    sig = runtime_signature(rtlib)
+    link_stale = False
+    if want_link is not None:
+        if prev_link is not None:
+            if prev_link != want_link:
+                link_stale = True
+                reasons.append("boot exe inputs or runtime ABI changed")
+        else:
+            if not (link_stamp_matches(stamp, sig) or exe_abi_compatible(exe, repo, install, rtlib)):
+                link_stale = True
+                reasons.append("xc2_boot.exe ABI does not match runtime/xc2_rt.dll")
+
+    cur_dlls = [dll.name for dll in sorted(Path(rtlib).parent.glob("*.dll"))]
+    cur_dll_lower = {name.lower() for name in cur_dlls}
+    out_of_sync_dlls = []
+    for dll in sorted(Path(rtlib).parent.glob("*.dll")):
+        dst = install / dll.name
+        if not dst.is_file() or not _files_equal(dll, dst):
+            out_of_sync_dlls.append(dll.name)
+    if out_of_sync_dlls:
+        link_stale = True
+        reasons.append("runtime DLLs out of sync (%s)" % ", ".join(out_of_sync_dlls))
+    prev_dlls = manifest.get("runtime_dlls")
+    if isinstance(prev_dlls, list):
+        obsolete_dlls = [
+            name for name in prev_dlls
+            if isinstance(name, str) and name.lower() not in cur_dll_lower and (install / name).is_file()
+        ]
+        if obsolete_dlls:
+            link_stale = True
+            reasons.append("obsolete runtime DLLs remain (%s)" % ", ".join(obsolete_dlls))
+    if link_stale:
+        stale_steps.append("link")
+
+    # 3. Shader cache & prefill inputs
+    spirv = install / "shader_cache" / "spirv"
+    scanned = (spirv / "results.tsv").is_file() and any(spirv.glob("*.spv"))
+    prefilled = install / "build" / "prefilled"
+    prefill_stamp = install / "build" / "prefill-stamp.json"
+    inst_sig = install_runtime_signature(install)
+    want_shaders = shader_inputs_hash(repo, install)
+    want_prefill = prefill_inputs_hash(want_shaders)
+    prev_shaders = manifest.get("shaders")
+    prev_prefill = manifest.get("prefill")
+    shaders_stale = False
+    if not scanned or not prefilled.is_file():
+        shaders_stale = True
+        reasons.append("shader cache or prefill is incomplete")
+    elif prev_shaders is not None and prev_shaders != want_shaders:
+        shaders_stale = True
+        reasons.append("shader translator or archive changed")
+    elif prev_prefill is not None and prev_prefill != want_prefill:
+        shaders_stale = True
+        reasons.append("shader prefill inputs changed")
+    elif prev_prefill is None and prefill_stamp.is_file() and inst_sig is not None and not link_stamp_matches(prefill_stamp, inst_sig):
+        shaders_stale = True
+        reasons.append("shader prefill stamp out of date")
+    if shaders_stale:
+        stale_steps.append("shaders")
+
+    seeded = False
+    if not stale_steps and seed_legacy:
+        changed = False
+        if prev_lift is None and all_lifted:
+            manifest["lift"] = want_lift
+            changed = True
+        if prev_link is None and want_link is not None:
+            manifest["link"] = want_link
+            changed = True
+        if prev_dlls is None:
+            manifest["runtime_dlls"] = cur_dlls
+            changed = True
+        if prev_shaders is None and scanned:
+            manifest["shaders"] = want_shaders
+            changed = True
+        if prev_prefill is None and prefilled.is_file():
+            manifest["prefill"] = want_prefill
+            changed = True
+        if changed:
+            try:
+                save_install_manifest(install, manifest, dry=False)
+                seeded = True
+            except OSError as exc:
+                # A read-only build/ or transient AV/sync-drive lock on .tmp must never turn a healthy install into a failure.
+                sys.stderr.write("manifest: could not seed install-manifest.json: %s\n" % exc)
+
+    ok = len(stale_steps) == 0
+    return {
+        "mode": "package",
+        "ok": ok,
+        "upgrade_needed": not ok,
+        "stale_steps": stale_steps,
+        "reasons": reasons,
+        "reason": "; ".join(reasons),
+        "seeded": seeded,
+    }
+
+
 def step_lift_package(r, repo, install, py, jobs):
     started = r.step("lift")
     exefs_dir = prepare_patched_exefs(r, repo, install)
@@ -1035,17 +1222,39 @@ def step_lift_package(r, repo, install, py, jobs):
     return r.end_step("lift", started, True)
 
 
-def copy_runtime_dlls(r, runtime_dir, install):
+def copy_runtime_dlls(r, runtime_dir, install, prev_dlls=None):
     """Every DLL the package put in runtime/ goes beside the exe: xc2_rt.dll, and the FFmpeg shared libraries the film's
     hardware decoders load. Nothing in the copy depends on the exe having just been built, so an install that keeps its
     exe still gets them - an in-place upgrade used to skip this copy and then fail to start with 0xC0000135
     (avutil-61.dll / avcodec-63.dll missing, issue #2). A runtime folder without FFmpeg is not an error: the runtime
-    then says "built without FFmpeg" and decodes films on the CPU."""
+    then says "built without FFmpeg" and decodes films on the CPU.
+
+    When `prev_dlls` (previously shipped runtime DLL names from install-manifest.json) is given, any obsolete shipped
+    DLL no longer present in `runtime_dir` is removed beside the exe; player-added DLLs are never touched."""
+    cur_paths = sorted(Path(runtime_dir).glob("*.dll"))
+    cur_lower = {dll.name.lower() for dll in cur_paths}
     n = 0
-    for dll in sorted(Path(runtime_dir).glob("*.dll")):
-        shutil.copy2(str(dll), str(Path(install) / dll.name))
+    for dll in cur_paths:
+        if not r.dry:
+            shutil.copy2(str(dll), str(Path(install) / dll.name))
         n += 1
-    r.log("  runtime DLLs: %d beside the exe" % n)
+    removed = []
+    if isinstance(prev_dlls, list):
+        for old_name in prev_dlls:
+            if not isinstance(old_name, str) or old_name.lower() in cur_lower:
+                continue
+            target = Path(install) / old_name
+            if target.is_file():
+                if not r.dry:
+                    try:
+                        target.unlink()
+                    except OSError:
+                        continue
+                removed.append(old_name)
+    if removed:
+        r.log("  runtime DLLs: %d beside the exe (removed obsolete: %s)" % (n, ", ".join(removed)))
+    else:
+        r.log("  runtime DLLs: %d beside the exe" % n)
     return n
 
 
@@ -1121,7 +1330,11 @@ def step_link_package(r, repo, install, zig, rtlib, jobs):
         if not r.dry and clear_high_entropy_va(exe):
             r.log("  patched %s: cleared HIGH_ENTROPY_VA" % exe.name)
         # The exe is kept across an upgrade; the DLLs still have to land next to it (issue #2).
-        copy_runtime_dlls(r, rtlib.parent, install)
+        copy_runtime_dlls(r, rtlib.parent, install, prev_dlls=manifest.get("runtime_dlls"))
+        cur_dlls = [dll.name for dll in sorted(Path(rtlib.parent).glob("*.dll"))]
+        if manifest.get("runtime_dlls") != cur_dlls:
+            manifest["runtime_dlls"] = cur_dlls
+            save_install_manifest(install, manifest, dry=r.dry)
         if not r.dry and sig is not None:
             stamp.parent.mkdir(parents=True, exist_ok=True)
             stamp.write_text(json.dumps(sig), encoding="utf-8")
@@ -1221,11 +1434,12 @@ def step_link_package(r, repo, install, zig, rtlib, jobs):
         return r.end_step("link", started, False, "the exe did not link")
     if not r.dry and exe.is_file() and clear_high_entropy_va(exe):
         r.log("  patched %s: cleared HIGH_ENTROPY_VA" % exe.name)
-    copy_runtime_dlls(r, rtlib.parent, install)
+    copy_runtime_dlls(r, rtlib.parent, install, prev_dlls=manifest.get("runtime_dlls"))
     finalize_m3_state(r, install)
+    manifest["runtime_dlls"] = [dll.name for dll in sorted(Path(rtlib.parent).glob("*.dll"))]
     if want_link is not None:
         manifest["link"] = want_link
-        save_install_manifest(install, manifest, dry=r.dry)
+    save_install_manifest(install, manifest, dry=r.dry)
     if not r.dry and sig is not None:
         stamp.parent.mkdir(parents=True, exist_ok=True)
         stamp.write_text(json.dumps(sig), encoding="utf-8")
@@ -2071,6 +2285,17 @@ def main():
         # a missing NXRT_NVN_EARLYZ_FS=auto turned distant geometry black and looked like a runtime regression).
         for key in sorted(GAME_ENV):
             print("%s=%s" % (key, GAME_ENV[key]))
+        return 0
+    if "--check-manifest" in sys.argv[1:]:
+        cap = argparse.ArgumentParser(description="check install-manifest alignment for a package install")
+        cap.add_argument("--check-manifest", action="store_true")
+        cap.add_argument("--repo", required=True)
+        cap.add_argument("--install", required=True)
+        cap.add_argument("--cpu", default=None)
+        cap.add_argument("--seed-legacy", action="store_true")
+        ca = cap.parse_args()
+        res = check_package_manifest(Path(ca.repo).resolve(), Path(ca.install).resolve(), cpu_var=ca.cpu, seed_legacy=ca.seed_legacy)
+        print(json.dumps(res, sort_keys=True))
         return 0
     ap = argparse.ArgumentParser(description="first run of the XC2 NS2 recompilation")
     ap.add_argument("--repo", required=True)

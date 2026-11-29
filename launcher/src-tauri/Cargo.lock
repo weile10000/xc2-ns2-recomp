@@ -4302,7 +4302,7 @@ dependencies = [
 
 [[package]]
 name = "xc2-launcher"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "flate2",
  "serde",

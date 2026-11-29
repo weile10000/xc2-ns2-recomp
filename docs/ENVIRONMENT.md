@@ -60,7 +60,7 @@ The stub link at the end of `build.ps1` always fails; that is by design and does
 | `<your romfs 3.0.1>\` | `bf2.ard`, `bf2.arh`, `stream\` — `NXRT_FS_ROMFS` at run time | 25.6 GB |
 | `<your dlc>\` | optional add-on content — `NXRT_AOC_DIR` | — |
 | `xc2\build\boot\shader_cache\` | the translated shaders (`spirv\<hash>.spv`) | — |
-| `%APPDATA%\Xenoblade2NS2RecompPC\save\` | save data | 1.1 MB |
+| `<install>\save\` (or `%APPDATA%\MPRRecomp\save` when `[fs] save_dir` is unset) | save data | 1.1 MB |
 | `work\` | scratch: dumps, logs, analysis output | git-ignored |
 
 ## 5. Tools

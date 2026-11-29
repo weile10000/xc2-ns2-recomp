@@ -108,6 +108,15 @@ New-Item -ItemType Directory -Force (Join-Path $Out 'runtime') | Out-Null
 Copy-Item $dll, $lib (Join-Path $Out 'runtime') -Force
 Say ("runtime       {0:N1} MB  (xc2_rt.dll + the import library)" -f (((Get-Item $dll).Length + (Get-Item $lib).Length) / 1MB))
 
+# The HUD and overlay text face (Source Han Sans SC, SIL OFL-1.1). One pan-CJK font covers Latin, kana, Hangul and the
+# CJK ideographs, so a machine with no Chinese or Korean system font still draws text instead of a row of '?'
+# (runtime/src/gfx/overlay.cpp). It goes in fonts/ next to the exe, the same folder the shared-font service reads.
+$overlayFont = Join-Path $root 'third_party\fefw-recomp\runtime\assets\fonts\SourceHanSansSC-Regular.otf'
+Need $overlayFont 'the bundled overlay font (third_party\fefw-recomp\runtime\assets\fonts)'
+New-Item -ItemType Directory -Force (Join-Path $Out 'fonts') | Out-Null
+Copy-Item $overlayFont (Join-Path $Out 'fonts') -Force
+Say ("fonts         {0:N1} MB  (Source Han Sans SC, OFL-1.1: HUD and overlay text)" -f ((Get-Item $overlayFont).Length / 1MB))
+
 # FFmpeg (GPL-3.0-or-later shared build): the film's hardware decoders (libavcodec + D3D11VA). The runtime loads them from
 # its own directory, so they go in runtime and the setup copies every runtime*.dll next to xc2_boot.exe. A package without
 # them still runs - every 4K opening falls back to the CPU decoders (8-17 fps against 30).
@@ -240,7 +249,7 @@ Say ("sources       {0:N1} MB  (hook tables, recompiler headers, the exe stub)" 
 # --- 5. licences -------------------------------------------------------------------------------------------------
 $lic = Join-Path $Out 'licenses'
 New-Item -ItemType Directory -Force $lic | Out-Null
-foreach ($f in @('LICENSE', 'THIRD_PARTY_NOTICES.md')) {
+foreach ($f in @('LICENSE', 'THIRD_PARTY_NOTICES.md', 'licenses\OFL-1.1.txt')) {
     $src = Join-Path $root $f
     if (Test-Path $src) { Copy-Item $src $lic -Force }
 }

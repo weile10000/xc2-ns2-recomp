@@ -1,4 +1,4 @@
-﻿# SPDX-License-Identifier: GPL-3.0-or-later
+# SPDX-License-Identifier: GPL-3.0-or-later
 # Check a package tree, or an install made from it, against the layout the release promises.
 #
 #   pwsh tools\build\verify-package.ps1 -Path D:\dist\xc2-package-0.1.3
@@ -45,6 +45,9 @@ function MaybeNeed([string]$rel) {
 }
 if ($Mode -eq 'package') {
     foreach ($n in $ffDlls) { MaybeNeed (Join-Path 'runtime' $n) }
+    # The bundled overlay face: without it a machine with no Chinese or Korean system font draws '?' for every HUD
+    # string taken from the game's message tables (overlay.cpp).
+    Need (Join-Path 'fonts' 'SourceHanSansSC-Regular.otf')
 } elseif (Test-Path -LiteralPath (Join-Path $Path 'runtime\avcodec-63.dll')) {
     # An install made from a package that carries them must have them beside the exe: that is where Windows looks,
     # and an in-place upgrade used to leave them behind (0xC0000135, issue #2).
