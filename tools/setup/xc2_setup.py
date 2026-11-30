@@ -22,7 +22,9 @@ import hashlib
 import json
 import os
 import re
+import shlex
 import shutil
+import signal
 import struct
 import subprocess
 import sys
@@ -43,7 +45,10 @@ def now():
 
 def _redact_home(text):
     home = os.path.expanduser("~")
-    return text.replace(home, "%USERPROFILE%") if home and home in text else text
+    if home and home in text:
+        repl = "$HOME" if sys.platform != "win32" else "%USERPROFILE%"
+        return text.replace(home, repl)
+    return text
 
 
 class Runner:
@@ -531,12 +536,85 @@ ZIG_FLAGS = ["-target", "x86_64-windows-gnu", "-std=c++20", "-O1", "-w", "-fno-e
 _CPU_VARIANTS = {}
 
 
+def payload_python_path(repo):
+    """Bundled Python interpreter in a release package (Windows or Linux), else None."""
+    repo = Path(repo)
+    for cand in (repo / "tools" / "python" / "python.exe", repo / "tools" / "python" / "bin" / "python3"):
+        if cand.is_file():
+            return cand
+    return None
+
+
+def payload_zig_path(repo):
+    """Bundled Zig toolchain in a release package (Windows or Linux), else None."""
+    repo = Path(repo)
+    for cand in (repo / "tools" / "build" / "zig" / "zig.exe", repo / "tools" / "build" / "zig" / "zig"):
+        if cand.is_file():
+            return cand
+    return None
+
+
+def payload_harness_path(repo):
+    """Bundled spirv_harness binary in a release package (Windows or Linux), else None."""
+    repo = Path(repo)
+    for cand in (repo / "tools" / "spirv_harness" / "spirv_harness.exe",
+                 repo / "tools" / "spirv_harness" / "spirv_harness"):
+        if cand.is_file():
+            return cand
+    return None
+
+
+def payload_spirv_val_path(repo):
+    """Bundled spirv-val binary in a release package (Windows or Linux), else None."""
+    repo = Path(repo)
+    for cand in (repo / "tools" / "spirv-val" / "spirv-val.exe", repo / "tools" / "spirv-val" / "spirv-val"):
+        if cand.is_file():
+            return cand
+    return None
+
+
+def win_path(p):
+    """Convert a POSIX path to Z:\\... for Windows binaries running under Proton/Wine."""
+    s = str(p)
+    if sys.platform == "win32":
+        return s
+    if re.match(r"^[A-Za-z]:[/\\]", s) or s.startswith("\\\\"):
+        return s
+    return "Z:" + os.path.abspath(s).replace("/", "\\")
+
+
+def resolve_windows_runner(runner_arg=None):
+    """Return (prefix_argv, extra_env) for launching a Windows .exe on the host OS."""
+    if sys.platform == "win32":
+        return [], {}
+    raw = (runner_arg if runner_arg is not None else os.environ.get("XC2_RUNNER", "")).strip()
+    extra = {}
+    if raw:
+        tokens = shlex.split(raw)
+        i = 0
+        while i < len(tokens) and "=" in tokens[i] and not tokens[i].startswith(("/", ".")):
+            k, v = tokens[i].split("=", 1)
+            if k and k.replace("_", "").isalnum():
+                extra[k] = v
+                i += 1
+            else:
+                break
+        if tokens[i:]:
+            return tokens[i:], extra
+    for cand in ("umu-run", "wine64", "wine"):
+        hit = shutil.which(cand)
+        if hit:
+            return [hit], extra
+    return [], extra
+
+
 def package_tools(repo):
     """(python, zig, xc2_rt.lib) when repo is a release package, else None."""
-    py = repo / "tools" / "python" / "python.exe"
-    zig = repo / "tools" / "build" / "zig" / "zig.exe"
+    repo = Path(repo)
+    py = payload_python_path(repo)
+    zig = payload_zig_path(repo)
     lib = repo / "runtime" / "xc2_rt.lib"
-    if py.is_file() and zig.is_file() and lib.is_file():
+    if py is not None and zig is not None and lib.is_file():
         return py, zig, lib
     return None
 
@@ -695,11 +773,11 @@ PYTHON_EXE = None
 def resolve_python(payload):
     """The interpreter to spawn the package's own scripts with: the one that exists now, not the one we started from.
 
-    Order: <payload>/tools/python/python.exe (what a package ships and where the migration just put it), then
+    Order: bundled package Python (what a package ships and where the migration just put it), then
     XC2_PYTHON if it still resolves (the launcher and new-test-install.ps1 export it), then sys.executable.
     """
-    cand = Path(payload) / "tools" / "python" / "python.exe"
-    if cand.is_file():
+    cand = payload_python_path(payload)
+    if cand is not None:
         return cand
     env = os.environ.get("XC2_PYTHON", "")
     if env and Path(env).is_file():
@@ -873,8 +951,8 @@ def step_doctor_package(r, repo, tools):
     r.log("  python %s" % py)
     r.log("  zig    %s (%s)" % (zig, cpu_variant(zig)))
     r.log("  runtime %s" % lib)
-    val = repo / "tools" / "spirv-val" / "spirv-val.exe"
-    if val.is_file():
+    val = payload_spirv_val_path(repo)
+    if val is not None:
         r.log("  spirv-val %s (optional; package setup skips per-shader validation)" % val)
     return r.end_step("doctor", started, True, "the package carries everything")
 
@@ -1156,6 +1234,7 @@ def lift_inputs_hash(repo, exefs_dir):
     exefs_dir = Path(exefs_dir)
     nx_roots = [
         repo / "tools" / "python" / "Lib" / "site-packages" / "nxrecomp",
+        *sorted((repo / "tools" / "python" / "lib").glob("python*/site-packages/nxrecomp")),
         repo / "third_party" / "nxrecomp" / "recomp" / "nxrecomp",
     ]
     nx_pairs = []
@@ -1216,7 +1295,7 @@ def shader_inputs_hash(repo, install):
             n = f.name.lower()
             if n.endswith(".pdb"):
                 continue
-            if n.endswith((".dll", ".exe", ".json")):
+            if n.endswith((".dll", ".exe", ".json", ".so", ".a")) or f.name == "spirv_harness":
                 pairs.append(("harness/" + f.name, f))
     for sdir in (repo / "tools" / "shader-cache", repo / "tools" / "shader" / "cache"):
         if sdir.is_dir():
@@ -1777,9 +1856,19 @@ def step_link_package(r, repo, install, zig, rtlib, jobs):
     return r.end_step("link", started, True)
 
 def _is_reparse_point(p):
-    """True for a junction or a symlink. `exists()» cannot tell a broken one from nothing at all."""
+    """True for a junction or a symlink. `exists()` cannot tell a broken one from nothing at all."""
+    path = Path(p)
+    if path.is_symlink():
+        return True
+    is_junc = getattr(path, "is_junction", None)
+    if callable(is_junc):
+        try:
+            if is_junc():
+                return True
+        except OSError:
+            pass
     try:
-        st = Path(p).lstat()
+        st = path.lstat()
     except OSError:
         return False
     return bool(getattr(st, "st_file_attributes", 0) & 0x400)   # FILE_ATTRIBUTE_REPARSE_POINT
@@ -1787,7 +1876,7 @@ def _is_reparse_point(p):
 
 def junction(link, target, r):
     # A moved install leaves these junctions pointing at the old absolute path (mklink /J stores an absolute target).
-    # `link.exists()» is then False - the target is gone - and `is_symlink()» is False, because a junction is not a
+    # `link.exists()` is then False - the target is gone - and `is_symlink()` is False, because a junction is not a
     # symlink, so the old code went on to mklink and that failed: the reparse point was still there. Setup then said
     # "could not link exefs" and could not repair an install that had only been renamed (issue #95).
     if link.exists() and not _is_reparse_point(link):
@@ -1801,13 +1890,22 @@ def junction(link, target, r):
             return 0
         if not r.dry:
             try:
-                link.rmdir()                        # removes the junction, never what it points at
+                if link.is_symlink() or os.name != "nt":
+                    link.unlink()
+                else:
+                    link.rmdir()                        # removes the junction, never what it points at
             except OSError:
                 pass
     r.log("  linking %s -> %s" % (link, target))
     if r.dry:
         return 0
     link.parent.mkdir(parents=True, exist_ok=True)
+    if os.name != "nt":
+        try:
+            os.symlink(os.path.abspath(target), str(link), target_is_directory=True)
+            return 0
+        except OSError:
+            return 1
     return subprocess.run(["cmd", "/c", "mklink", "/J", str(link), str(target)],
                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode
 
@@ -1954,18 +2052,6 @@ def discover_dlc_romfs(src_dir):
     return sorted(found.items())
 
 
-def _is_reparse_point(path):
-    if path.is_symlink():
-        return True
-    is_junc = getattr(path, "is_junction", None)
-    if callable(is_junc):
-        try:
-            return is_junc()
-        except OSError:
-            return False
-    return False
-
-
 def link_dlc(install, r, dump_hint=None):
     """Link each valid add-on's `romfs/` into `<install>/game/dlc-301/<id>/romfs` via per-DLC junctions.
 
@@ -1997,7 +2083,10 @@ def link_dlc(install, r, dump_hint=None):
     if not r.dry:
         if _is_reparse_point(dlc_root):
             # Replace legacy whole-folder junction with a real directory holding per-DLC junctions.
-            os.rmdir(dlc_root)
+            if dlc_root.is_symlink() or os.name != "nt":
+                dlc_root.unlink()
+            else:
+                os.rmdir(dlc_root)
         dlc_root.mkdir(parents=True, exist_ok=True)
     linked = 0
     for tid, target_romfs in addons:
@@ -2117,7 +2206,7 @@ def step_shaders_package(r, repo, install, py, jobs):
     """
     started = r.step("shaders")
     spirv = install / "shader_cache" / "spirv"
-    harness = repo / "tools" / "spirv_harness" / "spirv_harness.exe"
+    harness = payload_harness_path(repo)
     # Two halves, two markers: results.tsv says the archive was walked, "prefilled" says the headless run named what no
     # file contains. They are separate on purpose - a setup that dies between them used to look finished (12,132 in the
     # cache, 5 missing, black title) and every later setup skipped the step entirely.
@@ -2163,7 +2252,7 @@ def step_shaders_package(r, repo, install, py, jobs):
         ard = install / "romfs" / "bf2.ard"
         if not tool.is_file():
             return r.end_step("shaders", started, False, "the package has no tools/shader-cache/build_cache.py")
-        if not harness.is_file():
+        if harness is None or not harness.is_file():
             return r.end_step("shaders", started, False, "the package has no shader harness")
         if not ard.is_file():
             return r.end_step("shaders", started, False, "no bf2.ard under " + str(install / "romfs"))
@@ -2232,15 +2321,22 @@ def step_shaders_package(r, repo, install, py, jobs):
     if exe.is_file() and programs.is_file():
         patched = install / "build" / "exefs-patched"
         exefs_dir = patched if (patched / "m3_state.json").is_file() and (patched / "main").is_file() else install / "exefs"
-        env = launch_env(install)
-        env["NXRT_NVN_SHADER_CACHE"] = str(spirv)
-        r.log("  precompiling GPU pipeline cache from %s..." % programs.name)
-        r.note_progress("precompiling GPU pipeline cache")
-        rc = r.run([str(exe), "--exefs", str(exefs_dir), "--link", "host", "--gfx", "headless",
-                    "--prepare-shaders", "--log", str(install / "setup" / "prepare.log")],
-                   cwd=install, env=env)
-        if rc != 0:
-            r.log("  pipeline precompile returned exit %d (will retry automatically on launch)" % rc)
+        prefix, runner_env = resolve_windows_runner()
+        if sys.platform != "win32" and not prefix:
+            r.log("  pipeline precompile skipped: no Proton/Wine runner available")
+        else:
+            env = launch_env(install)
+            env.update(runner_env)
+            env["NXRT_NVN_SHADER_CACHE"] = win_path(spirv)
+            if sys.platform != "win32" and prefix and Path(prefix[-1]).name == "umu-run":
+                env.setdefault("GAMEID", "0")
+            r.log("  precompiling GPU pipeline cache from %s..." % programs.name)
+            r.note_progress("precompiling GPU pipeline cache")
+            cmd = prefix + [win_path(exe), "--exefs", win_path(exefs_dir), "--link", "host", "--gfx", "headless",
+                            "--prepare-shaders", "--log", win_path(install / "setup" / "prepare.log")]
+            rc = r.run(cmd, cwd=install, env=env)
+            if rc != 0:
+                r.log("  pipeline precompile returned exit %d (will retry automatically on launch)" % rc)
     return r.end_step("shaders", started, True)
 
 
@@ -2352,7 +2448,7 @@ def prefill_stderr_reason(path):
     return ""
 
 
-def prefill_package(r, repo, install, py, harness, spirv, seconds=40, jobs=0):
+def prefill_package(r, repo, install, py, harness, spirv, seconds=40, jobs=0, runner_arg=None):
     """Run the game headless once and translate whatever the archive scan could not name.
 
     A handful of blocks in 3.0.1 are in no file at all - the game builds them at run time - so scanning the archive
@@ -2369,24 +2465,28 @@ def prefill_package(r, repo, install, py, harness, spirv, seconds=40, jobs=0):
         shutil.rmtree(missing, ignore_errors=True)
     missing.mkdir(parents=True, exist_ok=True)
     env = {
-        "NXRT_NVN_DUMP_MISSING": str(missing),
+        "NXRT_NVN_DUMP_MISSING": win_path(missing),
         # Names the samplers that read the stencil plane through a float one, one line per (shader, binding); the patcher
         # below turns those into legal uint samplers. A fresh cache has no such lines without this (handover 125).
         "NXRT_NVN_DS_DEBUG": "1",
-        "NXRT_NVN_SHADER_CACHE": str(spirv),
+        "NXRT_NVN_SHADER_CACHE": win_path(spirv),
         # <install>/romfs, not game/romfs-301: that junction is made by the done step, which runs *after* this one, so a
         # fresh install had nothing there and the game died on RomFS 0x7D402 five seconds in (measured 2026-11-18).
-        "NXRT_FS_ROMFS": str(install / "romfs"),
-        "NXRT_FS_SAVE_DIR": str(install / "save"),
+        "NXRT_FS_ROMFS": win_path(install / "romfs"),
+        "NXRT_FS_SAVE_DIR": win_path(install / "save"),
         # The prefill is a real game run, only without a window: it initialises the audio device too, and the title
         # music then plays out of a "setup" that the player did not start (issue #105). Nothing here listens to it.
         "NXRT_AUDIO_SINK": "null",
     }
+    if (install / "nxrt.ini").is_file():
+        env["NXRT_INI"] = win_path(install / "nxrt.ini")
+    dlc_dir = install / "game" / "dlc-301"
+    if dlc_dir.is_dir():
+        env["NXRT_AOC_DIR"] = win_path(dlc_dir)
     log = install / "setup" / "prefill.log"
     errlog = install / "setup" / "prefill.err.txt"
     patched = install / "build" / "exefs-patched"
     exefs_dir = patched if (patched / "m3_state.json").is_file() and (patched / "main").is_file() else install / "exefs"
-    argv = [str(exe), "--exefs", str(exefs_dir), "--link", "host", "--gfx", "headless", "--log", str(log)]
     # rtld and main are the two modules every build loads first; a copy that lost them (an upgrade that moved the
     # ExeFS, a half-finished junction) fails inside the loader, and the loader's message used to be discarded with
     # stderr - so the pass looked like a crash with no cause (issue #122). Say it here instead.
@@ -2394,10 +2494,35 @@ def prefill_package(r, repo, install, py, harness, spirv, seconds=40, jobs=0):
     if absent:
         r.log("  prefill: the ExeFS at %s is missing %s" % (exefs_dir, ", ".join(absent)))
         return "the ExeFS the prefill loads from is incomplete (%s missing in %s)" % (", ".join(absent), exefs_dir)
+    prefix, runner_env = resolve_windows_runner(runner_arg)
+    if sys.platform != "win32" and not prefix:
+        r.log("  prefill: skipped (no Proton or Wine runner was found for xc2_boot.exe)")
+        return "no Proton or Wine runner was found to run xc2_boot.exe headless"
+    argv = prefix + [win_path(exe), "--exefs", win_path(exefs_dir), "--link", "host", "--gfx", "headless",
+                     "--log", win_path(log)]
     r.log("  prefill: the game runs headless for up to %d s to name the blocks no file contains" % seconds)
     full = os.environ.copy()
     full.update(launch_env(install))
     full.update(env)
+    full.update(runner_env)
+    if sys.platform != "win32":
+        if prefix and Path(prefix[-1]).name == "umu-run":
+            full.setdefault("GAMEID", "0")
+        if not full.get("STEAM_COMPAT_MOUNTS"):
+            home = Path.home().resolve()
+            shared = (Path("/mnt"), Path("/media"), Path("/run/media"))
+            mounts = []
+            for cand in (install, exefs_dir, install / "romfs", install / "game" / "dlc-301"):
+                try:
+                    rp = Path(os.path.realpath(cand))
+                except OSError:
+                    continue
+                if rp != Path("/") and not any(rp == s or s in rp.parents for s in shared) and rp != home and home not in rp.parents:
+                    s = str(rp)
+                    if ":" not in s and s not in mounts:
+                        mounts.append(s)
+            if mounts:
+                full["STEAM_COMPAT_MOUNTS"] = ":".join(mounts)
     # The runtime writes its own log file; stderr carries what cannot reach it, which is exactly the fatal line a
     # start-up failure prints (die(): "module file not found: <exefs>\\rtld"). It used to go to DEVNULL, so a crash
     # reached the setup page as a bare exit code and the reason was lost (issue #122).
@@ -2406,9 +2531,10 @@ def prefill_package(r, repo, install, py, harness, spirv, seconds=40, jobs=0):
         errfile = open(errlog, "wb")
     except OSError:
         errfile = subprocess.DEVNULL
+    popen_kw = {"start_new_session": True} if sys.platform != "win32" else {}
     try:
         p = subprocess.Popen(argv, cwd=str(install), env=full,
-                             stdout=subprocess.DEVNULL, stderr=errfile)
+                             stdout=subprocess.DEVNULL, stderr=errfile, **popen_kw)
     except OSError as e:
         if hasattr(errfile, "close"):
             errfile.close()
@@ -2446,7 +2572,13 @@ def prefill_package(r, repo, install, py, harness, spirv, seconds=40, jobs=0):
     finished = p.poll()
     killed = finished is None
     if killed:
-        p.kill()
+        if sys.platform != "win32":
+            try:
+                os.killpg(p.pid, signal.SIGKILL)
+            except OSError:
+                p.kill()
+        else:
+            p.kill()
         p.wait()
     if hasattr(errfile, "close"):
         errfile.close()
@@ -2605,13 +2737,21 @@ def ini_path_value(value, install):
     Absolute paths pinned the install to one drive letter, so moving or renaming the folder left every path
     pointing at the old place (issue #95). The runtime resolves relative paths against its working directory,
     which the launcher sets to the install folder before it starts xc2_boot.exe, and Explorer does the same for
-    a double-click. A path outside the install keeps its absolute form because there is nothing to be relative to.
+    a double-click. A path outside the install keeps its absolute form (converted to Z:\\... on POSIX) because
+    there is nothing to be relative to.
     """
+    p = Path(os.path.abspath(str(value)))
+    root = Path(os.path.abspath(str(install)))
+    try:
+        rel = p.relative_to(root)
+        return rel.as_posix() or "."
+    except ValueError:
+        pass
     try:
         rel = Path(value).resolve().relative_to(Path(install).resolve())
+        return rel.as_posix() or "."
     except (ValueError, OSError):
-        return str(value).replace("\\", "/")
-    return rel.as_posix() or "."
+        return win_path(value) if sys.platform != "win32" else str(value).replace("\\", "/")
 
 
 def write_ini(install, repo):
@@ -2777,8 +2917,8 @@ def main():
             if package_tools(repo) is not None:
                 out["reason"] = "the payload is still in the flat layout: the migration did not finish"
             else:
-                out["reason"] = ("not a release package: tools/python/python.exe, tools/build/zig/zig.exe "
-                                 "or runtime/xc2_rt.lib is missing")
+                out["reason"] = ("not a release package: tools/python/(python.exe|bin/python3), "
+                                 "tools/build/zig/(zig.exe|zig) or runtime/xc2_rt.lib is missing")
             # stdout carries the JSON the launcher parses; a human watching the console gets the same line.
             sys.stderr.write("migrate-layout: %s\n" % out["reason"])
         print(json.dumps(out, sort_keys=True))
@@ -2797,7 +2937,11 @@ def main():
                     help="parallel compiles for the lift; 0 keeps the build script's own default")
     ap.add_argument("--dry-run", action="store_true")
     ap.add_argument("--skip", default="", help="comma separated steps to skip")
+    ap.add_argument("--runner", default=None,
+                    help="Proton or Wine runner command used to run xc2_boot.exe on Linux")
     a = ap.parse_args()
+    if a.runner is not None and a.runner.strip():
+        os.environ["XC2_RUNNER"] = a.runner.strip()
 
     repo = Path(a.repo).resolve()
     install = Path(a.install).resolve()
@@ -2824,8 +2968,8 @@ def main():
         return restart_from_payload(repo, sys.argv[1:])
     r.log("layout  %s" % repo)
     PYTHON_EXE = resolve_python(repo)
-    if (repo / "tools" / "python" / "python.exe").is_file():
-        # The launcher exports <root>/tools/python/python.exe on every start, so an install that was migrated by an
+    if payload_python_path(repo) is not None:
+        # The launcher exports <root>/tools/python/... on every start, so an install that was migrated by an
         # earlier run still hands this process a dead path. Children inherit the variable; point it at the real one.
         os.environ["XC2_PYTHON"] = str(PYTHON_EXE)
 
@@ -2848,7 +2992,7 @@ def main():
         # "unpack the package again".
         if a.package or repo.name.lower() == "app":
             r.log("ERROR   %s is a release install but the package payload is incomplete" % repo)
-            r.log("        expected tools/python/python.exe, tools/build/zig/zig.exe and runtime/xc2_rt.lib")
+            r.log("        expected tools/python/(python.exe|bin/python3), tools/build/zig/(zig.exe|zig) and runtime/xc2_rt.lib")
             r.log("        unpack the release package again over this folder; nothing was changed")
             r.write_status(state="error", note="the package payload is incomplete")
             return 2

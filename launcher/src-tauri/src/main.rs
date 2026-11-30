@@ -92,7 +92,7 @@ const LAYOUT_MARKER: &str = ".migrating";
 /// The package's own interpreter under `tools/`, when the payload carries one: tools/python/python.exe (Windows) or
 /// tools/python/bin/python3 (Linux), the same two paths `setup::package_python` picks from. A payload without one is a
 /// checkout, or a package that is not complete.
-fn payload_python(payload: &Path) -> Option<PathBuf> {
+pub(crate) fn payload_python(payload: &Path) -> Option<PathBuf> {
     let python = payload.join("tools").join("python");
     let exe = python.join("python.exe");
     if exe.is_file() {
@@ -785,6 +785,7 @@ fn start_setup(app: AppHandle, state: State<Arc<setup::Shared>>) -> Result<(), S
     let shared = state.inner().clone();
     shared.cancel.store(false, Ordering::SeqCst);
     let jobs = jobs_of(&cfg);
+    let runner_cfg = cfg.runner.clone();
     std::thread::spawn(move || {
         let a1 = app.clone();
         let a2 = app.clone();
@@ -794,7 +795,7 @@ fn start_setup(app: AppHandle, state: State<Arc<setup::Shared>>) -> Result<(), S
         let emit_log = move |lines: Vec<String>| {
             let _ = a2.emit("setup-log", lines);
         };
-        let end = setup::run(&shared, &p, jobs, &emit, &emit_log);
+        let end = setup::run(&shared, &p, jobs, &runner_cfg, &emit, &emit_log);
         let _ = app.emit("setup-status", end);
     });
     Ok(())
@@ -828,7 +829,7 @@ fn play(app: AppHandle, state: State<Arc<setup::Shared>>, safe_mode: Option<bool
     play::start(&app, &p, &exe_dir(), cfg.minimize_on_play, &cfg.runner, safe_mode.unwrap_or(false))
 }
 
-/// Linux: whether Steam is installed and the shortcut to fefw.exe exists.
+/// Linux: whether Steam is installed and the shortcut to xc2_boot.exe exists.
 #[tauri::command]
 async fn steam_status(app: AppHandle) -> steam::State {
     // off the main thread: it reads the dump folder and walks /proc
@@ -844,7 +845,7 @@ async fn steam_status(app: AppHandle) -> steam::State {
     .unwrap_or(none)
 }
 
-/// Linux: adds fefw.exe to Steam as a non-Steam game. Steam has to be closed for that: when it runs, the player is asked first.
+/// Linux: adds xc2_boot.exe directly to Steam as a non-Steam game so Steam runs it with whichever Proton / compatibility tool the user selects.
 #[tauri::command]
 async fn add_to_steam(app: AppHandle) -> Result<String, String> {
     use tauri_plugin_dialog::{MessageDialogButtons, MessageDialogKind};
@@ -852,7 +853,7 @@ async fn add_to_steam(app: AppHandle) -> Result<String, String> {
     let p = paths(&cfg)?;
     let exe = p.exe();
     if !exe.is_file() {
-        return Err("fefw.exe is not built yet. Run Set up first.".into());
+        return Err("xc2_boot.exe is not built yet. Run Set up first.".into());
     }
     let close = if steam::state(&exe).running {
         app.dialog()
@@ -867,13 +868,36 @@ async fn add_to_steam(app: AppHandle) -> Result<String, String> {
     if steam::state(&exe).running && !close {
         return Err("Not added: Steam is still running.".into());
     }
-    // the upscaler DLLs next to the launcher: fefw.exe finds them by itself when the run folder is the install folder
-    let launcher_dir = (p.game_dir != exe_dir()).then(|| dump::game_path(&exe_dir()));
+    let launcher_dir = exe_dir();
     let game_dir = p.game_dir.clone();
-    // what fefw.ini points the game at, for Flatpak Steam's sandbox
-    let mut reads = vec![p.game_dir.clone(), p.romfs.clone(), p.plain_exefs(), exe_dir()];
+    // what nxrt.ini / symlinks point the game at, for STEAM_COMPAT_MOUNTS and Flatpak Steam's sandbox
+    let mut reads = vec![p.game_dir.clone(), p.romfs.clone(), p.plain_exefs(), launcher_dir.clone()];
     reads.extend(p.dlc.clone());
-    tauri::async_runtime::spawn_blocking(move || steam::add(&exe, &game_dir, launcher_dir.as_deref(), &reads, close)).await.map_err(|e| e.to_string())?
+    for link in [
+        p.romfs.clone(),
+        p.plain_exefs(),
+        p.game_dir.join("romfs"),
+        p.game_dir.join("exefs"),
+        p.game_dir.join("game").join("romfs-301"),
+    ] {
+        if let Ok(c) = fs::canonicalize(&link) {
+            reads.push(c);
+        }
+    }
+    if let Ok(rd) = fs::read_dir(p.game_dir.join("game").join("dlc-301")) {
+        for e in rd.flatten() {
+            if let Ok(c) = fs::canonicalize(e.path().join("romfs")) {
+                reads.push(c);
+            }
+        }
+    }
+
+    let script = steam::write_steam_run_script(&p, &launcher_dir, &reads)?;
+    tauri::async_runtime::spawn_blocking(move || {
+        steam::add_with_script(&exe, &game_dir, None, &reads, close, Some(&script))
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
@@ -1189,12 +1213,17 @@ fn start_report(app: AppHandle) -> Result<String, String> {
     let cfg = load_config(&app);
     let repo = need_repo(&cfg)?;
     let dir = game_dir_of(&cfg, &repo);
-    let (py, script) = if let Some(tools) = package_tools() {
-        (tools.join("python").join("python.exe"), tools.join("report.py"))
-    } else {
-        let py = std::env::var_os("XC2_PYTHON").map(PathBuf::from).unwrap_or_else(|| PathBuf::from("python"));
-        (py, repo.join("tools").join("report.py"))
-    };
+    let payload = payload_root(&exe_dir());
+    let tools = package_tools();
+    let py = payload_python(&payload)
+        .or_else(|| tools.as_ref().and_then(|t| t.parent().and_then(payload_python)))
+        .or_else(|| std::env::var_os("XC2_PYTHON").map(PathBuf::from))
+        .unwrap_or_else(|| PathBuf::from(if cfg!(windows) { "python" } else { "python3" }));
+    let script = tools
+        .as_ref()
+        .map(|t| t.join("report.py"))
+        .filter(|p| p.is_file())
+        .unwrap_or_else(|| repo.join("tools").join("report.py"));
     if !script.is_file() {
         return Err("tools/report.py is not in this folder.".into());
     }
@@ -1202,6 +1231,27 @@ fn start_report(app: AppHandle) -> Result<String, String> {
     fs::create_dir_all(&reports).map_err(|e| e.to_string())?;
     let mut c = std::process::Command::new(&py);
     c.arg(&script).current_dir(&dir);
+    #[cfg(not(windows))]
+    {
+        if !cfg.runner.trim().is_empty() {
+            c.env("XC2_RUNNER", cfg.runner.trim());
+        } else if let Ok(words) = play::runner("") {
+            let joined = words
+                .iter()
+                .map(|w| {
+                    if w.chars().any(|ch| ch.is_whitespace() || ch == '"') {
+                        format!("\"{}\"", w.replace('"', "\\\""))
+                    } else {
+                        w.clone()
+                    }
+                })
+                .collect::<Vec<_>>()
+                .join(" ");
+            if !joined.is_empty() {
+                c.env("XC2_RUNNER", joined);
+            }
+        }
+    }
     setup::host_env(&mut c);
     c.spawn().map_err(|e| format!("cannot start {}: {e}", py.display()))?;
     Ok(reports.to_string_lossy().to_string())
@@ -1421,6 +1471,11 @@ fn restart_launcher(app: AppHandle) -> Result<(), String> {
 }
 
 fn main() {
+    #[cfg(target_os = "linux")]
+    if std::env::var_os("GTK_USE_PORTAL").is_none() && std::env::var_os("DBUS_SESSION_BUS_ADDRESS").is_some() {
+        // Route GTK3 GtkFileChooserNative dialogs (tauri-plugin-dialog) through xdg-desktop-portal on KDE/GNOME/etc.
+        std::env::set_var("GTK_USE_PORTAL", "1");
+    }
     // #92 phase 2: a package install keeps its program files in <install>/app. An install from before that (or a zip
     // unpacked by hand) still has them flat: the engine moves them once, here, before anything reads a path. A failure
     // only logs and the launcher runs in the flat layout.

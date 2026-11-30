@@ -9,7 +9,10 @@ built on your machine from your own dump, and the shaders are translated from it
 
 Start here
 ----------
-1. Run  xc2-launcher.exe
+1. Run  xc2-launcher.exe  (Windows) or  ./xc2-launcher.AppImage  (Linux).
+   On Linux, xc2_boot.exe still targets Windows and runs through Proton (Steam's
+   Proton or umu-run) or Wine; you can override the runner in Settings and add
+   the game to Steam with "Add to Steam".
 2. "Game files": pick the folder that holds exefs/ and romfs/, or press .nup and
    pick a package you made; then press "Use these game files".
 3. Press "Set up". It takes 8-15 minutes (537 translation units, then about
@@ -84,11 +87,12 @@ If something goes wrong
 -----------------------
 Run this and attach the zip it prints to the issue:
 
-  app\tools\python\python.exe app\tools\report.py
+  Windows: app\tools\python\python.exe app\tools\report.py
+  Linux:   app/tools/python/bin/python3 app/tools/report.py
 
 It starts the game once with the diagnostics on, then packs the log, the
-validation output and your settings into work\reports\report-<stamp>.zip.
-No PowerShell 7, no .NET: the Python in app\tools\python runs it.
+validation output and your settings into work/reports/report-<stamp>.zip.
+No PowerShell 7, no .NET: the Python in app/tools/python runs it.
 
 Your own files
 --------------

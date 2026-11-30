@@ -104,6 +104,8 @@ The scale is `raw = PFM / 2.78`; a tonemapped PNG is not a number.
 | file | what |
 |---|---|
 | `make-package.ps1` | assembles the portable tree: launcher, `xc2_rt.dll` + import library, the tools that compile the lifted code (Python, Zig, spirv-val, harness), and the setup program. Contains no game file. |
+| `make_linux_package.py` | Linux counterpart: cross-compiles `xc2_rt.dll` via `cmake/xwin-msvc.cmake`, builds `xc2-launcher.AppImage`, bundles Linux tools, and packs `XC2-package-dist-<version>-linux-x64.tar.gz` |
+| `cmake/xwin-msvc.cmake` | CMake toolchain file for cross-compiling Windows x64 MSVC-ABI targets on Linux with `clang-cl`, `lld-link`, and `xwin` |
 | `PACKAGE-README.txt` | the readme that ships inside that tree |
 
 ## The rest of build/

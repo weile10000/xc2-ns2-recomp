@@ -52,7 +52,6 @@ class TestRawDumpAndDlc(unittest.TestCase):
                 "0100e95004039063": jp_voice,
             })
 
-    @unittest.skipUnless(sys.platform == "win32", "NTFS junction test requires Windows")
     def test_link_dlc_normalizes_nested_layout_and_replaces_legacy_junction(self):
         with tempfile.TemporaryDirectory() as td:
             base = Path(td)
@@ -66,11 +65,9 @@ class TestRawDumpAndDlc(unittest.TestCase):
             (torna / "torna.bin").write_bytes(b"ok")
             (jp_voice / "jp.bin").write_bytes(b"ok")
 
-            # Seed a legacy whole-folder junction at install/game/dlc-301 -> dump
+            # Seed a legacy whole-folder junction/symlink at install/game/dlc-301 -> dump
             legacy = install / "game" / "dlc-301"
-            legacy.parent.mkdir(parents=True, exist_ok=True)
-            subprocess.run(["cmd", "/c", "mklink", "/J", str(legacy), str(dump)],
-                           check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            self.assertEqual(xc2_setup.junction(legacy, dump, _FakeRunner()), 0)
 
             old_env = os.environ.get("XC2_AOC_DIR")
             os.environ["XC2_AOC_DIR"] = str(dump)

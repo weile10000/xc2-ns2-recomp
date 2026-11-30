@@ -87,11 +87,15 @@ impl Paths {
         match &self.package {
             Some(t) => package_python(t),
             None => {
-                let venv = self.repo.join("tools").join(".venv").join("Scripts").join("python.exe");
+                let venv = if cfg!(windows) {
+                    self.repo.join("tools").join(".venv").join("Scripts").join("python.exe")
+                } else {
+                    self.repo.join("tools").join(".venv").join("bin").join("python")
+                };
                 if venv.is_file() {
                     venv
                 } else {
-                    python_path().unwrap_or_else(|| PathBuf::from("python"))
+                    python_path().unwrap_or_else(|| PathBuf::from(if cfg!(windows) { "python" } else { "python3" }))
                 }
             }
         }
@@ -805,17 +809,21 @@ fn describe(cmd: &Command) -> String {
         .file_name()
         .map(|s| s.to_string_lossy().to_string())
         .unwrap_or_else(|| cmd.get_program().to_string_lossy().to_string());
-    let home = std::env::var("USERPROFILE").unwrap_or_default();
+    let (home, repl) = if cfg!(windows) {
+        (std::env::var("USERPROFILE").unwrap_or_default(), "%USERPROFILE%")
+    } else {
+        (std::env::var("HOME").unwrap_or_default(), "$HOME")
+    };
     let mut out = prog;
     for a in cmd.get_args() {
-        let s = if home.is_empty() { a.to_string_lossy().to_string() } else { a.to_string_lossy().replace(&home, "%USERPROFILE%") };
+        let s = if home.is_empty() { a.to_string_lossy().to_string() } else { a.to_string_lossy().replace(&home, repl) };
         out.push(' ');
         out.push_str(&s);
     }
     out
 }
 
-/// The interpreter the setup engine runs: XC2_PYTHON, else python.exe on PATH.
+/// The interpreter the setup engine runs: XC2_PYTHON, else python on PATH.
 fn python_path() -> Option<PathBuf> {
     if let Some(p) = std::env::var_os("XC2_PYTHON") {
         let p = PathBuf::from(p);
@@ -823,7 +831,11 @@ fn python_path() -> Option<PathBuf> {
             return Some(p);
         }
     }
-    find_tool(&["python.exe"], &[])
+    if cfg!(windows) {
+        find_tool(&["python.exe"], &[])
+    } else {
+        find_tool(&["python3", "python"], &[])
+    }
 }
 
 fn local_appdata(rel: &str) -> PathBuf {
@@ -846,6 +858,24 @@ pub struct Tool {
 pub fn check_tools(package: bool) -> Vec<Tool> {
     if package {
         return vec![]; // everything the release package needs is in it
+    }
+    if cfg!(not(windows)) {
+        let cargo_xwin = std::env::var_os("HOME").map(PathBuf::from).unwrap_or_default().join(".cargo").join("bin").join("xwin");
+        let items: Vec<(&str, Option<PathBuf>, &str)> = vec![
+            ("LLVM (clang-cl)", find_tool(&["clang-cl"], &[]), "Install Clang / LLVM (clang-cl, lld-link, llvm-lib, llvm-rc, llvm-mt)."),
+            ("LLD linker (lld-link)", find_tool(&["lld-link"], &[]), "Install LLVM/LLD (lld-link)."),
+            ("xwin", find_tool(&["xwin"], &[cargo_xwin]), "Install xwin (`cargo install xwin`) for WinSDK/CRT cross-compilation."),
+            ("NASM", find_tool(&["nasm"], &[]), "Install nasm (`pacman -S nasm` / `apt install nasm`)."),
+            ("CMake", find_tool(&["cmake"], &[]), "Install CMake 3.25 or newer."),
+            ("Ninja", find_tool(&["ninja"], &[]), "Install Ninja."),
+            ("Python 3", python_path(), "Install Python 3 with capstone, lz4, and zstandard, or set XC2_PYTHON."),
+            (".NET SDK", find_tool(&["dotnet"], &[]), "Install .NET 10 SDK."),
+            ("Git", find_tool(&["git"], &[]), "Install Git."),
+        ];
+        return items
+            .into_iter()
+            .map(|(name, p, hint)| Tool { name: name.into(), ok: p.is_some(), found: p.map(|p| crate::dump::fwd(&p)).unwrap_or_default(), hint: hint.into() })
+            .collect();
     }
     let pf = |rel: &str| PathBuf::from(std::env::var("ProgramFiles").unwrap_or_else(|_| r"C:\Program Files".into())).join(rel);
     let pf86 = |rel: &str| PathBuf::from(std::env::var("ProgramFiles(x86)").unwrap_or_else(|_| r"C:\Program Files (x86)".into())).join(rel);
@@ -1039,15 +1069,16 @@ fn engine_script(repo: &Path) -> PathBuf {
 
 /// Runs the setup engine (engine/xc2_setup.py). The launcher is only the view: the engine writes setup/status.json and the
 /// checklist above reads it back.
-fn run_steps(r: &Runner, p: &Paths, _jobs: usize) -> Result<bool, String> {
+fn run_steps(r: &Runner, p: &Paths, _jobs: usize, runner: &str) -> Result<bool, String> {
     let engine = engine_script(&p.repo);
     if !engine.is_file() {
         return Err(format!("the setup engine was not found at {}", engine.display()));
     }
     if python_path().is_none() && !p.python().is_file() {
-        return Err("Python was not found. Install Python 3.12 with zstandard, or set XC2_PYTHON to its python.exe.".into());
+        return Err("Python was not found. Install Python 3.12+ with zstandard, or set XC2_PYTHON.".into());
     }
     let mut c = Command::new(p.python());
+    host_env(&mut c);
     c.arg("-u")
         .arg(&engine)
         .arg("--repo")
@@ -1065,6 +1096,31 @@ fn run_steps(r: &Runner, p: &Paths, _jobs: usize) -> Result<bool, String> {
         // and reports the toolchain missing on a machine that builds.
         .arg("--skip")
         .arg(if p.package.is_some() { "" } else { "doctor" });
+    #[cfg(not(windows))]
+    {
+        let runner_arg = if !runner.trim().is_empty() {
+            runner.trim().to_string()
+        } else if let Ok(words) = crate::play::runner("") {
+            words
+                .iter()
+                .map(|w| {
+                    if w.chars().any(|ch| ch.is_whitespace() || ch == '"') {
+                        format!("\"{}\"", w.replace('"', "\\\""))
+                    } else {
+                        w.clone()
+                    }
+                })
+                .collect::<Vec<_>>()
+                .join(" ")
+        } else {
+            String::new()
+        };
+        if !runner_arg.is_empty() {
+            c.arg("--runner").arg(&runner_arg);
+        }
+    }
+    #[cfg(windows)]
+    let _ = runner;
     if let Some(dlc) = &p.dlc {
         c.env("XC2_AOC_DIR", dlc);
     }
@@ -1165,13 +1221,13 @@ fn run_steps_legacy(r: &Runner, p: &Paths, jobs: usize) -> Result<bool, String> 
 }
 
 /// Runs the whole setup on this thread. Returns the final progress (done, cancelled or error).
-pub fn run(shared: &Arc<Shared>, p: &Paths, jobs: usize, emit: &(dyn Fn(Progress) + Sync), emit_log: &(dyn Fn(Vec<String>) + Sync)) -> Progress {
+pub fn run(shared: &Arc<Shared>, p: &Paths, jobs: usize, runner: &str, emit: &(dyn Fn(Progress) + Sync), emit_log: &(dyn Fn(Vec<String>) + Sync)) -> Progress {
     // work/ is a player folder in the install root: in a package p.repo is <install>/app, and this used to create app/work
     let _ = fs::create_dir_all(p.game_dir.join("work"));
     let file = fs::OpenOptions::new().create(true).append(true).open(p.log()).ok();
     let r = Runner { shared, emit, emit_log, log_file: Mutex::new(file), log_path: p.log() };
     r.log(vec![format!("--- setup: dump exefs {}, romfs {}", crate::dump::fwd(&p.exefs), crate::dump::fwd(&p.romfs))]);
-    let end = match run_steps(&r, p, jobs) {
+    let end = match run_steps(&r, p, jobs, runner) {
         Ok(true) => Progress { state: "done".into(), message: "Setup finished. Press Play.".into(), ..Default::default() },
         Ok(false) => Progress { state: "cancelled".into(), message: "Paused. Set up continues where it stopped.".into(), ..Default::default() },
         Err(e) => {

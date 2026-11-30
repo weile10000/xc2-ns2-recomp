@@ -217,24 +217,52 @@ pub fn extract_zip(archive: &Path, dst: &Path) -> Result<(), String> {
 
 fn extract_7z_via_tar(archive: &Path, dst: &Path) -> Result<(), String> {
     fs::create_dir_all(dst).map_err(|e| format!("cannot create staging dir: {e}"))?;
-    let mut cmd = Command::new("tar");
-    cmd.arg("-xf").arg(archive).arg("-C").arg(dst);
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
-        cmd.creation_flags(0x0800_0000);
+        let mut cmd = Command::new("tar");
+        cmd.arg("-xf").arg(archive).arg("-C").arg(dst).creation_flags(0x0800_0000);
+        let out = cmd.output().map_err(|e| {
+            format!("Cannot run system tar to extract .7z ({e}). Please extract the .7z archive manually and import the folder.")
+        })?;
+        if !out.status.success() {
+            let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+            return Err(format!(
+                "Could not extract .7z archive ({}). Please extract it with 7-Zip and import the folder.",
+                if stderr.is_empty() { "unsupported format".into() } else { stderr }
+            ));
+        }
+        return Ok(());
     }
-    let out = cmd.output().map_err(|e| {
-        format!("Cannot run system tar to extract .7z ({e}). Please extract the .7z archive manually and import the folder.")
-    })?;
-    if !out.status.success() {
-        let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+    #[cfg(not(windows))]
+    {
+        let out_flag = format!("-o{}", dst.display());
+        let tools: [(&str, Vec<String>); 4] = [
+            ("bsdtar", vec!["-xf".into(), archive.to_string_lossy().into_owned(), "-C".into(), dst.to_string_lossy().into_owned()]),
+            ("7z", vec!["x".into(), "-y".into(), out_flag.clone(), archive.to_string_lossy().into_owned()]),
+            ("7zz", vec!["x".into(), "-y".into(), out_flag, archive.to_string_lossy().into_owned()]),
+            ("tar", vec!["-xf".into(), archive.to_string_lossy().into_owned(), "-C".into(), dst.to_string_lossy().into_owned()]),
+        ];
+        let mut last_err = String::new();
+        for (prog, args) in tools {
+            let mut cmd = Command::new(prog);
+            cmd.args(&args);
+            crate::setup::host_env(&mut cmd);
+            match cmd.output() {
+                Ok(out) if out.status.success() => return Ok(()),
+                Ok(out) => {
+                    let s = String::from_utf8_lossy(&out.stderr).trim().to_string();
+                    last_err = format!("{prog}: {}", if s.is_empty() { "failed".into() } else { s });
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(e) => last_err = format!("{prog}: {e}"),
+            }
+        }
         return Err(format!(
-            "Could not extract .7z archive ({}). Please extract it with 7-Zip and import the folder.",
-            if stderr.is_empty() { "unsupported format".into() } else { stderr }
+            "Could not extract .7z archive ({}). Install libarchive/bsdtar or p7zip (7z), or extract the archive manually and import the folder.",
+            if last_err.is_empty() { "no bsdtar, 7z, or 7zz found on PATH".into() } else { last_err }
         ));
     }
-    Ok(())
 }
 
 fn copy_dir_merge(src: &Path, dst: &Path) -> Result<(), String> {

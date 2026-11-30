@@ -567,7 +567,7 @@ fn iso8601_utc(secs: u64) -> String {
 /// is used as it is. The stage is thrown away when anything fails, so a half-assembled tree never reaches the install.
 fn assemble_app(top: &Path) -> Result<PathBuf, String> {
     let app = top.join("app");
-    if app.join("tools").join("python").join("python.exe").is_file() {
+    if crate::payload_python(&app).is_some() {
         // a package that already ships app/ carries its own marker; keep it in step with the version at the root anyway, so
         // the install never records a version the package does not have
         write_payload_marker(top, &app);
@@ -587,7 +587,7 @@ fn assemble_app(top: &Path) -> Result<PathBuf, String> {
             rename_retry(&src, &app.join(name)).map_err(|e| format!("cannot move {} into {}: {e}", src.display(), app.display()))?;
             moved.push(name);
         }
-        if moved.is_empty() && !app.join("tools").join("python").join("python.exe").is_file() {
+        if moved.is_empty() && crate::payload_python(&app).is_none() {
             return Err(format!("the package has no payload to install (no {} under {})", PAYLOAD_DIRS.join("/, "), top.display()));
         }
         Ok(())
@@ -1140,6 +1140,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(windows)]
     fn install_rolls_back_the_app_swap_when_the_payload_is_in_use() {
         // A handle under app/ (the running launcher's own loaded files are one) keeps Windows from renaming the folder.
         // The root files were already replaced by then: they have to go back too.
@@ -1235,18 +1236,19 @@ mod tests {
 
     #[test]
     fn release_selection_includes_prereleases_and_picks_dist_zip() {
+        let suffix = PACKAGE.0;
         let list = serde_json::json!([
             {
                 "tag_name": "v0.2.3-draft",
                 "draft": true,
                 "prerelease": true,
-                "assets": [{"name": "XC2-package-dist-0.2.3.zip", "browser_download_url": "https://x/0.2.3.zip", "size": 10, "digest": "sha256:aa"}]
+                "assets": [{"name": format!("XC2-package-dist-0.2.3{suffix}"), "browser_download_url": "https://x/0.2.3", "size": 10, "digest": "sha256:aa"}]
             },
             {
                 "tag_name": "v0.2.1",
                 "draft": false,
                 "prerelease": true,
-                "assets": [{"name": "XC2-package-dist-0.2.1.zip", "browser_download_url": "https://x/0.2.1.zip", "size": 20, "digest": "sha256:bb"}]
+                "assets": [{"name": format!("XC2-package-dist-0.2.1{suffix}"), "browser_download_url": "https://x/0.2.1", "size": 20, "digest": "sha256:bb"}]
             },
             {
                 "tag_name": "v0.2.2",
@@ -1254,13 +1256,13 @@ mod tests {
                 "prerelease": true,
                 "assets": [
                     {"name": "xc2-launcher-0.2.2-src.zip", "browser_download_url": "https://x/src.zip", "size": 1, "digest": "sha256:cc"},
-                    {"name": "XC2-package-dist-0.2.2.zip", "browser_download_url": "https://x/0.2.2.zip", "size": 30, "digest": "sha256:dd"}
+                    {"name": format!("XC2-package-dist-0.2.2{suffix}"), "browser_download_url": "https://x/0.2.2", "size": 30, "digest": "sha256:dd"}
                 ]
             }
         ]);
         let rel = select_latest_release(&list).unwrap();
         assert_eq!(rel.version, "0.2.2");
-        assert_eq!(rel.asset_name, "XC2-package-dist-0.2.2.zip");
+        assert_eq!(rel.asset_name, format!("XC2-package-dist-0.2.2{suffix}"));
         assert_eq!(rel.sha256, "dd");
     }
 

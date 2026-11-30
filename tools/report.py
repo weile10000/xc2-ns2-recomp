@@ -19,14 +19,61 @@ import datetime
 import json
 import os
 import re
+import shlex
+import shutil
+import signal
 import subprocess
 import sys
 import time
 import zipfile
 
-ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))   # <install>\tools\report.py -> <install>
+_SCRIPT_PARENT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+if (
+    os.path.basename(_SCRIPT_PARENT).lower() == "app"
+    and not os.path.isfile(os.path.join(_SCRIPT_PARENT, "xc2_boot.exe"))
+    and os.path.isfile(os.path.join(os.path.dirname(_SCRIPT_PARENT), "xc2_boot.exe"))
+):
+    ROOT = os.path.dirname(_SCRIPT_PARENT)
+else:
+    ROOT = _SCRIPT_PARENT
+PAYLOAD_ROOT = os.path.join(ROOT, "app") if os.path.isdir(os.path.join(ROOT, "app")) else ROOT
 
 VUID_RE = re.compile(r"(VUID-[A-Za-z0-9_-]+|Undefined-Value-[A-Za-z]+)")
+
+
+def win_path(p):
+    """Convert a POSIX path to a Z:\\... path for Windows binaries running under Proton/Wine."""
+    s = str(p)
+    if sys.platform == "win32":
+        return s
+    if re.match(r"^[A-Za-z]:[/\\]", s) or s.startswith("\\\\"):
+        return s
+    return "Z:" + os.path.abspath(s).replace("/", "\\")
+
+
+def resolve_runner():
+    """Return (prefix_argv, extra_env) for running xc2_boot.exe on the host OS."""
+    if sys.platform == "win32":
+        return [], {}
+    raw = os.environ.get("XC2_RUNNER", "").strip()
+    extra = {}
+    if raw:
+        tokens = shlex.split(raw)
+        i = 0
+        while i < len(tokens) and "=" in tokens[i] and not tokens[i].startswith(("/", ".")):
+            k, v = tokens[i].split("=", 1)
+            if k and k.replace("_", "").isalnum():
+                extra[k] = v
+                i += 1
+            else:
+                break
+        if tokens[i:]:
+            return tokens[i:], extra
+    for cand in ("umu-run", "wine64", "wine"):
+        hit = shutil.which(cand)
+        if hit:
+            return [hit], extra
+    return [], extra
 
 
 def read_env(path):
@@ -70,24 +117,37 @@ def run_game(args):
     csv = os.path.join(ROOT, "work", "reports", "frame-times.csv")
     os.makedirs(os.path.dirname(csv), exist_ok=True)
 
+    prefix, runner_env = resolve_runner()
     env = dict(os.environ)
     env.update(read_env(os.path.join(ROOT, "launch.env")))
+    env.update(runner_env)
     if not args.no_validation:
         env["NXRT_GFX_VALIDATION"] = "1"
     env["NXRT_NVN_DS_DEBUG"] = "1"
     env["NXRT_NVN_FS_DEBUG"] = "1"
-    env["NXRT_NVN_FRAME_CSV"] = csv
+    env["NXRT_NVN_FRAME_CSV"] = win_path(csv)
     lang = ini_language()
     if lang:
         env["NXRT_SYSTEM_LANGUAGE"] = lang
     ini_log = os.path.join(ROOT, "nxrt.log")
     os.makedirs(os.path.dirname(ini_log), exist_ok=True)
-    env["NXRT_INI"] = os.path.join(ROOT, "nxrt.ini")
+    env["NXRT_INI"] = win_path(os.path.join(ROOT, "nxrt.ini"))
+    env["NXRT_LOG"] = win_path(log)
+    if sys.platform != "win32":
+        env.setdefault("NXRT_FS_ROMFS", win_path(os.path.join(ROOT, "romfs")))
+        env.setdefault("NXRT_FS_SAVE_DIR", win_path(os.path.join(ROOT, "save")))
+        env.setdefault("NXRT_NVN_SHADER_CACHE", win_path(os.path.join(ROOT, "shader_cache", "spirv")))
+        dlc = os.path.join(ROOT, "game", "dlc-301")
+        if os.path.isdir(dlc):
+            env.setdefault("NXRT_AOC_DIR", win_path(dlc))
+        if prefix and os.path.basename(prefix[0]) == "umu-run":
+            env.setdefault("GAMEID", "0")
     t0 = time.time()
-    argv = [exe, "--exefs", exefs, "--gfx", "headless" if args.headless else "window", "--log", log]
+    argv = prefix + [win_path(exe), "--exefs", win_path(exefs), "--gfx", "headless" if args.headless else "window", "--log", win_path(log)]
     print("running: %s" % " ".join(argv))
     print("close the game when you have seen enough; this packages the run afterwards.")
-    p = subprocess.Popen(argv, cwd=ROOT, env=env)
+    popen_kw = {"start_new_session": True} if sys.platform != "win32" else {}
+    p = subprocess.Popen(argv, cwd=ROOT, env=env, **popen_kw)
     # A frozen game never exits, and a report is worth most exactly then: stop when the log has not grown for --stall
     # seconds (a frozen render thread writes nothing), or after --seconds when one is given.
     # Packaged xc2_boot.exe ignores --log and writes to <install>/nxrt.log, so watch both paths to avoid false 60 s kills.
@@ -114,11 +174,22 @@ def run_game(args):
     except KeyboardInterrupt:
         print("interrupted: packaging what the run wrote")
     if p.poll() is None:
-        p.terminate()
-        try:
-            p.wait(timeout=10)
-        except subprocess.TimeoutExpired:
-            p.kill()
+        if sys.platform != "win32":
+            try:
+                os.killpg(p.pid, signal.SIGTERM)
+                p.wait(timeout=10)
+            except (OSError, subprocess.TimeoutExpired):
+                try:
+                    os.killpg(p.pid, signal.SIGKILL)
+                except OSError:
+                    p.kill()
+                p.wait()
+        else:
+            p.terminate()
+            try:
+                p.wait(timeout=10)
+            except subprocess.TimeoutExpired:
+                p.kill()
     return log, csv
 
 
@@ -162,7 +233,9 @@ def collect_flags(lines):
         except Exception:
             pass
     # 2. Runtime vs link/prefill stamp check (catches mixed builds after upgrade)
-    rt_dll = os.path.join(ROOT, "runtime", "xc2_rt.dll")
+    rt_dll = os.path.join(PAYLOAD_ROOT, "runtime", "xc2_rt.dll")
+    if not os.path.isfile(rt_dll):
+        rt_dll = os.path.join(ROOT, "runtime", "xc2_rt.dll")
     if os.path.isfile(rt_dll):
         try:
             st = os.stat(rt_dll)

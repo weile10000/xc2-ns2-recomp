@@ -916,5 +916,46 @@ class MovedInstallTest(unittest.TestCase):
         self.assertEqual((real / "main").read_bytes(), b"hand-placed")
 
 
+class LinuxPayloadHelpersTest(unittest.TestCase):
+    def setUp(self):
+        self.setup = load_setup()
+        self.dir = pathlib.Path(tempfile.mkdtemp())
+
+    def tearDown(self):
+        shutil.rmtree(self.dir, ignore_errors=True)
+
+    def test_package_tools_accepts_linux_binaries(self):
+        root = self.dir / "pkg"
+        py = root / "tools" / "python" / "bin" / "python3"
+        zig = root / "tools" / "build" / "zig" / "zig"
+        lib = root / "runtime" / "xc2_rt.lib"
+        harness = root / "tools" / "spirv_harness" / "spirv_harness"
+        val = root / "tools" / "spirv-val" / "spirv-val"
+        for f in (py, zig, lib, harness, val):
+            f.parent.mkdir(parents=True, exist_ok=True)
+            f.write_bytes(b"ok")
+        got = self.setup.package_tools(root)
+        self.assertEqual(got, (py, zig, lib))
+        self.assertEqual(self.setup.payload_harness_path(root), harness)
+        self.assertEqual(self.setup.payload_spirv_val_path(root), val)
+
+    @unittest.skipIf(sys.platform == "win32", "POSIX Wine Z: path mapping test")
+    def test_win_path_and_ini_path_value_preserve_symlinks(self):
+        install = self.dir / "install"
+        ext = self.dir / "external_romfs"
+        install.mkdir()
+        ext.mkdir()
+        os.symlink(str(ext), str(install / "romfs"))
+        self.assertEqual(self.setup.ini_path_value(install / "romfs", install), "romfs")
+        self.assertEqual(self.setup.win_path("/opt/xc2/main"), r"Z:\opt\xc2\main")
+        self.assertEqual(self.setup.ini_path_value("/opt/xc2/exefs", install), r"Z:\opt\xc2\exefs")
+
+    @unittest.skipIf(sys.platform == "win32", "POSIX runner parsing test")
+    def test_resolve_windows_runner_splits_env_and_quoted_cmd(self):
+        cmd, env = self.setup.resolve_windows_runner('PROTON_LOG=1 "/opt/Proton Experimental/proton" waitforexitandrun')
+        self.assertEqual(env, {"PROTON_LOG": "1"})
+        self.assertEqual(cmd, ["/opt/Proton Experimental/proton", "waitforexitandrun"])
+
+
 if __name__ == "__main__":
     unittest.main()

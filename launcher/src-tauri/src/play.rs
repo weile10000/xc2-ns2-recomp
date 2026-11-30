@@ -141,7 +141,7 @@ fn steam_proton() -> Option<Vec<String>> {
         .map(PathBuf::from)
         .filter(|p| p.is_absolute())
         .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".local/share")))?
-        .join("fefw-recomp/proton");
+        .join("xc2-ns2-recomp/proton");
     std::fs::create_dir_all(&data).ok()?;
     let mut w = vec![format!("STEAM_COMPAT_DATA_PATH={}", s(&data)), format!("STEAM_COMPAT_CLIENT_INSTALL_PATH={}", s(&root))];
     let manifest = std::fs::read_to_string(pdir.join("toolmanifest.vdf")).unwrap_or_default();
@@ -223,7 +223,7 @@ fn on_path(name: &str) -> bool {
 
 /// `launcher_dir`: the folder the package's upscalers/ is in (the AppImage's folder, not its mount).
 /// The switches the setup engine wrote into <install>\launch.env: one KEY=VALUE per line, '#' comments.
-fn read_launch_env(dir: &Path) -> Vec<(String, String)> {
+pub(crate) fn read_launch_env(dir: &Path) -> Vec<(String, String)> {
     std::fs::read_to_string(dir.join("launch.env"))
         .unwrap_or_default()
         .lines()
@@ -237,7 +237,7 @@ fn read_launch_env(dir: &Path) -> Vec<(String, String)> {
 /// root (<install>/app): the game itself reads nothing from there - its exe, its DLLs and every file it opens stay in `dir`,
 /// the install root - but the runtime DLL it loads is synced out of `app/runtime` first. `NXRT_LAUNCHER_DIR` is set in
 /// `start()` and stays the install root, where upscalers/ and fonts/ are.
-fn package_command(app: &Path, dir: &Path, exe: &Path) -> Command {
+fn package_command(app: &Path, dir: &Path, exe: &Path, runner_words: &[String]) -> Command {
     refresh_runtime_dll(app, dir);
     let logs = dir.join("work").join("logs");
     let _ = std::fs::create_dir_all(&logs);
@@ -256,29 +256,36 @@ fn package_command(app: &Path, dir: &Path, exe: &Path) -> Command {
     } else {
         dir.join("exefs")
     };
-    let mut c = Command::new(exe);
+    let mut c = if runner_words.is_empty() {
+        Command::new(exe)
+    } else {
+        let mut c = Command::new(&runner_words[0]);
+        c.args(&runner_words[1..]).arg(crate::dump::game_path(exe));
+        c
+    };
+    let game_log = crate::dump::game_path(&log);
     c.current_dir(dir)
         .arg("--exefs")
-        .arg(exefs)
+        .arg(crate::dump::game_path(&exefs))
         .arg("--link")
         .arg("host")
         .arg("--gfx")
         .arg("window")
         .arg("--log")
-        .arg(&log);
+        .arg(&game_log);
     // The argument alone is not enough: log.cpp resolves the path as NXRT_LOG > [log] path > --log, and an install
     // set up while the template still pinned [log] path = nxrt.log outranks it - every session then overwrote one
     // nxrt.log and work/logs stayed empty (fixed for new installs in 9d1df2b, the ini is never rewritten for old
     // ones). The environment value wins over the file, so the per-session log works on both. --log stays for a
     // runtime that only knows the argument.
-    c.env("NXRT_LOG", &log);
+    c.env("NXRT_LOG", &game_log);
     for (k, v) in read_launch_env(dir) {
         c.env(k, v);
     }
     // The runtime reads "nxrt.ini" from the working directory, and the working directory is not something the game
     // controls: without this the file's [system] language and every other setting were silently ignored (measured:
     // the ini said zh-Hans, the log said en-US from the Windows fallback).
-    c.env("NXRT_INI", dir.join("nxrt.ini"));
+    c.env("NXRT_INI", crate::dump::game_path(&dir.join("nxrt.ini")));
     // The runtime's own lookup ends up answering AmericanEnglish for [system] language a moment after it read the
     // file correctly (measured 2026-11-18), so the choice is handed over as the environment value, which wins.
     if let Some(lang) = ini_value(dir, "system", "language") {
@@ -288,13 +295,13 @@ fn package_command(app: &Path, dir: &Path, exe: &Path) -> Command {
     let (xc2_fps, present_hz) = fps_env_for_dir(dir);
     c.env("NXRT_XC2_FPS", xc2_fps)
         .env("NXRT_NVN_PRESENT_INTERVAL_HZ", present_hz);
-    c.env("NXRT_FS_ROMFS", dir.join("game").join("romfs-301"))
-        .env("NXRT_FS_SAVE_DIR", dir.join("save"))
-        .env("NXRT_NVN_SHADER_CACHE", dir.join("shader_cache").join("spirv"))
-        .env("NXRT_NVN_DUMP_MISSING", dir.join("work").join("missing"));
+    c.env("NXRT_FS_ROMFS", crate::dump::game_path(&dir.join("game").join("romfs-301")))
+        .env("NXRT_FS_SAVE_DIR", crate::dump::game_path(&dir.join("save")))
+        .env("NXRT_NVN_SHADER_CACHE", crate::dump::game_path(&dir.join("shader_cache").join("spirv")))
+        .env("NXRT_NVN_DUMP_MISSING", crate::dump::game_path(&dir.join("work").join("missing")));
     let dlc = dir.join("game").join("dlc-301");
     if dlc.is_dir() {
-        c.env("NXRT_AOC_DIR", dlc);
+        c.env("NXRT_AOC_DIR", crate::dump::game_path(&dlc));
     }
     // The runtime writes its own log file; stderr carries what cannot reach it, and a guest nn::diag::Abort prints its
     // reason there. Discarding it turned a start-up abort into a bare "Stopped abnormally, code 4" with nothing to act
@@ -329,15 +336,16 @@ pub fn start(app: &AppHandle, p: &crate::setup::Paths, launcher_dir: &Path, mini
     std::thread::spawn(move || {
         // leading NAME=value words are environment variables, as in a shell (there is none in between here)
         let n = runner.iter().take_while(|w| w.split_once('=').is_some_and(|(k, _)| !k.is_empty() && !k.contains('/'))).count();
-        let (assign, _words) = runner.split_at(n);
-            let fps_flag = if fps_env_for_dir(&dir).1 == "30" { "-30" } else { "-60" };
-        let mut cmd = match &script {
-            Some(script) => {
+        let (assign, words) = runner.split_at(n);
+        let fps_flag = if fps_env_for_dir(&dir).1 == "30" { "-30" } else { "-60" };
+        let use_script = cfg!(windows) && !package;
+        let mut cmd = match (&script, use_script) {
+            (Some(script), true) => {
                 let mut c = Command::new("cmd.exe");
                 c.args(["/d", "/c"]).arg(script).arg(fps_flag);
                 c
             }
-            None => package_command(&payload, &dir, &exe),
+            _ => package_command(&payload, &dir, &exe, words),
         };
         crate::setup::host_env(&mut cmd);
         if safe_mode {
@@ -443,7 +451,7 @@ fn ini_value(dir: &Path, section: &str, key: &str) -> Option<String> {
 }
 
 /// Maps [xc2] fps in nxrt.ini to (NXRT_XC2_FPS, NXRT_NVN_PRESENT_INTERVAL_HZ).
-fn fps_env_for_dir(dir: &Path) -> (String, String) {
+pub(crate) fn fps_env_for_dir(dir: &Path) -> (String, String) {
     match ini_value(dir, "xc2", "fps").as_deref() {
         Some("0") | Some("30") => ("0".into(), "30".into()),
         Some(v) => match v.parse::<u32>() {
@@ -494,15 +502,22 @@ fn fill_missing_shaders(app: &Path, dir: &Path) {
         return;
     }
     // the tools ship in the payload root (app/tools); the cache they fill stays in the install root (dir/shader_cache)
-    let py = app.join("tools").join("python").join("python.exe");
-    let tool = app.join("tools").join("shader-cache").join("build_cache.py");
-    let harness = app.join("tools").join("spirv_harness").join("spirv_harness.exe");
-    if !(py.is_file() && tool.is_file() && harness.is_file()) {
+    let Some(py) = crate::payload_python(app) else {
         return;
-    }
+    };
+    let tool = [app.join("tools").join("shader").join("cache").join("build_cache.py"), app.join("tools").join("shader-cache").join("build_cache.py")]
+        .into_iter()
+        .find(|p| p.is_file());
+    let harness = [app.join("tools").join("spirv_harness").join("spirv_harness.exe"), app.join("tools").join("spirv_harness").join("spirv_harness")]
+        .into_iter()
+        .find(|p| p.is_file());
+    let (Some(tool), Some(harness)) = (tool, harness) else {
+        return;
+    };
     let logs = dir.join("work").join("logs");
     let _ = std::fs::create_dir_all(&logs);
     let mut c = Command::new(py);
+    crate::setup::host_env(&mut c);
     c.arg(tool)
         .arg("--blocks")
         .arg(&missing)
@@ -510,6 +525,7 @@ fn fill_missing_shaders(app: &Path, dir: &Path) {
         .arg(dir.join("shader_cache").join("spirv"))
         .arg("--harness")
         .arg(harness)
+        .arg("--no-val")
         .arg("--jobs")
         .arg("4")
         .current_dir(dir);
@@ -546,12 +562,34 @@ pub fn container_mounts(dirs: &[PathBuf], home: Option<&Path>) -> Option<String>
 fn ini_dirs(dir: &Path) -> Vec<PathBuf> {
     let ini = crate::ini::Ini::parse(&std::fs::read_to_string(dir.join(crate::settings::GAME_INI)).unwrap_or_default());
     let mut v = vec![dir.to_path_buf()];
+    if let Ok(c) = std::fs::canonicalize(dir) {
+        v.push(c);
+    }
     for (s, k) in [("fs", "romfs"), ("fs", "exefs"), ("fs", "mods"), ("aoc", "dir")] {
         let p = ini.get(s, k).unwrap_or_default().replace('\\', "/");
-        if let Some(rest) = p.strip_prefix("Z:").or_else(|| p.strip_prefix("z:")) {
-            v.push(PathBuf::from(rest));
+        let cand = if let Some(rest) = p.strip_prefix("Z:").or_else(|| p.strip_prefix("z:")) {
+            Some(PathBuf::from(rest))
         } else if p.starts_with('/') {
-            v.push(PathBuf::from(p));
+            Some(PathBuf::from(&p))
+        } else if !p.is_empty() {
+            Some(dir.join(&p))
+        } else {
+            None
+        };
+        if let Some(c) = cand.and_then(|c| std::fs::canonicalize(c).ok()) {
+            v.push(c);
+        }
+    }
+    for sub in ["romfs", "exefs", "game/romfs-301"] {
+        if let Ok(c) = std::fs::canonicalize(dir.join(sub)) {
+            v.push(c);
+        }
+    }
+    if let Ok(rd) = std::fs::read_dir(dir.join("game/dlc-301")) {
+        for e in rd.flatten() {
+            if let Ok(c) = std::fs::canonicalize(e.path().join("romfs")) {
+                v.push(c);
+            }
         }
     }
     v
@@ -659,7 +697,7 @@ mod tests {
         std::fs::write(root.join("shader_cache/spirv.preload.pack"), b"pack").unwrap();
         std::fs::write(root.join("shader_cache/spirv.preload.pack.new"), b"a killed prefill").unwrap();
         let app = root.join("app");
-        let _ = package_command(&app, &root, &root.join("xc2_boot.exe"));
+        let _ = package_command(&app, &root, &root.join("xc2_boot.exe"), &[]);
         assert!(!root.join("shader_cache/spirv.preload.pack").exists(), "a pack older than a replaced shader hides it");
         assert!(!root.join("shader_cache/spirv.preload.pack.new").exists(), "a killed prefill leaves a 48 MB half file");
         let _ = std::fs::remove_dir_all(&root);
@@ -672,7 +710,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
         std::fs::create_dir_all(&root).unwrap();
         let app = root.join("app");
-        let cmd = package_command(&app, &root, &root.join("xc2_boot.exe"));
+        let cmd = package_command(&app, &root, &root.join("xc2_boot.exe"), &[]);
         let mut env_log = None;
         for (k, v) in cmd.get_envs() {
             if k.to_string_lossy() == "NXRT_LOG" {
@@ -680,12 +718,29 @@ mod tests {
             }
         }
         let log = env_log.expect("NXRT_LOG must be set beside --log");
-        let want = root.join("work").join("logs");
-        assert!(log.starts_with(&want.to_string_lossy().to_string()), "the session log goes under work/logs: {log}");
+        let want = crate::dump::game_path(&root.join("work").join("logs"));
+        assert!(log.starts_with(&want), "the session log goes under work/logs: {log}");
         assert!(log.ends_with(".log"), "one file per session: {log}");
         let args: Vec<String> = cmd.get_args().map(|a| a.to_string_lossy().into_owned()).collect();
         let i = args.iter().position(|a| a == "--log").expect("--log stays for a runtime that only knows the argument");
         assert_eq!(args[i + 1], log, "both name the same file");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn package_command_prepends_runner_and_converts_paths() {
+        let root = std::env::temp_dir().join(format!("xc2-play-runner-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let app = root.join("app");
+        let exe = root.join("xc2_boot.exe");
+        let runner_words = vec!["wine64".to_string(), "--flag".to_string()];
+        let cmd = package_command(&app, &root, &exe, &runner_words);
+        assert_eq!(cmd.get_program().to_string_lossy(), "wine64");
+        let args: Vec<String> = cmd.get_args().map(|a| a.to_string_lossy().into_owned()).collect();
+        assert_eq!(args[0], "--flag");
+        assert_eq!(args[1], crate::dump::game_path(&exe));
+        assert!(args.contains(&"--exefs".to_string()));
         let _ = std::fs::remove_dir_all(&root);
     }
 

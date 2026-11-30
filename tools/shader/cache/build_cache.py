@@ -242,10 +242,12 @@ def main(argv):
         # ships it in tools/spirv-val, next to the harness's own folder.
         spirv_val = a.spirv_val
         if not spirv_val:
-            guess = os.path.join(os.path.dirname(os.path.abspath(a.harness)), "..", "spirv-val", "spirv-val.exe")
-            guess = os.path.normpath(guess)
-            if os.path.exists(guess):
-                spirv_val = guess
+            val_dir = os.path.normpath(os.path.join(os.path.dirname(os.path.abspath(a.harness)), "..", "spirv-val"))
+            for vname in ("spirv-val.exe", "spirv-val"):
+                guess = os.path.join(val_dir, vname)
+                if os.path.exists(guess):
+                    spirv_val = guess
+                    break
         if spirv_val:
             if not os.path.exists(spirv_val):
                 rep.fail(EXIT_DEP, "no spirv-val at " + spirv_val)

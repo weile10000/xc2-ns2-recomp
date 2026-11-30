@@ -1,11 +1,11 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! Linux: adds fefw.exe to Steam as a non-Steam game (userdata/<account>/config/shortcuts.vdf), so it can be started from Steam and
-//! from the Steam Deck's Game Mode. Steam gives an added .exe Proton by itself, so only the shortcut is written.
+//! Linux: adds xc2_boot.exe to Steam as a non-Steam game (`userdata/<account>/config/shortcuts.vdf`), so it can be started
+//! from Steam and from the Steam Deck's Game Mode using whichever Proton / compatibility tool the user selects in Steam.
 //!
 //! Steam keeps shortcuts.vdf in memory and writes it back when it exits, so the file is only changed while Steam is closed: a
 //! running Steam is asked to shut down first (and started again afterwards with the same command line). The file is binary
 //! KeyValues; it is only rewritten when parsing and writing it back gives the same bytes, and the file as it was before the
-//! launcher first changed it is kept as shortcuts.vdf.fefw-backup.
+//! launcher first changed it is kept as shortcuts.vdf.xc2-backup.
 
 use serde::Serialize;
 use std::fs;
@@ -13,7 +13,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
-pub const APP_NAME: &str = "Fire Emblem: Fortune's Weave (recomp)";
+pub const APP_NAME: &str = "Xenoblade Chronicles 2 (Switch 2 Recomp)";
 
 // ----- binary KeyValues (shortcuts.vdf) -----
 
@@ -166,9 +166,19 @@ pub fn launch_options(existing: &str, dir: Option<&str>) -> String {
     }
 }
 
-/// Adds or updates the fefw.exe shortcut in a parsed shortcuts.vdf. Returns whether it was there already. `launcher_dir`: the
-/// NXRT_LAUNCHER_DIR the game needs (None when it finds the upscalers next to itself).
+/// Adds or updates the xc2_boot.exe shortcut in a parsed shortcuts.vdf. Returns whether it was there already. `launch_opts`:
+/// pre-formatted LaunchOptions when `raw_opts` is `Some`, else uses `launch_options(..., launcher_dir)`.
 pub fn upsert(top: &mut Vec<(Vec<u8>, Node)>, exe: &Path, start_dir: &Path, launcher_dir: Option<&str>) -> Result<bool, String> {
+    upsert_with_script(top, exe, start_dir, launcher_dir, None)
+}
+
+pub fn upsert_with_script(
+    top: &mut Vec<(Vec<u8>, Node)>,
+    exe: &Path,
+    start_dir: &Path,
+    launcher_dir: Option<&str>,
+    wrapper_script: Option<&Path>,
+) -> Result<bool, String> {
     if top.is_empty() {
         top.push((b"shortcuts".to_vec(), Node::Map(vec![])));
     }
@@ -176,11 +186,15 @@ pub fn upsert(top: &mut Vec<(Vec<u8>, Node)>, exe: &Path, start_dir: &Path, laun
         return Err("shortcuts.vdf has no shortcuts list".into());
     };
     let exe_q = quoted(exe);
+    let make_opts = |existing: &str| match wrapper_script {
+        Some(script) => xc2_launch_options(existing, script),
+        None => launch_options(existing, launcher_dir),
+    };
     if let Some((_, Node::Map(e))) = list.iter_mut().find(|(_, v)| matches!(v, Node::Map(e) if is_ours(e, exe))) {
         // keep the player's name, artwork id and options; only make sure it still starts in the run folder
         set(e, "Exe", Node::Str(exe_q.into_bytes()));
         set(e, "StartDir", Node::Str(quoted(start_dir).into_bytes()));
-        let opts = launch_options(&str_of(e, "LaunchOptions"), launcher_dir);
+        let opts = make_opts(&str_of(e, "LaunchOptions"));
         set(e, "LaunchOptions", Node::Str(opts.into_bytes()));
         return Ok(true);
     }
@@ -193,7 +207,7 @@ pub fn upsert(top: &mut Vec<(Vec<u8>, Node)>, exe: &Path, start_dir: &Path, laun
         (b"StartDir".to_vec(), s(&quoted(start_dir))),
         (b"icon".to_vec(), s("")),
         (b"ShortcutPath".to_vec(), s("")),
-        (b"LaunchOptions".to_vec(), s(&launch_options("", launcher_dir))),
+        (b"LaunchOptions".to_vec(), s(&make_opts(""))),
         (b"IsHidden".to_vec(), Node::Int(0)),
         (b"AllowDesktopConfig".to_vec(), Node::Int(1)),
         (b"AllowOverlay".to_vec(), Node::Int(1)),
@@ -207,6 +221,168 @@ pub fn upsert(top: &mut Vec<(Vec<u8>, Node)>, exe: &Path, start_dir: &Path, laun
     ];
     list.push((index.into_bytes(), Node::Map(entry)));
     Ok(false)
+}
+
+/// Builds Steam `LaunchOptions` for `xc2_boot.exe`: `"<script>" %command%` (preserving user-added wrappers/flags).
+pub fn xc2_launch_options(existing: &str, script: &Path) -> String {
+    let mut kept_before = Vec::new();
+    let mut kept_after = Vec::new();
+    let mut saw_cmd = false;
+    let mut skip_next = false;
+    let mut tokens = Vec::new();
+    let mut cur = String::new();
+    let mut in_q = false;
+    for ch in existing.chars() {
+        match ch {
+            '"' => {
+                in_q = !in_q;
+                cur.push(ch);
+            }
+            c if c.is_whitespace() && !in_q => {
+                if !cur.is_empty() {
+                    tokens.push(std::mem::take(&mut cur));
+                }
+            }
+            c => cur.push(c),
+        }
+    }
+    if !cur.is_empty() {
+        tokens.push(cur);
+    }
+
+    for tok in tokens {
+        if skip_next {
+            skip_next = false;
+            continue;
+        }
+        if tok == "%command%" {
+            saw_cmd = true;
+            continue;
+        }
+        if !saw_cmd {
+            let unq = tok.trim_matches('"');
+            let key = tok.split_once('=').map(|(k, _)| k);
+            let is_managed_env = key.is_some_and(|k| {
+                k.starts_with("XC2_") || k.starts_with("NXRT_") || k == "STEAM_COMPAT_MOUNTS"
+            });
+            let is_old_wrapper = unq.ends_with("/steam-run.sh") || unq == "steam-run.sh";
+            if !is_managed_env && !is_old_wrapper {
+                kept_before.push(tok);
+            }
+        } else if matches!(tok.as_str(), "--exefs" | "--link" | "--gfx") {
+            skip_next = true;
+        } else {
+            kept_after.push(tok);
+        }
+    }
+
+    let mut parts = kept_before;
+    parts.push(quoted(script));
+    parts.push("%command%".to_string());
+    parts.extend(kept_after);
+    parts.join(" ")
+}
+
+fn sh_quote(s: &str) -> String {
+    format!("'{}'", s.replace('\'', "'\"'\"'"))
+}
+
+/// Writes `<game_dir>/steam-run.sh` (0755) for Steam `LaunchOptions` (`"<dir>/steam-run.sh" %command%`).
+/// Sets `launch.env`, `nxrt.ini` overrides, `Z:/...` paths, `STEAM_COMPAT_MOUNTS`, runs Steam's `%command%`
+/// (with `--exefs ... --link host --gfx window`), and runs post-exit `fill_missing_shaders`.
+pub fn write_steam_run_script(
+    p: &crate::setup::Paths,
+    launcher_dir: &Path,
+    reads: &[PathBuf],
+) -> Result<PathBuf, String> {
+    let dir = &p.game_dir;
+    let script = dir.join("steam-run.sh");
+    let home = std::env::var_os("HOME").map(PathBuf::from);
+    let mut all_reads: Vec<PathBuf> = reads.to_vec();
+    all_reads.push(dir.clone());
+    if let Ok(c) = fs::canonicalize(dir) {
+        all_reads.push(c);
+    }
+    let mounts = crate::play::container_mounts(&all_reads, home.as_deref()).unwrap_or_default();
+
+    let mut out = String::new();
+    out.push_str("#!/usr/bin/env bash\n");
+    out.push_str("# Generated by xc2-launcher (Add to Steam). Runs via \"<dir>/steam-run.sh\" %command%.\n");
+    out.push_str("set -u\n");
+    out.push_str("DIR=\"$(cd \"$(dirname \"$0\")\" && pwd)\"\n");
+    out.push_str("cd \"$DIR\" || exit 1\n\n");
+    out.push_str("if [ -s \"$DIR/app/runtime/xc2_rt.dll\" ]; then\n");
+    out.push_str("  if [ ! -e \"$DIR/xc2_rt.dll\" ] || [ \"$DIR/app/runtime/xc2_rt.dll\" -nt \"$DIR/xc2_rt.dll\" ]; then\n");
+    out.push_str("    cp -f \"$DIR/app/runtime/xc2_rt.dll\" \"$DIR/xc2_rt.dll\" 2>/dev/null || true\n");
+    out.push_str("  fi\n");
+    out.push_str("fi\n\n");
+    out.push_str("rm -f \"$DIR/shader_cache/spirv.preload.pack\" \"$DIR/shader_cache/spirv.preload.pack.new\"\n\n");
+    out.push_str("if [ -f \"$DIR/launch.env\" ]; then\n");
+    out.push_str("  while IFS='=' read -r k v; do\n");
+    out.push_str("    case \"$k\" in ''|'#'*) continue ;; esac\n");
+    out.push_str("    k=\"${k%${k##*[![:space:]]}}\"\n");
+    out.push_str("    k=\"${k#${k%%[![:space:]]*}}\"\n");
+    out.push_str("    [ -n \"$k\" ] && export \"$k=$v\"\n");
+    out.push_str("  done < \"$DIR/launch.env\"\n");
+    out.push_str("fi\n\n");
+    out.push_str("ini_val() {\n");
+    out.push_str("  awk -v sec=\"[$1]\" -v key=\"$2\" '\n");
+    out.push_str("    /^[[:space:]]*\\[/ { in_s = ($0 ~ \"^[[:space:]]*\\\\[\" substr(sec,2,length(sec)-2) \"\\\\]\"); next }\n");
+    out.push_str("    in_s && $0 ~ \"^[[:space:]]*\" key \"[[:space:]]*=\" {\n");
+    out.push_str("      sub(/^[^=]*=[[:space:]]*/, \"\"); sub(/[[:space:]]*$/, \"\"); print; exit\n");
+    out.push_str("    }' \"$DIR/nxrt.ini\" 2>/dev/null\n");
+    out.push_str("}\n\n");
+    out.push_str("if [ -f \"$DIR/nxrt.ini\" ]; then\n");
+    out.push_str("  LANG_VAL=\"$(ini_val system language)\"\n");
+    out.push_str("  [ -n \"$LANG_VAL\" ] && export NXRT_SYSTEM_LANGUAGE=\"$LANG_VAL\"\n");
+    out.push_str("  FPS_VAL=\"$(ini_val xc2 fps)\"\n");
+    out.push_str("  case \"$FPS_VAL\" in\n");
+    out.push_str("    0|30) export NXRT_XC2_FPS=0 NXRT_NVN_PRESENT_INTERVAL_HZ=30 ;;\n");
+    out.push_str("    *) if [ -n \"$FPS_VAL\" ] && [ \"$FPS_VAL\" -ge 31 ] 2>/dev/null && [ \"$FPS_VAL\" -le 240 ] 2>/dev/null; then\n");
+    out.push_str("         export NXRT_XC2_FPS=\"$FPS_VAL\" NXRT_NVN_PRESENT_INTERVAL_HZ=\"$FPS_VAL\"\n");
+    out.push_str("       else\n");
+    out.push_str("         export NXRT_XC2_FPS=60 NXRT_NVN_PRESENT_INTERVAL_HZ=60\n");
+    out.push_str("       fi ;;\n");
+    out.push_str("  esac\n");
+    out.push_str("fi\n\n");
+    out.push_str("mkdir -p \"$DIR/work/logs\" \"$DIR/work/missing\" \"$DIR/save\"\n");
+    out.push_str("STAMP=\"$(date +%s)\"\n");
+    out.push_str("LOG_POSIX=\"$DIR/work/logs/play-$STAMP.log\"\n");
+    out.push_str("export NXRT_LOG=\"Z:$LOG_POSIX\"\n");
+    out.push_str("export NXRT_INI=\"Z:$DIR/nxrt.ini\"\n");
+    out.push_str("export NXRT_FS_ROMFS=\"Z:$DIR/game/romfs-301\"\n");
+    out.push_str("export NXRT_FS_SAVE_DIR=\"Z:$DIR/save\"\n");
+    out.push_str("export NXRT_NVN_SHADER_CACHE=\"Z:$DIR/shader_cache/spirv\"\n");
+    out.push_str("export NXRT_NVN_DUMP_MISSING=\"Z:$DIR/work/missing\"\n");
+    out.push_str("[ -d \"$DIR/game/dlc-301\" ] && export NXRT_AOC_DIR=\"Z:$DIR/game/dlc-301\"\n");
+    out.push_str(&format!("export NXRT_LAUNCHER_DIR={}\n", sh_quote(&crate::dump::game_path(launcher_dir))));
+    if !mounts.is_empty() {
+        out.push_str(&format!("export STEAM_COMPAT_MOUNTS=\"${{STEAM_COMPAT_MOUNTS:-{}}}\"\n", mounts));
+    }
+    out.push_str("EXEFS=\"$DIR/exefs\"\n");
+    out.push_str("if [ -f \"$DIR/build/exefs-patched/m3_state.json\" ] && [ -f \"$DIR/build/exefs-patched/main\" ]; then\n");
+    out.push_str("  EXEFS=\"$DIR/build/exefs-patched\"\n");
+    out.push_str("fi\n\n");
+    out.push_str("\"$@\" --exefs \"Z:$EXEFS\" --link host --gfx window --log \"$NXRT_LOG\" 2>\"$DIR/work/logs/play-$STAMP.err.txt\"\n");
+    out.push_str("RC=$?\n\n");
+    out.push_str("if [ -d \"$DIR/work/missing\" ] && find \"$DIR/work/missing\" -maxdepth 1 -name 'code_*.bin' -print -quit 2>/dev/null | grep -q .; then\n");
+    out.push_str("  PY=\"$DIR/app/tools/python/bin/python3\"\n");
+    out.push_str("  TOOL=\"$DIR/app/tools/shader-cache/build_cache.py\"\n");
+    out.push_str("  [ -f \"$TOOL\" ] || TOOL=\"$DIR/app/tools/shader/cache/build_cache.py\"\n");
+    out.push_str("  HARNESS=\"$DIR/app/tools/spirv_harness/spirv_harness\"\n");
+    out.push_str("  if [ -x \"$PY\" ] && [ -f \"$TOOL\" ] && [ -x \"$HARNESS\" ]; then\n");
+    out.push_str("    \"$PY\" \"$TOOL\" --blocks \"$DIR/work/missing\" --cache \"$DIR/shader_cache/spirv\" --harness \"$HARNESS\" --no-val --jobs 4 >\"$DIR/work/logs/fill-cache.log\" 2>&1 || true\n");
+    out.push_str("  fi\n");
+    out.push_str("fi\n");
+    out.push_str("exit \"$RC\"\n");
+
+    fs::write(&script, out).map_err(|e| format!("cannot write {}: {e}", script.display()))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(&script, fs::Permissions::from_mode(0o755));
+    }
+    Ok(script)
 }
 
 // ----- the Steam install -----
@@ -311,7 +487,13 @@ pub fn state(exe: &Path) -> State {
     State { available: true, running: running().is_some(), added }
 }
 
-fn update_file(path: &Path, exe: &Path, start_dir: &Path, launcher_dir: Option<&str>) -> Result<bool, String> {
+fn update_file(
+    path: &Path,
+    exe: &Path,
+    start_dir: &Path,
+    launcher_dir: Option<&str>,
+    wrapper_script: Option<&Path>,
+) -> Result<bool, String> {
     let old = fs::read(path).ok();
     let mut top = match &old {
         Some(d) => {
@@ -323,9 +505,9 @@ fn update_file(path: &Path, exe: &Path, start_dir: &Path, launcher_dir: Option<&
         }
         None => vec![],
     };
-    let existed = upsert(&mut top, exe, start_dir, launcher_dir)?;
+    let existed = upsert_with_script(&mut top, exe, start_dir, launcher_dir, wrapper_script)?;
     // the file as it was before the launcher first changed it: a later Add to Steam does not replace it
-    let backup = path.with_extension("vdf.fefw-backup");
+    let backup = path.with_extension("vdf.xc2-backup");
     if let (Some(d), false) = (&old, backup.exists()) {
         fs::write(&backup, d).map_err(|e| format!("cannot back up {}: {e}", path.display()))?;
     }
@@ -336,11 +518,23 @@ fn update_file(path: &Path, exe: &Path, start_dir: &Path, launcher_dir: Option<&
     Ok(existed)
 }
 
-/// Adds fefw.exe to every Steam account on this PC. `close_steam`: a running Steam may be shut down (and is started again).
+/// Adds launch-steam.sh / xc2_boot.exe to every Steam account on this PC. `close_steam`: a running Steam may be shut down (and is started again).
 /// `reads`: the folders the game reads (the run folder, the dump, the package), named for Flatpak Steam's sandbox.
+#[allow(dead_code)]
 pub fn add(exe: &Path, start_dir: &Path, launcher_dir: Option<&str>, reads: &[PathBuf], close_steam: bool) -> Result<String, String> {
+    add_with_script(exe, start_dir, launcher_dir, reads, close_steam, None)
+}
+
+pub fn add_with_script(
+    exe: &Path,
+    start_dir: &Path,
+    launcher_dir: Option<&str>,
+    reads: &[PathBuf],
+    close_steam: bool,
+    wrapper_script: Option<&Path>,
+) -> Result<String, String> {
     if !cfg!(target_os = "linux") {
-        return Err("Add to Steam is for Linux, where Steam runs fefw.exe with Proton.".into());
+        return Err("Add to Steam is for Linux, where Steam runs xc2_boot.exe with Proton.".into());
     }
     // Steam keeps these quoted ("...") in the file and in the launch options, with no escaping
     if [exe.to_string_lossy(), start_dir.to_string_lossy()].iter().chain(launcher_dir.map(Into::into).iter()).any(|p| p.contains('"')) {
@@ -370,7 +564,7 @@ pub fn add(exe: &Path, start_dir: &Path, launcher_dir: Option<&str>, reads: &[Pa
     // every account, also after one fails, so one odd file does not keep the game from the others
     let (mut updated, mut added, mut failed) = (0, 0, vec![]);
     for a in &accts {
-        match update_file(&a.join("config").join("shortcuts.vdf"), exe, start_dir, launcher_dir) {
+        match update_file(&a.join("config").join("shortcuts.vdf"), exe, start_dir, launcher_dir, wrapper_script) {
             Ok(true) => updated += 1,
             Ok(false) => added += 1,
             Err(e) => failed.push(e),
@@ -403,9 +597,9 @@ pub fn add(exe: &Path, start_dir: &Path, launcher_dir: Option<&str>, reads: &[Pa
         return Err(format!("{head}: {}", failed.join(" ")));
     }
     let mut msg = if added == 0 {
-        "fefw.exe was already in Steam; its shortcut now starts in the run folder.".to_string()
+        "xc2_boot.exe was already in Steam; its shortcut and launch options were updated.".to_string()
     } else {
-        format!("Added to Steam as \"{APP_NAME}\". Steam runs it with Proton.")
+        format!("Added to Steam as \"{APP_NAME}\". Select your preferred Proton version in Steam Properties -> Compatibility.")
     };
     if inst.flatpak {
         // the Flatpak's sandbox sees only its own folders unless it is given more: every folder the game reads, once each
@@ -419,11 +613,14 @@ pub fn add(exe: &Path, start_dir: &Path, launcher_dir: Option<&str>, reads: &[Pa
         let args: Vec<String> = dirs.iter().map(|d| format!("--filesystem=\"{}\"", d.display())).collect();
         msg += &format!(" Flatpak Steam cannot open these folders by itself: run flatpak override --user {} com.valvesoftware.Steam", args.join(" "));
     }
-    // Proton runs in the Steam Linux Runtime's container, which sees only the home folder, /mnt, /media and /run/media (#142)
-    let all: Vec<PathBuf> = reads.iter().cloned().chain([start_dir.to_path_buf()]).collect();
-    let home = std::env::var_os("HOME").map(PathBuf::from);
-    if let Some(m) = crate::play::container_mounts(&all, home.as_deref()) {
-        msg += &format!(" Steam's Proton cannot see {m} by itself: in the game's Properties in Steam, put STEAM_COMPAT_MOUNTS={m} in front of %command% in the launch options, or move those folders into your home folder and run Set up again.");
+    // Proton runs in the Steam Linux Runtime's container, which sees only the home folder, /mnt, /media and /run/media (#142).
+    // steam-run.sh sets STEAM_COMPAT_MOUNTS automatically; only a direct shortcut without it needs manual LaunchOptions.
+    if wrapper_script.is_none() && exe.extension().is_some_and(|e| e.eq_ignore_ascii_case("exe")) {
+        let all: Vec<PathBuf> = reads.iter().cloned().chain([start_dir.to_path_buf()]).collect();
+        let home = std::env::var_os("HOME").map(PathBuf::from);
+        if let Some(m) = crate::play::container_mounts(&all, home.as_deref()) {
+            msg += &format!(" Steam's Proton cannot see {m} by itself: in the game's Properties in Steam, put STEAM_COMPAT_MOUNTS={m} in front of %command% in the launch options, or move those folders into your home folder and run Set up again.");
+        }
     }
     Ok(msg)
 }
@@ -508,5 +705,41 @@ mod tests {
         let Node::Map(e) = &l[0].1 else { panic!() };
         assert_eq!(str_of(e, "appname"), "FE");
         assert!(matches!(get(e, "appid"), Some(Node::Int(123))));
+    }
+
+    #[test]
+    fn xc2_launch_options_wraps_command_and_preserves_user_flags() {
+        let script = Path::new("/home/deck/xc2/steam-run.sh");
+        let got = xc2_launch_options(
+            "MANGOHUD=1 XC2_301_BOOTPARAM=0 \"/old/steam-run.sh\" %command% --exefs \"Z:/old/exefs\" -fullscreen",
+            script,
+        );
+        assert_eq!(got, "MANGOHUD=1 \"/home/deck/xc2/steam-run.sh\" %command% -fullscreen");
+    }
+
+    #[test]
+    #[cfg(not(windows))]
+    fn write_steam_run_script_generates_executable_script() {
+        let root = std::env::temp_dir().join(format!("xc2-steam-run-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        let p = crate::setup::Paths {
+            repo: root.join("app"),
+            app: root.join("app"),
+            exefs: root.join("exefs"),
+            romfs: root.join("romfs"),
+            dlc: None,
+            game_dir: root.clone(),
+            package: Some(root.join("app/tools")),
+        };
+        let out = write_steam_run_script(&p, &root, &[PathBuf::from("/opt/xc2_dump")]).unwrap();
+        assert_eq!(out, root.join("steam-run.sh"));
+        let text = fs::read_to_string(&out).unwrap();
+        assert!(text.contains("\"$@\" --exefs \"Z:$EXEFS\" --link host --gfx window"), "{text}");
+        assert!(text.contains("STEAM_COMPAT_MOUNTS=\"${STEAM_COMPAT_MOUNTS:-/opt/xc2_dump"), "{text}");
+        assert!(text.contains("build_cache.py"), "{text}");
+        use std::os::unix::fs::PermissionsExt;
+        assert_ne!(fs::metadata(&out).unwrap().permissions().mode() & 0o111, 0);
+        let _ = fs::remove_dir_all(&root);
     }
 }
