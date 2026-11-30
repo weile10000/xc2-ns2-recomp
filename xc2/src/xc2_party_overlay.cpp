@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-// LB-hold party-switch diamond overlay for XC2 (3.0.1) — works in both battle (E/W Drivers, N/S empty)
+// LB-hold party-switch diamond overlay for XC2 (3.0.1): works in both battle (E/W Drivers, N/S empty)
 // and on the field (E/W Drivers, N/S Blades).
 // Loads Driver & Blade portraits lazily from the player's own /menu/image/{face,mnu_face}.wilay (zero game assets in repo).
 

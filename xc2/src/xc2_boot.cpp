@@ -573,7 +573,7 @@ void LiveInput::live(nxrt::hid::InputSnapshot &out) {
             f8_was_down = f8;
         }
         // Rebindable keyboard party-leader cycling (F1 menu: SetA1..SetA4, defaults [ ] ; ').
-        // Gated by [xc2] party_switch (F1 Controls toggle) so moonjump-style LB+South cheats are not stolen.
+        // Gated by [xc2] party_switch (F1 > Gameplay toggle) so moonjump-style LB+South cheats are not stolen.
         {
             xc2::party::sync_enabled();
             static bool party_act_init = false;

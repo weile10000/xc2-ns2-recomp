@@ -156,18 +156,20 @@ void wrap_tm_on_reset(::Ctx* c) {
 // Shared wrapper for bottom-left Blade Switch diamond virtual binders (0x3ab7b0 flag@+17, 0x3b1580 flag@+16).
 // Retargets party_slot 0 to the currently controlled Driver and falls back to live active Blade index when
 // f_710031dcd0(target_slot) was cleared to -1 (which otherwise hides/shifts secondary Blades off the diamond).
+// Stock play always controls party slot 0, so with the feature off and no live switch in effect the binder runs as is.
 void wrap_blade_binder_common(::Ctx* c, nxrt::GuestFn orig, uint64_t flag_offset) {
     uint64_t obj = 0;
     bool patched_slot = false;
     bool patched_flag = false;
     uint8_t orig_flag = 0;
-    if (c && c->x[0]) {
+    const int ps = get_battle_player_party_slot();
+    const bool touch = g_enabled.load(std::memory_order_relaxed) || ps > 0;
+    if (touch && c && c->x[0]) {
         obj = c->x[0];
         uint32_t orig_slot = 0;
         if (read_guest(obj + 8ull, orig_slot) && read_guest(obj + flag_offset, orig_flag)) {
             uint32_t target_slot = orig_slot;
             if (orig_slot == 0u) {
-                const int ps = get_battle_player_party_slot();
                 if (ps > 0 && ps < 3) {
                     target_slot = static_cast<uint32_t>(ps);
                     patched_slot = write_guest(obj + 8ull, target_slot);
@@ -716,6 +718,7 @@ void save_io_hook(const char* path, int64_t offset, uint8_t* data, uint64_t size
         NXLOG_W("party", "save guard: Blade leader in %s %s -> Rex as Driver", path, write ? "write" : "read");
     }
 }
+
 void cycle_field_blade(::Ctx* c, CycleMode mode, uint64_t req) {
     auto* slots = reinterpret_cast<uint8_t*>(req);
     const BladeCycleInput in = read_blade_cycle_input(req, mode == CycleMode::NextBlade);
@@ -998,7 +1001,7 @@ SwitchHudPreview switch_hud_preview() {
 void arm_301(uint64_t main_base) {
     g_main_base = main_base;
     sync_enabled();
-    NXLOG_I("party", "party_switch=%s ([xc2] party_switch; F1 Controls can toggle live)",
+    NXLOG_I("party", "party_switch=%s ([xc2] party_switch; F1 > Gameplay toggles it live)",
             enabled() ? "on" : "off");
     register_hook(0x338170ull, wrap_tm_on_reset, g_orig_tm_on_reset, "TargetManager::onReset hook");
     register_hook(0x4f5570ull, wrap_special_hud_on_msg, g_orig_special_hud_on_msg, "special HUD onMessage hook");
