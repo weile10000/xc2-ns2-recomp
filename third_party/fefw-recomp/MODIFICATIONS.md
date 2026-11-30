@@ -351,3 +351,8 @@ git log --oneline 6f1d964..HEAD -- third_party/fefw-recomp
 
 - **2026-11-30 (one spare swapchain image; issue #128):**
   - `runtime/src/gfx/vk_renderer.cpp`: ask for one image more than the surface's minimum (and honour a new `[gfx] swapchain_images`), so a composited borderless window cannot block the render thread inside the driver. With exactly `minImageCount` and `frames_in_flight` 1, the desktop compositor holding a buffer left `vkQueueSubmit2` waiting in `nvoglv64.dll`/`win32u.dll` until the freeze watchdog fired (1440p borderless on an RTX 4070 Ti; 1080p squeaked past it). `[gfx] swapchain_images = 2` restores the old behaviour.
+
+- **2026-11-30 (save-data I/O hook for title layers):**
+  - `runtime/include/nxrt/services_api.h`, `runtime/src/services/fs.cpp`: add `fsapi::set_save_io_hook`. A title layer can now inspect and repair save-data bytes after every `IFile::Read` and before every `IFile::Write`. Writes go through a private copy, so the guest's buffer is never changed. XC2 uses it to keep a Blade field leader out of `bf2savefile.sav`: a save whose leading Blade the story had swapped out of the party reloaded into an event that never finished, and the only recovery was a hex edit.
+  - `runtime/tests/test_svc_fs.cpp`: `save_io_hook_filters_save_reads_and_writes_only` covers both directions: the guest's write buffer stays unchanged, removing the hook restores stock reads, and romfs reads never reach the hook.
+  - `runtime/docs/CONFIG.md`: add the `[xc2] party_switch` row, generated from `config/keys.tsv`.

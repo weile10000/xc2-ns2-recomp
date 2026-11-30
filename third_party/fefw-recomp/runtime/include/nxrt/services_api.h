@@ -15,6 +15,11 @@ namespace fsapi {
 uint32_t ensure_account_save(uint64_t uid_hi, uint64_t uid_lo, bool* created);
 // Size and journal size of the account save data (the values nn::fs::GetSaveDataSize reports); the fs "path not found" result when absent.
 uint32_t account_save_size(uint64_t uid_hi, uint64_t uid_lo, int64_t* size, int64_t* journal);
+// A title hook over save-data file I/O. Called after every save-data IFile::Read on the bytes returned, and before every Write on a
+// private copy of the guest's bytes, so a hook can repair what is loaded and what is stored without touching the game's own buffer.
+// `path` is the path inside the save ("/bf2savefile.sav"). One hook at a time; nullptr removes it.
+using SaveIoHook = void (*)(const char* path, int64_t offset, uint8_t* data, uint64_t size, bool write);
+void set_save_io_hook(SaveIoHook hook);
 }  // namespace fsapi
 
 // ---- fs (fs.cpp): the last file the calling thread read, so a texture can be named after its resource (debug, HANDOVER 87) -------

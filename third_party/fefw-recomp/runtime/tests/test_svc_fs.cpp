@@ -4,6 +4,7 @@
 #define _SILENCE_CXX20_U8PATH_DEPRECATION_WARNING
 #include <windows.h>
 
+#include <cctype>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
@@ -281,6 +282,72 @@ NXTEST(save_open_missing_then_create_open_write_commit) {
     r = fs_call_path(fsys, 8, "/slot0", Args().u32(2));
     Session w = fsys.sub(r);
     CHECK_EQ(w.call(1, Args().u32(0).pad(4).i64(20).i64(8).buf_a(buf, 8)).result, kNoAppend);
+}
+
+namespace {
+struct HookLog {
+    int reads = 0, writes = 0;
+    std::string last_path;
+};
+HookLog g_hook_log;
+// Uppercases what the guest stores and appends '!' to the first byte it loads, so either direction is visible.
+void test_save_hook(const char* path, int64_t, uint8_t* data, uint64_t size, bool write) {
+    g_hook_log.last_path = path;
+    if (write) {
+        ++g_hook_log.writes;
+        for (uint64_t i = 0; i < size; ++i) data[i] = static_cast<uint8_t>(std::toupper(data[i]));
+    } else {
+        ++g_hook_log.reads;
+        if (size) data[0] = '!';
+    }
+}
+}  // namespace
+
+NXTEST(save_io_hook_filters_save_reads_and_writes_only) {
+    Fixture f;
+    struct ClearHook {
+        ~ClearHook() { nxrt::services::fsapi::set_save_io_hook(nullptr); }
+    } clear_hook;
+    g_hook_log = {};
+    Session s = open_fsp();
+    const std::vector<uint8_t> a = attr(1, 0x3333, 0x4444);
+    CHECK(create_save(s, a, 4 << 20, 1 << 20).ok());
+    Reply r = open_save(s, a);
+    REQUIRE(r.ok());
+    Session fsys = s.sub(r);
+    CHECK(fs_call_path(fsys, 0, "/slot", Args().u32(0).pad(4).i64(8)).ok());
+
+    nxrt::services::fsapi::set_save_io_hook(test_save_hook);
+    r = fs_call_path(fsys, 8, "/slot", Args().u32(3));   // read | write
+    REQUIRE(r.ok());
+    Session file = fsys.sub(r);
+    char guest[8] = {'a', 'b', 'c', 'd', 'e', 'f', 'g', 'h'};
+    CHECK(file.call(1, Args().u32(0).pad(4).i64(0).i64(8).buf_a(guest, 8)).ok());
+    CHECK_EQ(std::string(guest, 8), std::string("abcdefgh"));   // the guest's buffer is never changed
+    CHECK_EQ(g_hook_log.writes, 1);
+    CHECK_EQ(g_hook_log.last_path, std::string("/slot"));
+
+    char buf[8] = {};
+    CHECK(file.call(0, Args().u32(0).pad(4).i64(0).i64(8).buf_b(buf, 8)).ok());
+    CHECK_EQ(std::string(buf, 8), std::string("!BCDEFGH"));     // stored uppercased, loaded through the hook
+    CHECK_EQ(g_hook_log.reads, 1);
+
+    nxrt::services::fsapi::set_save_io_hook(nullptr);
+    CHECK(file.call(0, Args().u32(0).pad(4).i64(0).i64(8).buf_b(buf, 8)).ok());
+    CHECK_EQ(std::string(buf, 8), std::string("ABCDEFGH"));     // no hook: the stored bytes as they are
+    CHECK_EQ(g_hook_log.reads, 1);
+
+    // The read-only data file system (romfs) never reaches the hook.
+    nxrt::services::fsapi::set_save_io_hook(test_save_hook);
+    r = s.call(2);
+    REQUIRE(r.ok());
+    Session rom = s.sub(r);
+    r = fs_call_path(rom, 8, "/Worlds/b.pak", Args().u32(1));
+    REQUIRE(r.ok());
+    Session romfile = rom.sub(r);
+    CHECK(romfile.call(0, Args().u32(0).pad(4).i64(0).i64(3).buf_b(buf, 3)).ok());
+    CHECK_EQ(std::string(buf, 3), std::string("bee"));
+    CHECK_EQ(g_hook_log.reads, 1);
 }
 
 NXTEST(save_disk_layout_is_a_folder_under_save_dir) {

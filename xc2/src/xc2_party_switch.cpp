@@ -14,6 +14,7 @@
 #include "nxrt/dispatch.h"
 #include "nxrt/log.h"
 #include "nxrt/memory.h"
+#include "nxrt/services_api.h"
 
 namespace xc2::party {
 namespace {
@@ -30,6 +31,9 @@ std::atomic<bool> g_hud_active{false};
 std::atomic<uint64_t> g_hud_ids_packed{0};
 int g_suppress_tm_reset_frames = 0;
 bool g_arts_palette_hidden = false;
+int g_orphan_check_countdown = 0;
+bool g_was_enabled = false;
+std::atomic<bool> g_restore_pending{false};  // turned off while a Blade may still lead; cleared once stock state is back
 
 nxrt::GuestFn g_orig_game_applet_update = nullptr;  // 0x149250
 nxrt::GuestFn g_orig_tm_on_reset = nullptr;         // 0x338170
@@ -622,6 +626,96 @@ BladeCycleInput read_blade_cycle_input(uint64_t req, bool next) {
     return in;
 }
 
+LeaderSafetyInput read_leader_safety_input(uint64_t req, int active) {
+    auto* slots = reinterpret_cast<const uint8_t*>(req);
+    LeaderSafetyInput in{};
+    in.active_count = active;
+    for (int i = 0; i < active && i < 3; ++i) {
+        std::memcpy(&in.drivers[i], slots + i * kPartySlotBytes, sizeof(uint32_t));
+    }
+    std::memcpy(in.raw_blades, slots + 8, sizeof(in.raw_blades));
+    read_guest(req + 260ull, in.cur_leader_type);
+    read_guest(req + 264ull, in.cur_leader_id);
+    return in;
+}
+
+uint64_t queued_party_tasks() {
+    const uint64_t mgr = deref_ptr(g_main_base + 0x11a9000ull + 2984ull);
+    uint64_t queued = 0;
+    if (mgr) read_guest(mgr + 6184ull, queued);
+    return queued;
+}
+
+// A PartyChangeRequest-sized buffer just below the guest stack pointer; 0 when that memory is not mapped.
+uint64_t request_buffer_below_sp(const ::Ctx* c) {
+    const uint64_t req = (c->x[31] & ~0xfull) - 0x280ull;
+    return nxrt::mem::is_mapped(req, 0x280) ? req : 0;
+}
+
+struct GameMode {
+    bool ira = false;
+    bool in_battle = false;
+};
+
+GameMode query_game_mode(::Ctx* c) {
+    GameMode m;
+    nxrt::dispatch_call(c, g_main_base + 0x305bc0ull);  // isIra()
+    m.ira = (c->x[0] & 1ull) != 0;
+    nxrt::dispatch_call(c, g_main_base + 0x012fe0ull);  // getBattlePcNum()
+    m.in_battle = static_cast<uint32_t>(c->x[0]) != 0u;
+    return m;
+}
+
+uint32_t lead_with_stock_driver(::Ctx* c, uint64_t req, const LeaderSafetyInput& in) {
+    const int slot = stock_lead_slot(in);
+    if (slot > 0) rotate_party_slots(reinterpret_cast<uint8_t*>(req), in.active_count, slot);
+    return enqueue_party_change_leader(c, req, kLeaderTypeDriver, 0u);
+}
+
+// A leader who is no longer in the party leaves the next scene standing still, so hand the lead to Rex (or the slot-0
+// Driver when the story has taken Rex out). True when it repaired: the caller then drops the step it was about to take.
+bool repair_orphan_leader(::Ctx* c, uint64_t req, int active) {
+    const LeaderSafetyInput in = read_leader_safety_input(req, active);
+    const LeaderSafetyPlan plan = plan_leader_safety_repair(in);
+    if (!plan.needs_repair) return false;
+    const uint32_t task_id = lead_with_stock_driver(c, req, in);
+    NXLOG_W("party", "leader safety: %s (type=%u id=%u, blades=[%u,%u,%u], drivers=[%u,%u,%u]) -> %s as Driver (task=%u)",
+            plan.reason ? plan.reason : "orphan leader", in.cur_leader_type, in.cur_leader_id,
+            in.raw_blades[0], in.raw_blades[1], in.raw_blades[2], in.drivers[0], in.drivers[1], in.drivers[2],
+            plan.rex_slot >= 0 ? "Rex" : "slot-0 Driver", task_id);
+    return true;
+}
+
+// The story can take the leading Blade out of the party with no keypress (Pyra and Mythra swap around the ch.2 boss),
+// so check on a timer rather than only when the player cycles. Blade leaders only: stock play never has one, and a
+// Driver orphan is left to the keypress path.
+void guard_orphan_blade_leader(::Ctx* c) {
+    if (--g_orphan_check_countdown > 0) return;
+    g_orphan_check_countdown = 30;
+    if (!is_cycle_state_ready(false) || queued_party_tasks() != 0) return;
+    const uint64_t req = request_buffer_below_sp(c);
+    if (!req) return;
+
+    const ::Ctx saved = *c;
+    c->x[31] = req;
+    const GameMode mode = query_game_mode(c);
+    if (!mode.ira && !mode.in_battle) {
+        const int active = init_party_change_request(c, req);
+        uint32_t leader_type = 0;
+        read_guest(req + 260ull, leader_type);
+        if (leader_type == kLeaderTypeBlade) repair_orphan_leader(c, req, active);
+    }
+    *c = saved;
+}
+
+void save_io_hook(const char* path, int64_t offset, uint8_t* data, uint64_t size, bool write) {
+    if (!save_guard_active(g_enabled.load(std::memory_order_relaxed), g_restore_pending.load(std::memory_order_relaxed)))
+        return;
+    if (!is_main_save_path(path) || offset < 0) return;
+    if (sanitize_save_leader(static_cast<uint64_t>(offset), data, size)) {
+        NXLOG_W("party", "save guard: Blade leader in %s %s -> Rex as Driver", path, write ? "write" : "read");
+    }
+}
 void cycle_field_blade(::Ctx* c, CycleMode mode, uint64_t req) {
     auto* slots = reinterpret_cast<uint8_t*>(req);
     const BladeCycleInput in = read_blade_cycle_input(req, mode == CycleMode::NextBlade);
@@ -651,20 +745,18 @@ void try_cycle_leader(::Ctx* c, CycleMode mode) {
     if (!c || !g_main_base || mode == CycleMode::None) return;
     if (!is_cycle_state_ready(true)) return;
 
-    const uint64_t mgr = deref_ptr(g_main_base + 0x11a9000ull + 2984ull);
-    uint64_t queued_tasks = 0;
-    if (mgr && read_guest(mgr + 6184ull, queued_tasks) && queued_tasks != 0) {
+    if (const uint64_t queued = queued_party_tasks()) {
         NXLOG_I("party", "cycle skipped: party change already in progress (queued=%llu)",
-                static_cast<unsigned long long>(queued_tasks));
+                static_cast<unsigned long long>(queued));
+        return;
+    }
+    const uint64_t req = request_buffer_below_sp(c);
+    if (!req) {
+        NXLOG_W("party", "cycle skipped: guest stack buffer unmapped");
         return;
     }
 
     const ::Ctx saved = *c;
-    const uint64_t req = (c->x[31] & ~0xfull) - 0x280ull;
-    if (!nxrt::mem::is_mapped(req, 0x280)) {
-        NXLOG_W("party", "cycle skipped: guest stack buffer unmapped");
-        return;
-    }
     c->x[31] = req;
 
     nxrt::dispatch_call(c, g_main_base + 0x305bc0ull);  // isIra()
@@ -684,6 +776,11 @@ void try_cycle_leader(::Ctx* c, CycleMode mode) {
     }
 
     const int active = init_party_change_request(c, req);
+    // The cycle planners read an orphaned leader as ring position 0 and would step from there.
+    if (repair_orphan_leader(c, req, active)) {
+        *c = saved;
+        return;
+    }
     if (is_blade_mode) cycle_field_blade(c, mode, req);
     else cycle_field_driver(c, mode, req, active);
     *c = saved;
@@ -787,10 +884,44 @@ void update_lb_hud(::Ctx* c, bool state_ready) {
     *c = saved;
 }
 
+// Turning party_switch off hands the game back in a state stock play can reach: Rex leads as a Driver again and the
+// Arts palette is shown again. Retried every tick until the field is ready (F1 itself pauses the game); until then the
+// save guard stays on, so a save made in between still cannot store the Blade.
+void restore_stock_state(::Ctx* c) {
+    if (!is_cycle_state_ready(false) || queued_party_tasks() != 0) return;
+    const uint64_t req = request_buffer_below_sp(c);
+    if (!req) return;
+
+    const ::Ctx saved = *c;
+    c->x[31] = req;
+    if (g_arts_palette_hidden) {
+        set_arts_palette_visible(c, req, true);
+        g_arts_palette_hidden = false;
+    }
+    const GameMode mode = query_game_mode(c);
+    if (mode.ira) {
+        g_restore_pending.store(false, std::memory_order_relaxed);  // the feature never changes the Torna leader
+    } else if (!mode.in_battle) {
+        const int active = init_party_change_request(c, req);
+        const LeaderSafetyInput in = read_leader_safety_input(req, active);
+        if (stock_restore_needed(in)) {
+            const bool rex = find_driver_slot(in.drivers, active, kDriverRexId) >= 0;
+            const uint32_t task_id = lead_with_stock_driver(c, req, in);
+            NXLOG_I("party", "party_switch off: leader type %u (id=%u) -> %s as Driver (task=%u)", in.cur_leader_type,
+                    in.cur_leader_id, rex ? "Rex" : "slot-0 Driver", task_id);
+        }
+        g_restore_pending.store(false, std::memory_order_relaxed);
+    }
+    *c = saved;
+}
+
 void wrap_game_applet_update(::Ctx* c) {
     // F1 writes [xc2] party_switch through config_write; pick it up each tick so the switch is live.
     g_enabled.store(nxrt::config_get_bool("xc2", "party_switch", false), std::memory_order_relaxed);
     const bool feature_on = g_enabled.load(std::memory_order_relaxed);
+    g_restore_pending.store(next_restore_pending(g_was_enabled, feature_on, g_restore_pending.load(std::memory_order_relaxed)),
+                            std::memory_order_relaxed);
+    g_was_enabled = feature_on;
     const bool ready = feature_on && is_cycle_state_ready(false);
     g_chord_ready.store(ready, std::memory_order_relaxed);
     if (!feature_on) {
@@ -803,7 +934,10 @@ void wrap_game_applet_update(::Ctx* c) {
         if (feature_on) {
             const auto mode = static_cast<CycleMode>(g_cycle_req.exchange(0, std::memory_order_acq_rel));
             if (mode != CycleMode::None) try_cycle_leader(c, mode);
+            else guard_orphan_blade_leader(c);
             update_lb_hud(c, ready);
+        } else if (g_restore_pending.load(std::memory_order_relaxed)) {
+            restore_stock_state(c);
         }
     }
     if (g_orig_game_applet_update) g_orig_game_applet_update(c);
@@ -872,6 +1006,8 @@ void arm_301(uint64_t main_base) {
     register_hook(0x3b1580ull, wrap_blade_name_binder, g_orig_blade_name_binder, "blade name binder");
     register_hook(0x149250ull, wrap_game_applet_update, g_orig_game_applet_update,
                   "leader cycle (GameApplet::update, [ ] / ; ' + LB+ABXY)");
+    nxrt::services::fsapi::set_save_io_hook(save_io_hook);
+    NXLOG_I("party", "save guard armed (while party_switch is on, a Blade leader in /bf2savefile.sav is stored and loaded as Rex)");
 }
 
 }  // namespace xc2::party

@@ -22,6 +22,7 @@ constexpr uint8_t kFaceEast  = 0x2u;  // Xbox B / Switch A
 constexpr uint8_t kFaceWest  = 0x4u;  // Xbox X / Switch Y
 constexpr uint8_t kFaceNorth = 0x8u;  // Xbox Y / Switch X
 
+constexpr uint32_t kDriverRexId = 1u;
 constexpr uint32_t kDriverNiaId = 2u;
 constexpr uint16_t kBladeDromarchId = 1004u;
 constexpr uint32_t kLeaderTypeDriver = 3u;
@@ -139,6 +140,111 @@ struct BladeCyclePlan {
     bool update_active_blade_slot = false;
     bool dismount_dromarch = false;
 };
+
+// Input for the orphan-leader safety gate (field PartyChange path).
+struct LeaderSafetyInput {
+    uint32_t drivers[3] = {};
+    int active_count = 0;
+    uint16_t raw_blades[3] = {0, 0, 0};
+    uint32_t cur_leader_type = kLeaderTypeDriver;
+    uint32_t cur_leader_id = 0;
+};
+
+struct LeaderSafetyPlan {
+    bool needs_repair = false;
+    int rex_slot = -1;             // index of Rex in drivers[], or -1 if absent
+    const char* reason = nullptr;  // stable literal for logs
+};
+
+inline bool blade_equipped(const uint16_t blades[3], uint32_t blade_id) {
+    if (blade_id == 0u) return false;
+    for (int i = 0; i < 3; ++i) {
+        if (static_cast<uint32_t>(blades[i]) == blade_id) return true;
+    }
+    return false;
+}
+
+inline int find_driver_slot(const uint32_t drivers[3], int active_count, uint32_t driver_id) {
+    if (driver_id == 0u || active_count <= 0) return -1;
+    for (int i = 0; i < active_count && i < 3; ++i) {
+        if (drivers[i] == driver_id) return i;
+    }
+    return -1;
+}
+
+// If the current leader Blade/Driver is not actually in the active party, repair by falling back to Rex.
+// Pyra and Mythra stay separately leadable when their CHR id is present in the equipped Blade list.
+inline LeaderSafetyPlan plan_leader_safety_repair(const LeaderSafetyInput& in) {
+    LeaderSafetyPlan out{};
+    out.rex_slot = find_driver_slot(in.drivers, in.active_count, kDriverRexId);
+
+    if (in.cur_leader_type == kLeaderTypeBlade) {
+        if (in.cur_leader_id != 0u && !blade_equipped(in.raw_blades, in.cur_leader_id)) {
+            out.needs_repair = true;
+            out.reason = "leading blade not in equipped party";
+        }
+    } else if (in.cur_leader_type == kLeaderTypeDriver) {
+        // Driver leader_id 0 means "whoever is in party slot 0" after fill/normalize, which is always in the party.
+        if (in.cur_leader_id != 0u &&
+            find_driver_slot(in.drivers, in.active_count, in.cur_leader_id) < 0) {
+            out.needs_repair = true;
+            out.reason = "leading driver not in active party";
+        }
+    }
+    return out;
+}
+
+// The party slot whose Driver a repair or a restore hands the lead to: Rex's, or slot 0 when the story has taken Rex out.
+inline int stock_lead_slot(const LeaderSafetyInput& in) {
+    const int rex = find_driver_slot(in.drivers, in.active_count, kDriverRexId);
+    return rex >= 0 ? rex : 0;
+}
+
+// Turning party_switch off puts Rex (or the slot-0 Driver) back in the lead as a Driver. True when that takes a PartyChange.
+inline bool stock_restore_needed(const LeaderSafetyInput& in) {
+    return in.cur_leader_type != kLeaderTypeDriver || stock_lead_slot(in) != 0;
+}
+
+// One GameApplet tick of the party_switch toggle: switching it off leaves a restore pending until stock state is back,
+// and switching it on again drops the pending restore.
+inline bool next_restore_pending(bool was_enabled, bool enabled, bool pending) {
+    if (enabled) return false;
+    return pending || was_enabled;
+}
+
+// The save filter runs with the feature, and after switching it off until the restore has put Rex back in the lead,
+// so a save made in between cannot store a Blade. Otherwise save I/O is stock.
+inline bool save_guard_active(bool enabled, bool restore_pending) {
+    return enabled || restore_pending;
+}
+
+inline bool is_main_save_path(const char* path) {
+    return path && std::strcmp(path, "/bf2savefile.sav") == 0;
+}
+
+// bf2savefile.sav (3.0.1) keeps the field leader as two {type, id} u32 pairs at this offset: {type, character id} then
+// {type, party slot}. The story swaps Pyra and Mythra around the ch.2 boss; a save whose leading Blade has left the party
+// reloads into a scene that never finishes. The file alone does not say which Blades a Driver holds, so any Blade leader is
+// stored as Rex leading as a Driver ({3, 1}, {3, 0}), the same state a fresh Driver-led save has.
+constexpr uint64_t kSaveLeaderOffset = 0xe98d0u;
+constexpr uint64_t kSaveLeaderBytes = 16u;
+
+// `data` holds `size` bytes of the save file starting at `file_offset`. Returns true when it rewrote the leader.
+// Leaves the chunk alone unless the whole 16-byte record is inside it and both types look like leader types.
+inline bool sanitize_save_leader(uint64_t file_offset, uint8_t* data, uint64_t size) {
+    if (!data || file_offset > kSaveLeaderOffset) return false;
+    const uint64_t rel = kSaveLeaderOffset - file_offset;
+    if (size < rel + kSaveLeaderBytes) return false;
+    uint8_t* rec = data + rel;
+    uint32_t v[4];
+    std::memcpy(v, rec, sizeof(v));
+    const auto is_leader_type = [](uint32_t t) { return t == kLeaderTypeDriver || t == kLeaderTypeBlade; };
+    if (!is_leader_type(v[0]) || !is_leader_type(v[2])) return false;
+    if (v[0] != kLeaderTypeBlade && v[2] != kLeaderTypeBlade) return false;
+    const uint32_t fixed[4] = {kLeaderTypeDriver, kDriverRexId, kLeaderTypeDriver, 0u};
+    std::memcpy(rec, fixed, sizeof(fixed));
+    return true;
+}
 
 // Plans the next field Blade-leader cycle step on the ring:
 //   0 = Driver (on-foot Nia when Nia has Dromarch + another Blade),

@@ -196,6 +196,149 @@ void test_blade_cycle_standard_driver() {
     EXPECT_TRUE(!plan_blade_cycle(empty).valid);
 }
 
+void test_leader_safety_repair_to_rex() {
+    // Hang path: Pyra (1001) is leader but only Mythra (1002) is equipped: repair, do not cycle.
+    LeaderSafetyInput in{};
+    in.drivers[0] = kDriverRexId;
+    in.drivers[1] = kDriverNiaId;
+    in.drivers[2] = 4u;
+    in.active_count = 3;
+    in.raw_blades[0] = 1002u;  // Mythra
+    in.raw_blades[1] = 1031u;
+    in.cur_leader_type = kLeaderTypeBlade;
+    in.cur_leader_id = 1001u;  // Pyra, not in the equipped list
+
+    LeaderSafetyPlan p = plan_leader_safety_repair(in);
+    EXPECT_TRUE(p.needs_repair);
+    EXPECT_EQ(p.rex_slot, 0);
+    EXPECT_TRUE(p.reason != nullptr);
+
+    // Mythra leading while Mythra is equipped: separately leadable, no repair.
+    in.cur_leader_id = 1002u;
+    p = plan_leader_safety_repair(in);
+    EXPECT_TRUE(!p.needs_repair);
+
+    // Pyra leading while Pyra is equipped: also fine.
+    in.raw_blades[0] = 1001u;
+    in.cur_leader_id = 1001u;
+    p = plan_leader_safety_repair(in);
+    EXPECT_TRUE(!p.needs_repair);
+
+    // Driver leader id not in active party: repair (Rex in slot 2).
+    in.cur_leader_type = kLeaderTypeDriver;
+    in.cur_leader_id = 99u;
+    in.drivers[0] = kDriverNiaId;
+    in.drivers[1] = 4u;
+    in.drivers[2] = kDriverRexId;
+    p = plan_leader_safety_repair(in);
+    EXPECT_TRUE(p.needs_repair);
+    EXPECT_EQ(p.rex_slot, 2);
+
+    // Driver leader_id 0 (slot 0) is always considered in-party.
+    in.cur_leader_id = 0u;
+    p = plan_leader_safety_repair(in);
+    EXPECT_TRUE(!p.needs_repair);
+}
+
+void test_sanitize_save_leader() {
+    const auto put = [](uint8_t* rec, uint32_t a, uint32_t b, uint32_t c, uint32_t d) {
+        const uint32_t v[4] = {a, b, c, d};
+        std::memcpy(rec, v, sizeof(v));
+    };
+    const auto get = [](const uint8_t* rec, int i) {
+        uint32_t v = 0;
+        std::memcpy(&v, rec + i * 4, sizeof(v));
+        return v;
+    };
+
+    // The hung ch.2 save: Mythra (1002) as a Blade leader in both pairs, whole file in one read.
+    static uint8_t file[0xe9900];
+    std::memset(file, 0, sizeof(file));
+    uint8_t* rec = file + kSaveLeaderOffset;
+    put(rec, kLeaderTypeBlade, 1002u, kLeaderTypeBlade, 1002u);
+    EXPECT_TRUE(sanitize_save_leader(0, file, sizeof(file)));
+    EXPECT_EQ(get(rec, 0), kLeaderTypeDriver);
+    EXPECT_EQ(get(rec, 1), kDriverRexId);
+    EXPECT_EQ(get(rec, 2), kLeaderTypeDriver);
+    EXPECT_EQ(get(rec, 3), 0u);
+
+    // A Driver-led save (Nia) is left exactly as it was.
+    put(rec, kLeaderTypeDriver, kDriverNiaId, kLeaderTypeDriver, 0u);
+    EXPECT_TRUE(!sanitize_save_leader(0, file, sizeof(file)));
+    EXPECT_EQ(get(rec, 1), kDriverNiaId);
+
+    // A chunk that starts inside the file and covers the record.
+    put(rec, kLeaderTypeBlade, 1001u, kLeaderTypeBlade, 1001u);
+    EXPECT_TRUE(sanitize_save_leader(0xe9000u, file + 0xe9000u, sizeof(file) - 0xe9000u));
+    EXPECT_EQ(get(rec, 0), kLeaderTypeDriver);
+
+    // Chunks that miss the record or only cover half of it are untouched.
+    put(rec, kLeaderTypeBlade, 1001u, kLeaderTypeBlade, 1001u);
+    EXPECT_TRUE(!sanitize_save_leader(0, file, kSaveLeaderOffset + 8u));
+    EXPECT_TRUE(!sanitize_save_leader(kSaveLeaderOffset + 4u, rec + 4, 64u));
+    EXPECT_TRUE(!sanitize_save_leader(0, file, 0x1000u));
+    EXPECT_EQ(get(rec, 0), kLeaderTypeBlade);
+
+    // Bytes that are not a leader record (another layout) are never rewritten.
+    put(rec, 7u, 1002u, kLeaderTypeBlade, 1002u);
+    EXPECT_TRUE(!sanitize_save_leader(0, file, sizeof(file)));
+    EXPECT_EQ(get(rec, 0), 7u);
+}
+
+void test_stock_restore() {
+    LeaderSafetyInput in{};
+    in.drivers[0] = kDriverRexId;
+    in.drivers[1] = kDriverNiaId;
+    in.drivers[2] = 4u;
+    in.active_count = 3;
+
+    // Rex already leads as a Driver: nothing to do.
+    in.cur_leader_type = kLeaderTypeDriver;
+    EXPECT_EQ(stock_lead_slot(in), 0);
+    EXPECT_TRUE(!stock_restore_needed(in));
+
+    // A Blade leads: back to Rex.
+    in.cur_leader_type = kLeaderTypeBlade;
+    in.cur_leader_id = 1001u;
+    EXPECT_TRUE(stock_restore_needed(in));
+
+    // Nia leads as a Driver (Rex in slot 2): Rex is put back in the lead.
+    in.cur_leader_type = kLeaderTypeDriver;
+    in.drivers[0] = kDriverNiaId;
+    in.drivers[1] = 4u;
+    in.drivers[2] = kDriverRexId;
+    EXPECT_EQ(stock_lead_slot(in), 2);
+    EXPECT_TRUE(stock_restore_needed(in));
+
+    // Rex taken out by the story: the slot-0 Driver keeps the lead, and only a Blade leader needs a change.
+    in.drivers[2] = 5u;
+    EXPECT_EQ(stock_lead_slot(in), 0);
+    EXPECT_TRUE(!stock_restore_needed(in));
+    in.cur_leader_type = kLeaderTypeBlade;
+    EXPECT_TRUE(stock_restore_needed(in));
+}
+
+void test_switch_toggle_and_save_guard() {
+    // on -> off arms the restore; it stays armed while off until cleared; on again drops it.
+    EXPECT_TRUE(next_restore_pending(true, false, false));
+    EXPECT_TRUE(next_restore_pending(false, false, true));
+    EXPECT_TRUE(!next_restore_pending(false, false, false));
+    EXPECT_TRUE(!next_restore_pending(false, true, true));
+    EXPECT_TRUE(!next_restore_pending(true, true, false));
+
+    // Save filter: with the feature, or while the restore is pending; stock otherwise.
+    EXPECT_TRUE(save_guard_active(true, false));
+    EXPECT_TRUE(save_guard_active(false, true));
+    EXPECT_TRUE(!save_guard_active(false, false));
+
+    // Only the main-game save; Torna's irasavefile.sav and look-alike names are left alone.
+    EXPECT_TRUE(is_main_save_path("/bf2savefile.sav"));
+    EXPECT_TRUE(!is_main_save_path("/irasavefile.sav"));
+    EXPECT_TRUE(!is_main_save_path("/bf2option.sav"));
+    EXPECT_TRUE(!is_main_save_path("/old/bf2savefile.sav"));
+    EXPECT_TRUE(!is_main_save_path(nullptr));
+}
+
 void test_blade_cycle_nia_dromarch() {
     // Nia with ONLY Dromarch -> cannot cycle.
     BladeCycleInput only_dromarch{};
@@ -381,6 +524,10 @@ int main() {
     test_compute_battle_order_pairs();
     test_rotate_party_slots();
     test_blade_cycle_standard_driver();
+    test_leader_safety_repair_to_rex();
+    test_sanitize_save_leader();
+    test_stock_restore();
+    test_switch_toggle_and_save_guard();
     test_blade_cycle_nia_dromarch();
     test_poll_leader_chord();
     test_battle_switch_hud_preview();
