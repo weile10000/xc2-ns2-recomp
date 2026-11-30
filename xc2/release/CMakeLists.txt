@@ -39,26 +39,25 @@ set(NXRT_GAMES "xc2ns2" CACHE STRING "" FORCE)
 set(NXRT_TEST_GAME "xc2ns2" CACHE STRING "" FORCE)
 set(NXRT_RECOMP_INCLUDE "${XC2_ROOT}/third_party/nxrecomp/recomp/include" CACHE PATH "")
 
-# libvorbis (BSD-3): the movie player's sound (movie::AudioDecoder). Detected before the runtime's sources are configured, because
-# movie_adec.cpp is compiled there and needs the define and the include path.
-if(NOT NXRT_VORBIS_ROOT)
-    foreach(cand "$ENV{VCPKG_ROOT}/installed/x64-windows-static" "E:/Tools/dev/vcpkg/installed/x64-windows-static" "C:/vcpkg/installed/x64-windows-static")
-        if(EXISTS "${cand}/lib/vorbis.lib")
-            set(NXRT_VORBIS_ROOT "${cand}")
-            break()
-        endif()
-    endforeach()
-endif()
-if(NXRT_VORBIS_ROOT)
-    add_compile_definitions(NXRT_HAVE_VORBIS=1)
-    include_directories("${NXRT_VORBIS_ROOT}/include")
-    link_directories("${NXRT_VORBIS_ROOT}/lib")
-    message(STATUS "nxrt: libvorbis ${NXRT_VORBIS_ROOT}/lib/vorbis.lib (movie audio)")
-else()
-    message(STATUS "nxrt: no libvorbis, movie audio is silent")
-endif()
-
+# libvorbis (BSD-3): the movie player's sound (movie::AudioDecoder). The detection lives in the runtime's own
+# runtime/cmake/media_deps.cmake and nowhere else, so every tree that builds the runtime - this release project and the
+# bare development tree the tests use - gets the same answer from the same code. Set VCPKG_ROOT, or pass
+# -DNXRT_VORBIS_ROOT=<vcpkg>/installed/x64-windows-static. Do not add a literal install path here: a hardcoded one used
+# to live in this file and was the only reason the release DLL had libvorbis while the development tree did not.
 add_subdirectory("${FEFW}/runtime" runtime)
+
+# A release runtime without libvorbis is not a silent-sound problem: the film's audio track never advances, never
+# reports end of stream, and the player's AllTracksEndOfStream therefore never completes - the scene forces its
+# hand-back 35 s later and the second cutscene of a pair looks frozen. Refuse to build one by accident; the CI's
+# no-vorbis variant asks for it explicitly.
+if(NOT NXRT_VORBIS_LIB AND NOT NXRT_ALLOW_NO_VORBIS)
+    message(FATAL_ERROR
+        "libvorbis was not found, so a film's audio track would never report end of stream.\n"
+        "  Set VCPKG_ROOT, or pass -DNXRT_VORBIS_ROOT=<vcpkg>/installed/x64-windows-static.\n"
+        "  A runtime built without it still draws the picture, but the second cutscene of a pair freezes for 35 s.\n"
+        "  Pass -DNXRT_ALLOW_NO_VORBIS=ON only for a deliberately silent build (tests).")
+endif()
+message(STATUS "nxrt: libvorbis ${NXRT_VORBIS_LIB} (movie audio)")
 
 add_library(xc2_rt SHARED
     "${XC2_ROOT}/xc2/src/xc2_boot.cpp"
@@ -87,9 +86,7 @@ target_include_directories(xc2_rt PRIVATE
     "${GFX}/_deps/vma-src/include"
     "${GFX}/_deps/sdl3-src/include")
 target_compile_definitions(xc2_rt PRIVATE XC2_RT_DLL=1 XC2_MODULES_7=1 XC2_BUILD_STAMP="${XC2_BUILD_STAMP}")
-if(NXRT_VORBIS_ROOT)
-    target_link_libraries(xc2_rt PRIVATE "${NXRT_VORBIS_ROOT}/lib/vorbis.lib" "${NXRT_VORBIS_ROOT}/lib/ogg.lib")
-endif()
+# libvorbis reaches the DLL through nxrt: runtime/cmake/media_deps.cmake links it PUBLIC, and nxrt is linked below.
 
 target_link_libraries(xc2_rt PRIVATE
     nxrt_game_xc2ns2_core nxrt_gfx nxrt

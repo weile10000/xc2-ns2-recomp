@@ -84,3 +84,8 @@ entryhook 71008d9ce0   # display resolution class (2 -> 1440p mode 5, 1 -> 4K mo
 entryhook 71007b8b30   # dynres::update (lock dynamic resolution stepping when native_res=2)
 entryhook 71008eab90   # nvn_dlss::getPresetInputSize (return native_w x native_h when native_res=2)
 entryhook 710083f660   # dlss_obj::getHaltonJitter (zero sub-pixel jitter when upscaler is bilinear)
+
+# QTE ring render-frame interpolation (3.0.1)
+entryhook 7100781ee0   # POL_ring_v2::setRadius (track shrinking QTE ring radius and velocity)
+inline 710077af20      # POL_ring_v2::upload after f_90e520 (snapshot 30 Hz base vertices and bind gpu_mesh)
+entryhook 7100920630   # UI polygon VB submit (write 1-tick interpolated vertices each render frame)

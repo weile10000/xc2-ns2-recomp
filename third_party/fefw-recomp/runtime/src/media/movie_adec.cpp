@@ -731,6 +731,18 @@ bool install_audio_decoder_hle() {
         }
         ok = true;
         NXLOG_I(kTag, "movie::AudioDecoder on the host: %zu imports routed", sizeof kImports / sizeof kImports[0]);
+#if NXRT_HAVE_VORBIS
+        NXLOG_I(kTag, "libvorbis is compiled in: the film's audio track decodes and reports its own end");
+#else
+        // Not a "the film has no sound" problem, which is how this used to read. Without libvorbis nothing is ever decoded
+        // into d->sound, so the track never advances and never reaches its end; the player's finish condition covers every
+        // track, so it waits for an end that cannot come and the scene forces the hand-back about 35 s later. Measured
+        // 2026-11-30: the second cutscene of the Golden Country DLC froze for 34.8 s on a runtime built without libvorbis,
+        // and the same source built with it played. Say so at startup, so one log line answers what took a night to find.
+        NXLOG_W(kTag, "built without libvorbis (NXRT_HAVE_VORBIS=0): the film's audio track never advances, so the "
+                      "player never sees every track end and forces its hand-back after ~35 s - the second cutscene of a "
+                      "pair looks frozen. Install libvorbis (VCPKG_ROOT) and rebuild.");
+#endif
     });
     return ok;
 }

@@ -24,6 +24,65 @@ function Absent([string]$rel) {
     if (Test-Path -LiteralPath (Join-Path $Path $rel)) { Fail ("must not be here: " + $rel) } else { Ok ("absent: " + $rel) }
 }
 
+# ---- the release split, checked on the binary itself ---------------------------------------------------------------
+# A release install runs the split: xc2_boot.exe is a stub that imports xc2_rt.dll, and the runtime lives in that DLL.
+# A monolithic development build (toolsuilduild-boot.ps1) links the runtime straight into the exe and imports
+# nothing of ours; it also takes its runtime from the bare runtime tree, whose media dependencies were found by
+# different code than the release project's. On 2026-11-30 such a build reached a test install, its runtime had no
+# libvorbis, and the second cutscene of a film pair froze for 34.8 s while every log looked healthy. The check below
+# is what would have caught it in one line.
+function Convert-RvaToOffset($bytes, $sections, [uint32]$rva) {
+    foreach ($s in $sections) {
+        if ($rva -ge $s.va -and $rva -lt ($s.va + [Math]::Max($s.rawSize, 1))) { return $s.raw + ($rva - $s.va) }
+    }
+    return -1
+}
+function Get-PeImportedDlls([string]$file) {
+    $b = [System.IO.File]::ReadAllBytes($file)
+    $pe = [BitConverter]::ToInt32($b, 0x3C)
+    if ([BitConverter]::ToUInt32($b, $pe) -ne 0x00004550) { return @() }
+    $coff = $pe + 4
+    $nsec = [BitConverter]::ToUInt16($b, $coff + 2)
+    $optSize = [BitConverter]::ToUInt16($b, $coff + 16)
+    $opt = $coff + 20
+    $magic = [BitConverter]::ToUInt16($b, $opt)
+    $ddOff = if ($magic -eq 0x20B) { $opt + 112 } else { $opt + 96 }
+    $impRva = [BitConverter]::ToUInt32($b, $ddOff + 8)
+    if (-not $impRva) { return @() }
+    $sections = @()
+    $secOff = $opt + $optSize
+    for ($i = 0; $i -lt $nsec; $i++) {
+        $s = $secOff + $i * 40
+        $sections += [pscustomobject]@{
+            va      = [BitConverter]::ToUInt32($b, $s + 12)
+            rawSize = [BitConverter]::ToUInt32($b, $s + 16)
+            raw     = [BitConverter]::ToUInt32($b, $s + 20)
+        }
+    }
+    $names = @()
+    $d = Convert-RvaToOffset $b $sections $impRva
+    while ($d -gt 0 -and ($d + 20) -le $b.Length) {
+        $nameRva = [BitConverter]::ToUInt32($b, $d + 12)
+        if (-not $nameRva) { break }
+        $o = Convert-RvaToOffset $b $sections $nameRva
+        if ($o -lt 0) { break }
+        $end = $o
+        while ($end -lt $b.Length -and $b[$end] -ne 0) { $end++ }
+        $names += [System.Text.Encoding]::ASCII.GetString($b, $o, $end - $o)
+        $d += 20
+    }
+    return $names
+}
+function Check-ReleaseSplit([string]$rel) {
+    $exe = Join-Path $Path $rel
+    $dlls = Get-PeImportedDlls $exe
+    if ($dlls -contains 'xc2_rt.dll') { Ok ($rel + ' imports xc2_rt.dll (release split)') }
+    else {
+        $saw = if ($dlls.Count) { '; it imports: ' + ($dlls -join ', ') } else { '; it imports no DLLs at all' }
+        Fail ($rel + ' does not import xc2_rt.dll, so this is a monolithic development build (build-boot.ps1), not a release binary' + $saw)
+    }
+}
+
 if (-not (Test-Path -LiteralPath $Path)) { throw "no such tree: $Path" }
 $Path = (Resolve-Path -LiteralPath $Path).Path
 if ($Mode -eq 'auto') {
@@ -97,6 +156,7 @@ if ($Mode -eq 'package') {
     Ok 'package mode: no install artefacts'
 } else {
     Need 'xc2_boot.exe'
+    if (Test-Path -LiteralPath (Join-Path $Path 'xc2_boot.exe')) { Check-ReleaseSplit 'xc2_boot.exe' }
     Need 'setup_state.tsv'
     Need 'nxrt.ini'
     # The payload lives in exactly one place. Half a migration is worse than none: the launcher would load tools from

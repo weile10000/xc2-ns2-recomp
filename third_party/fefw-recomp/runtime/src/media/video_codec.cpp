@@ -1976,6 +1976,11 @@ bool install_video_codec_hle() {
         NXLOG_I("vcodec", "nn::codec VP9/VP8 decoders on the host (libvpx %s, %d threads): %zu imports routed", vpx_codec_version_str(), g_threads,
                 sizeof kImports / sizeof kImports[0]);
 #endif
+        // One line that answers "which film decoders does this build actually have". A log has to answer it before anyone
+        // spends an evening testing a build that cannot play cutscenes: on 2026-11-30 a runtime built without libvorbis
+        // froze the second cutscene of a pair for 34.8 s and nothing in the log said why.
+        NXLOG_I("vcodec", "media codecs in this build: av1=%d vp9=%d vorbis=%d", (int)NXRT_HAVE_DAV1D, (int)NXRT_HAVE_LIBVPX,
+                (int)NXRT_HAVE_VORBIS);
         if (config_get_bool("media", "movie_trace", true)) {
             for (const TraceImport& ti : kTraceImports) {
                 hle_register(ti.t->name, ti.fn);
@@ -2006,6 +2011,8 @@ bool install_video_codec_hle() {
     if (!logged && game::info().platform == game::Platform::Switch2) {
         logged = true;
         NXLOG_W("vcodec", "built without libvpx (NXRT_HAVE_LIBVPX): movies are left out");
+        NXLOG_W("vcodec", "media codecs in this build: av1=%d vp9=%d vorbis=%d", (int)NXRT_HAVE_DAV1D, (int)NXRT_HAVE_LIBVPX,
+                (int)NXRT_HAVE_VORBIS);
     }
     return false;
 }

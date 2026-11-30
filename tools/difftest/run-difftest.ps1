@@ -45,7 +45,13 @@ if ($have -ne "1") {
 # ---- 2. the build side. Both files belong to third_party/nxrecomp, a separate checkout that .gitignore keeps out of
 #         this repository, so they cannot be committed here and a fresh clone does not have them. They are generated
 #         below when missing, which is why this script is the entry point and not a list of manual steps.
-$llvmBin = if ($env:NX_LLVM) { $env:NX_LLVM } else { "E:/Tools/dev/llvm/bin" }
+# No literal install path: NX_LLVM first, then whatever clang-cl is on PATH (a developer prompt), and say so when
+# neither is there instead of guessing a directory that only exists on one machine.
+$llvmBin = if ($env:NX_LLVM) { $env:NX_LLVM } else {
+    $cc = Get-Command clang-cl.exe -ErrorAction SilentlyContinue
+    if ($cc) { Split-Path -Parent $cc.Source } else { "" }
+}
+if (-not $llvmBin) { throw "clang-cl.exe is not on PATH - set NX_LLVM to the LLVM bin directory" }
 if (-not (Test-Path -LiteralPath (Join-Path $llvmBin "clang-cl.exe"))) {
     throw "clang-cl.exe not found under $llvmBin - set NX_LLVM to the LLVM bin directory"
 }
@@ -53,9 +59,12 @@ $envCmd = Join-Path $nx "scripts/nx_env.cmd"
 if (-not (Test-Path -LiteralPath $envCmd)) {
     Write-Host "== writing $envCmd"
     New-Item -ItemType Directory -Force -Path (Split-Path -Parent $envCmd) | Out-Null
-    $msvc = "E:/Tools/VSBuildTools/VC/Tools/MSVC/14.44.35207"
-    $sdk = "C:/Program Files (x86)/Windows Kits/10"
-    $sdkv = "10.0.26100.0"
+    # Taken from the environment vcvars64.bat sets, never from a literal path: the MSVC toolset version and the Windows
+    # SDK version differ per machine, and a hardcoded pair silently produces an env cmd that points at nothing.
+    $msvc = if ($env:VCToolsInstallDir) { $env:VCToolsInstallDir.TrimEnd('\').Replace('\', '/') } else { "" }
+    if (-not $msvc) { throw "VCToolsInstallDir is not set - run this from a Visual Studio developer prompt (vcvars64.bat), or set NX_LLVM and the toolset variables yourself" }
+    $sdk = if ($env:WindowsSdkDir) { $env:WindowsSdkDir.TrimEnd('\').Replace('\', '/') } else { "C:/Program Files (x86)/Windows Kits/10" }
+    $sdkv = if ($env:WindowsSDKVersion) { $env:WindowsSDKVersion.TrimEnd('\') } else { "10.0.26100.0" }
     # cmd needs set "NAME=value"; the double quote is built with [char]34 so this script can stay
     # single-quoted. set 'NAME=value' would define a variable called 'NAME and set nothing.
     $q = [char]34

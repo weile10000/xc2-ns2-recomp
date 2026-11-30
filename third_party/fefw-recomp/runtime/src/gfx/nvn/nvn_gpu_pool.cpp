@@ -27,6 +27,7 @@
 #include "nxrt/write_watch.h"
 #include "vk_gauges.h"
 #include "nvn_gpu_internal.h"
+#include "nvn_bind_plan.h"
 #include "nvn_mirror_cap.h"
 
 namespace nxrt::nvn::be {
@@ -993,13 +994,12 @@ bool mirror_enabled() { return mirror_mode() != MirrorMode::Off; }
 
 constexpr uint64_t kMirrorCaptureOverlap = 8ull << 20;   // 8 MiB tail overlap on capture chunks (matches 32 MiB import_overlap()) so cross-stride bindings fit in one chunk
 
+// File-local: both callers below want the same number, and it is the one thing that must not drift
+// between the bounds the plan checks and the bounds the copy is actually laid out with.
+static uint64_t mirror_capture_overlap() { return mirror_capture_on() ? std::max(kMirrorCaptureOverlap, import_overlap()) : 0; }
+
 void mirror_chunk_bounds(const Mirror& m, size_t ci, uint64_t* lo, uint64_t* hi) {
-    const uint64_t gran = granule_bytes();
-    const uint64_t a = ci * gran;
-    const uint64_t overlap = mirror_capture_on() ? std::max(kMirrorCaptureOverlap, import_overlap()) : 0;
-    const uint64_t b = std::min<uint64_t>(m.pool_bytes, a + gran + overlap);
-    *lo = a;
-    *hi = b > a ? b : a;
+    bind_chunk_bounds(ci, granule_bytes(), m.pool_bytes, mirror_capture_overlap(), lo, hi);
 }
 
 bool mirror_has_any_chunk(const Mirror& m) {
@@ -1340,27 +1340,33 @@ BufRef mirror_capture_bind(uint64_t gpu_address, uint64_t size, bool write, bool
     uint64_t poff = 0;
     const uint64_t req_size = size;
     BufRef out = resolve_in_pool(gpu_address, size, &mp, &pg, &poff, /*need_import=*/false);
-    if (!size) size = out.avail;
-    if (!out.ok || !pg || !size) { g_cap_esc[kEscNoPool]++; return resolve_in_pool(gpu_address, req_size, nullptr, nullptr, nullptr, true); }
-    const uint64_t first = poff / kPageBytes, last = (poff + size - 1) / kPageBytes;
-    if (last - first + 1 > kMaxBindPages) { g_cap_esc[kEscBig]++; return resolve_in_pool(gpu_address, req_size, nullptr, nullptr, nullptr, true); }
+    if (!out.ok || !pg) { g_cap_esc[kEscNoPool]++; return resolve_in_pool(gpu_address, req_size, nullptr, nullptr, nullptr, true); }
     Mirror* m = mirror_for(pg, mp);
-    if (!m || last >= m->npages) { g_cap_esc[kEscNoMirror]++; return resolve_in_pool(gpu_address, req_size, nullptr, nullptr, nullptr, true); }
-    const VkBuffer cb = mirror_chunk(*m, first);
-    if (!cb) { g_cap_esc[kEscNoChunk]++; return resolve_in_pool(gpu_address, req_size, nullptr, nullptr, nullptr, true); }
-    const size_t ci = static_cast<size_t>(first * kPageBytes / granule_bytes());
-    uint64_t c_lo = 0, c_hi = 0;
-    mirror_chunk_bounds(*m, ci, &c_lo, &c_hi);
-    if (poff < c_lo || poff + size > c_hi) { g_cap_esc[kEscBig]++; return resolve_in_pool(gpu_address, req_size, nullptr, nullptr, nullptr, true); }
-    if (!cap_ensure(*m, first, last)) return resolve_in_pool(gpu_address, req_size, nullptr, nullptr, nullptr, true);
+    // A pool without a copy reports no pages, so plan_bind() lands on NoMirror in the same place the
+    // hand-written chain did: after the page cap, before the chunk lookup.
+    VkBuffer cb = VK_NULL_HANDLE;
+    const BindPlan plan = plan_bind(poff, size, out.avail, m ? m->pool_bytes : 0, m ? m->npages : 0, kPageBytes,
+                                    granule_bytes(), mirror_capture_overlap(), kMaxBindPages,
+                                    [&](uint64_t first) { cb = mirror_chunk(*m, first); return cb != VK_NULL_HANDLE; });
+    if (!plan.ok()) {
+        switch (plan.escape) {
+            case BindEscape::NoPool: g_cap_esc[kEscNoPool]++; break;
+            case BindEscape::NoMirror: g_cap_esc[kEscNoMirror]++; break;
+            case BindEscape::NoChunk: g_cap_esc[kEscNoChunk]++; break;
+            case BindEscape::TooBig: g_cap_esc[kEscBig]++; break;
+            case BindEscape::None: break;
+        }
+        return resolve_in_pool(gpu_address, req_size, nullptr, nullptr, nullptr, true);
+    }
+    if (!cap_ensure(*m, plan.first_page, plan.last_page)) return resolve_in_pool(gpu_address, req_size, nullptr, nullptr, nullptr, true);
     ++g_cap_binds;
-    const uint64_t end_off = std::min<uint64_t>(poff + size, m->npages * kPageBytes);
+    const uint64_t end_off = std::min<uint64_t>(poff + plan.size, m->npages * kPageBytes);
     if (write) { ++g_cap_wbinds; cap_note_write(m, poff, end_off); }
     else if (gfx_no_wb && gfx_subpage_enabled()) { cap_note_gfx_vb_subpage(m, poff, end_off); }
     else if (is_vertex && gfx_subpage_enabled()) { cap_note_vb(m, poff, end_off); }
     out.buffer = cb;
-    out.offset = poff - c_lo;
-    out.avail = c_hi - poff;
+    out.offset = plan.offset;
+    out.avail = plan.avail;
     out.snapped = true;
     return out;
 }

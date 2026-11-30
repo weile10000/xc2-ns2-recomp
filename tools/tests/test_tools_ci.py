@@ -54,6 +54,10 @@ class ShaderAndCiToolsTests(unittest.TestCase):
         self.assertTrue(scan("AGENTS.md", "E:\\XC2\\dev\\work"))
         self.assertTrue(scan("AGENTS.md", "E:\\XC2-onboarding.md"))
         self.assertTrue(scan("tools/build/x.ps1", "E:\\Tools\\dev\\zig"))
+        # Forward slashes: what a CMakeLists actually contains, and what the guard used to miss (2026-11-30).
+        self.assertTrue(scan("xc2/release/CMakeLists.txt", '"E:/Tools/dev/vcpkg/installed/x64-windows-static"'))
+        self.assertTrue(scan("xc2/release/CMakeLists.txt", '"E:/XC2/third_party/nxrecomp"'))
+        self.assertTrue(scan("docs/BUILD.md", "C:/Users/alice/AppData/Local/nxrt"))
         self.assertTrue(scan("AGENTS.md", "run sync-to-nas-quiet.cmd"))
         self.assertTrue(scan("tools/shader/PATCHES.md", "see docs/internal/handover/47-foo.md"))
         self.assertEqual(scan("tools/setup/README.md", "install D:\\XC2 --nup D:\\dumps\\xc2.nup"), [])

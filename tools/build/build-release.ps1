@@ -242,6 +242,10 @@ $rsp = Join-Path $objRoot 'objects.rsp'
 Set-Content -LiteralPath $rsp -Value ($objs | ForEach-Object { '"' + $_ + '"' }) -Encoding ascii
 $t = [Diagnostics.Stopwatch]::StartNew()
 $stubStamp = '-DXC2_BUILD_STAMP=' + [char]34 + $stamp + [char]34
+# No linker map for this exe: Zig's windows-gnu driver rejects every spelling of the map flag (-Wl,-Map=, -Wl,-Map,,
+# -Wl,/MAP: all answer "unsupported linker arg"), and the development link that does emit one is the monolithic one this
+# build exists to replace. The runtime's own frames live in xc2_rt.dll, whose CMake link writes xc2_rt.map beside it; naming
+# those frames needs runtime/src/diag/symbols.cpp to load that map, not a flag here.
 $o = & $Zig c++ -target x86_64-windows-gnu -O1 -w -fno-exceptions -fno-rtti -DXC2_MODULES_7 $stubStamp "@$rsp" `
         (Join-Path $root 'src\xc2_stub.cpp') "-I$inc" "-I$(Join-Path $root 'src')" `
         (Join-Path $DllBuildDir 'xc2_rt.lib') -o $exe 2>&1 | Out-String
@@ -264,8 +268,18 @@ if ($peBytes[$peOff + 24] -eq 0x0B -and $peBytes[$peOff + 25] -eq 0x02) {
         [System.IO.File]::WriteAllBytes($exe, $peBytes)
     }
 }
+# The guest names (<exe>.names, runtime/src/diag/symbols.cpp): build.ps1 writes them beside the per-module libraries, so
+# look there instead of inventing a path. They need no map - the guest addresses come from the lift, and a dump that has
+# them names the game's functions even without one.
+foreach ($names in @((Join-Path $root 'build\301\lib\guest-symbols.names'),
+                     (Join-Path (Split-Path -Parent $LiftDir) 'lib\guest-symbols.names'))) {
+    if (Test-Path -LiteralPath $names) {
+        Copy-Item -LiteralPath $names -Destination (Join-Path $OutDir 'xc2_boot.names') -Force
+        break
+    }
+}
 Copy-Item -LiteralPath $dll -Destination $OutDir -Force
-Write-Host ("exe: {0:N1} MB + xc2_rt.dll, linked in {1:N0} s -> {2}" -f ((Get-Item $exe).Length / 1MB), $t.Elapsed.TotalSeconds, $OutDir)
+Write-Host ("exe: {0:N1} MB + xc2_rt.dll + xc2_boot.names, linked in {1:N0} s -> {2}" -f ((Get-Item $exe).Length / 1MB), $t.Elapsed.TotalSeconds, $OutDir)
 
 # build.json: the release exe is linked on the player's PC, so the manifest travels with it.
 $head = (git -C $repo rev-parse HEAD 2>$null)

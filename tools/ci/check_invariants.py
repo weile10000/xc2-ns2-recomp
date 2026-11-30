@@ -157,9 +157,12 @@ PRIVATE_TEXT_EXEMPT = {
     "tools/ci/check_invariants.py",
     "tools/tests/test_tools_ci.py",
 }
+# Both separators on purpose: a CMakeLists or a cmake module writes "E:/Tools/dev/vcpkg" with forward slashes, and a
+# pattern that only matched backslashes let exactly that line live in xc2/release/CMakeLists.txt for weeks - it was the
+# only reason the release DLL had libvorbis while the development runtime tree did not, and it froze a cutscene (2026-11-30).
 PRIVATE_PATH_PATTERNS = [
-    ("user profile path", re.compile(r"[A-Za-z]:\\Users\\[A-Za-z0-9._-]+")),
-    ("maintainer drive path", re.compile(r"[A-Za-z]:\\(?:XC2|Tools)(?:[-\\/]|$)", re.IGNORECASE)),
+    ("user profile path", re.compile(r"[A-Za-z]:[\\/]Users[\\/][A-Za-z0-9._-]+")),
+    ("maintainer drive path", re.compile(r"[A-Za-z]:[\\/](?:XC2|Tools)(?:[-\\/]|$)", re.IGNORECASE)),
     ("maintainer checkout path", re.compile(r"Xenoblade 2 Switch 2 Edition recomp")),
     ("maintainer NAS sync script", re.compile(r"sync-to-nas", re.IGNORECASE)),
 ]

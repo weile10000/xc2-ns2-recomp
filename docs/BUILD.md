@@ -146,10 +146,24 @@ The stub link at the end of `build.ps1` always fails — that is expected, `buil
 Produces `xc2\build\301\boot\xc2_boot.exe`, which is what `tools\run\play-301.cmd` runs. Without the flags the
 script links the older four-module route into `xc2\build\boot\`.
 
-One library comes from outside the tree: **libvpx** (BSD-3, the host VP9/VP8 decoders) is compiled into `nxrt` and
-therefore linked into this executable even though nothing in the boot stub mentions it. The script finds it through
-`VCPKG_ROOT` and the usual vcpkg install roots (`vcpkg install libvpx:x64-windows-static`); set `VCPKG_ROOT` if
-yours lives elsewhere. A runtime configured without libvpx still links, but leaves VP9 movies out.
+Two libraries come from outside the tree and are compiled into `nxrt`: **libvpx** (BSD-3, the host VP9/VP8
+decoders) and **libvorbis** + **ogg** (BSD-3, the film player's audio track). They are linked into this executable
+even though nothing in the boot stub mentions them. `runtime/cmake/media_deps.cmake` is the **one** place that
+looks for them - `VCPKG_ROOT`, the usual vcpkg install roots, or an explicit `NXRT_LIBVPX_ROOT` /
+`NXRT_VORBIS_ROOT` (`vcpkg install libvpx:x64-windows-static libvorbis:x64-windows-static`). Set `VCPKG_ROOT`
+if yours lives elsewhere, and never add a literal install path to a CMakeLists: a hardcoded one was the only reason
+the release DLL had libvorbis while the bare runtime tree did not, and it froze a cutscene (2026-11-30).
+
+A runtime configured without libvpx still links, but leaves VP9 movies out. **A runtime configured without libvorbis
+is worse than silent**: the film's audio track never advances, so it never reports end of stream, so the player's
+finish condition - which covers every track - never completes, and the scene forces its hand-back about 35 s later.
+The second cutscene of a pair then looks frozen. `xc2/release` refuses to configure without it; pass
+`-DNXRT_ALLOW_NO_VORBIS=ON` only for a deliberately silent test build.
+
+This section describes the **checkout** link. The packaged release links the split instead - a stub exe plus the
+shipped `xc2_rt.dll` (`tools/build/build-release.ps1`, and `tools/setup/xc2_setup.py` for players) - so the two
+produce different binaries and only the split one is validated. `verify-package.ps1` fails an install whose
+`xc2_boot.exe` does not import `xc2_rt.dll`.
 
 ### 4.4 shaders
 

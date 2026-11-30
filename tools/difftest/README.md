@@ -19,7 +19,7 @@ Nothing under `oracle/` is modified: that directory is locked (`oracle/LOCKED`, 
 ## Run it
 
 ```powershell
-. E:/Tools/dev/env.ps1                                              # cmake, ninja, clang-cl, uv
+. $env:XC2_ENV                                                     # a script that puts cmake, ninja, clang-cl, uv on PATH
 pwsh -File tools/difftest/run-difftest.ps1                          # sample from the dump, then gen/build/check
 pwsh -File tools/difftest/run-difftest.ps1 -Corpus synthetic        # the synthetic corpus, as a control
 pwsh -File tools/difftest/run-difftest.ps1 -Stage gen               # one stage only
@@ -42,7 +42,8 @@ It creates all of them, idempotently:
 | a `recomp/cmake/clang-cl.cmake` that finds LLVM | upstream hard-codes `C:/Program Files/LLVM/bin`; the script rewrites that path to `$ENV{NX_LLVM_BIN}` and exports it |
 
 Those two files live in `third_party/nxrecomp`, a separate checkout that `.gitignore` excludes from this repository,
-so they cannot be committed here and are generated instead. Set `NX_LLVM` if LLVM is not under `E:/Tools/dev/llvm`.
+so they cannot be committed here and are generated instead. Set `NX_LLVM` to the directory holding `clang-cl.exe`;
+without it the script takes the one on PATH and says so when there is none.
 
 ## Scope: what the corpus leaves out, and why
 
