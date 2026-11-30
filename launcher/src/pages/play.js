@@ -1,4 +1,4 @@
-import { api, esc, icon, refreshIcons, toast, errText } from '../util.js';
+import { api, esc, icon, refreshIcons, toast, errText, VOICE_LANG_NAMES } from '../util.js';
 import { t } from '../i18n.js';
 import { statusText, stepTitle } from '../rusttext.js';
 
@@ -10,7 +10,8 @@ function voicePackLabel(stem) {
   if (s === 'zh_hant' || s === 'zh_tw') return t('settings.voiceLang.zhHant');
   if (s === 'en') return t('settings.voiceLang.en');
   if (s === 'ja') return t('settings.voiceLang.ja');
-  return stem;
+  // Any other installed pack: its native name when we know the code, the raw stem otherwise.
+  return VOICE_LANG_NAMES[s] || stem;
 }
 
 function statusChip(s) {

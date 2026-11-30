@@ -240,9 +240,10 @@ PoolGpu* import_pool(MemoryPool* p) {
     static const bool use_view = config_get_bool("nvn", "pool_view", true);      // [nvn] pool_view = 0: import the pool's own address (slow)
     const bool viewed = use_view && mem::heap_has_section() && start >= mem::kHeapBase && start + size <= mem::kHeapBase + mem::heap_reserved();
     const uint64_t stride = import_stride();
-    // Chunks overlap, and without private views two of them would import the same host pages: the driver refuses the second
-    // (VK_ERROR_INVALID_EXTERNAL_HANDLE, seen on the RX 9060 XT with [memory] heap_section = 0). Unviewed pools are imported whole.
-    const bool chunked = (viewed || chunk_unviewed()) && stride && size > stride + import_overlap();
+    const uint64_t ov = (!viewed && mirror_capture_on()) ? 0 : import_overlap();
+    // Chunks overlap on viewed pools (private views); unviewed pools under mirror_capture stay disjoint (0 overlap) so two
+    // chunks never import the same host virtual pages concurrently with in-flight GPU work.
+    const bool chunked = (viewed || chunk_unviewed()) && stride && size > stride + ov;
     if (!chunked && size > dev.limits_ext().max_buffer_size && dev.limits_ext().max_buffer_size) {
         NXLOG_W(kTag, "pool of 0x%llx bytes is larger than maxBufferSize 0x%llx: the tail is not reachable by the GPU",
                 static_cast<unsigned long long>(size), static_cast<unsigned long long>(dev.limits_ext().max_buffer_size));
@@ -253,11 +254,11 @@ PoolGpu* import_pool(MemoryPool* p) {
     g->viewed = viewed;
     if (chunked) {
         g->stride = stride;
-        g->clen = stride + import_overlap();
+        g->clen = stride + ov;
         g->chunks.resize(static_cast<size_t>((size + stride - 1) / stride));
         NXLOG_I(kTag, "pool %p, %llu MiB (flags 0x%x): imported in %zu chunks of %llu MiB (%llu MiB overlapping the next) as they are first used",
                 static_cast<void*>(g->base), static_cast<unsigned long long>(size >> 20), static_cast<unsigned>(p->flags), g->chunks.size(),
-                static_cast<unsigned long long>(g->clen >> 20), static_cast<unsigned long long>(import_overlap() >> 20));
+                static_cast<unsigned long long>(g->clen >> 20), static_cast<unsigned long long>(ov >> 20));
     } else {
         g->stride = size;
         g->clen = size;
@@ -367,7 +368,8 @@ void prefetch_pool(MemoryPool* p) {
         static const bool use_view = config_get_bool("nvn", "pool_view", true);
         const uint64_t b = reinterpret_cast<uint64_t>(p->base);
         const bool viewed = use_view && mem::heap_has_section() && b >= mem::kHeapBase && b + p->size <= mem::kHeapBase + mem::heap_reserved();
-        if ((viewed || chunk_unviewed()) && import_stride() && p->size > import_stride() + import_overlap()) return;
+        const uint64_t ov = (!viewed && mirror_capture_on()) ? 0 : import_overlap();
+        if ((viewed || chunk_unviewed()) && import_stride() && p->size > import_stride() + ov) return;
     }
     std::lock_guard<std::mutex> lk(g_pf_mu);
     if (g_pf_stop) return;
@@ -989,12 +991,12 @@ void out_log();
 
 bool mirror_enabled() { return mirror_mode() != MirrorMode::Off; }
 
-constexpr uint64_t kMirrorCaptureOverlap = 4ull << 20;   // 4 MiB tail overlap on capture chunks so bindings crossing a stride boundary fit in one chunk
+constexpr uint64_t kMirrorCaptureOverlap = 8ull << 20;   // 8 MiB tail overlap on capture chunks (matches 32 MiB import_overlap()) so cross-stride bindings fit in one chunk
 
 void mirror_chunk_bounds(const Mirror& m, size_t ci, uint64_t* lo, uint64_t* hi) {
     const uint64_t gran = granule_bytes();
     const uint64_t a = ci * gran;
-    const uint64_t overlap = mirror_capture_on() ? kMirrorCaptureOverlap : 0;
+    const uint64_t overlap = mirror_capture_on() ? std::max(kMirrorCaptureOverlap, import_overlap()) : 0;
     const uint64_t b = std::min<uint64_t>(m.pool_bytes, a + gran + overlap);
     *lo = a;
     *hi = b > a ? b : a;
@@ -1336,19 +1338,21 @@ BufRef mirror_capture_bind(uint64_t gpu_address, uint64_t size, bool write, bool
     MemoryPool* mp = nullptr;
     PoolGpu* pg = nullptr;
     uint64_t poff = 0;
+    const uint64_t req_size = size;
     BufRef out = resolve_in_pool(gpu_address, size, &mp, &pg, &poff, /*need_import=*/false);
-    if (!out.ok || !pg || !size) { g_cap_esc[kEscNoPool]++; return resolve_in_pool(gpu_address, size, nullptr, nullptr, nullptr, true); }
+    if (!size) size = out.avail;
+    if (!out.ok || !pg || !size) { g_cap_esc[kEscNoPool]++; return resolve_in_pool(gpu_address, req_size, nullptr, nullptr, nullptr, true); }
     const uint64_t first = poff / kPageBytes, last = (poff + size - 1) / kPageBytes;
-    if (last - first + 1 > kMaxBindPages) { g_cap_esc[kEscBig]++; return resolve_in_pool(gpu_address, size, nullptr, nullptr, nullptr, true); }
+    if (last - first + 1 > kMaxBindPages) { g_cap_esc[kEscBig]++; return resolve_in_pool(gpu_address, req_size, nullptr, nullptr, nullptr, true); }
     Mirror* m = mirror_for(pg, mp);
-    if (!m || last >= m->npages) { g_cap_esc[kEscNoMirror]++; return resolve_in_pool(gpu_address, size, nullptr, nullptr, nullptr, true); }
+    if (!m || last >= m->npages) { g_cap_esc[kEscNoMirror]++; return resolve_in_pool(gpu_address, req_size, nullptr, nullptr, nullptr, true); }
     const VkBuffer cb = mirror_chunk(*m, first);
-    if (!cb) { g_cap_esc[kEscNoChunk]++; return resolve_in_pool(gpu_address, size, nullptr, nullptr, nullptr, true); }
+    if (!cb) { g_cap_esc[kEscNoChunk]++; return resolve_in_pool(gpu_address, req_size, nullptr, nullptr, nullptr, true); }
     const size_t ci = static_cast<size_t>(first * kPageBytes / granule_bytes());
     uint64_t c_lo = 0, c_hi = 0;
     mirror_chunk_bounds(*m, ci, &c_lo, &c_hi);
-    if (poff < c_lo || poff + size > c_hi) { g_cap_esc[kEscBig]++; return resolve_in_pool(gpu_address, size, nullptr, nullptr, nullptr, true); }
-    if (!cap_ensure(*m, first, last)) return resolve_in_pool(gpu_address, size, nullptr, nullptr, nullptr, true);
+    if (poff < c_lo || poff + size > c_hi) { g_cap_esc[kEscBig]++; return resolve_in_pool(gpu_address, req_size, nullptr, nullptr, nullptr, true); }
+    if (!cap_ensure(*m, first, last)) return resolve_in_pool(gpu_address, req_size, nullptr, nullptr, nullptr, true);
     ++g_cap_binds;
     const uint64_t end_off = std::min<uint64_t>(poff + size, m->npages * kPageBytes);
     if (write) { ++g_cap_wbinds; cap_note_write(m, poff, end_off); }

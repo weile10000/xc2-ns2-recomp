@@ -158,11 +158,17 @@ void init(uint64_t main_base) {
     r.db.clear();
     // Search next to executable first, then current working directory
     const std::string lang = nxrt::config_get_str("xc2", "voice_lang", "zh_hans");
+    // The stem is used verbatim as <stem>.json, so any language code works. The UI language only picks
+    // the label set and the toast text, and it has three options: Japanese, Chinese, and "English" for
+    // everything else. A French, German, Spanish, Italian, Korean or custom pack therefore gets the
+    // Latin label set instead of falling through to Chinese.
     VoiceUILang ui_lang = VoiceUILang::Zh;
     if (lang == "en" || lang.rfind("en_", 0) == 0 || lang.rfind("en-", 0) == 0) {
         ui_lang = VoiceUILang::En;
     } else if (lang == "ja" || lang == "jp" || lang.rfind("ja_", 0) == 0) {
         ui_lang = VoiceUILang::Ja;
+    } else if (lang.rfind("zh", 0) != 0) {
+        ui_lang = VoiceUILang::En;
     }
     r.ui_lang = ui_lang;
     std::vector<std::string> lang_stems = {lang};

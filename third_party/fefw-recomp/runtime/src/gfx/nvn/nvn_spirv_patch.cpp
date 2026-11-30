@@ -1279,15 +1279,17 @@ namespace nxrt::nvn::be::gpu {
 // depends on that - its OR shaders register the tile in t51 and write the index in the same branch, and a registration that comes from a
 // fragment the depth test rejects fills the per-tile slot with nothing (HANDOVER 42.21: the black rectangle). EarlyFragmentTests makes
 // the tests run before the fragment shader, which is the console's order.
-bool spirv_add_early_fragment_tests(const std::vector<uint32_t>& in, std::vector<uint32_t>& out, bool amd) {
+bool spirv_add_early_fragment_tests(const std::vector<uint32_t>& in, std::vector<uint32_t>& out, bool amd, bool only_light_list) {
     enum : uint32_t {
         OpExtensionOp = 10, OpEntryPointOp = 15, OpExecutionModeOp = 16, OpCapabilityOp = 17, OpDecorateOp = 71,
-        OpImageTexelPointerOp = 60, OpImageWriteOp = 99,
+        OpImageTexelPointerOp = 60, OpImageWriteOp = 99, OpBitCountOp = 205, OpAtomicOrOp = 241,
+        OpKillOp = 252, OpTerminateInvocationOp = 4416, OpDemoteToHelperInvocationOp = 5338,
         ModelFragment = 4, ExecutionModeEarlyFragmentTests = 9, ExecutionModeDepthReplacing = 10, DecorationBuiltIn = 11, BuiltInFragDepth = 22,
         ExecutionModeEarlyAndLateFragmentTestsAMD = 5017,
     };
     if (in.size() < 5) return false;
-    bool fragment = false, image_write = false, writes_depth = false, already = false, has_amd_ext = false;
+    bool fragment = false, image_write = false, has_texel_ptr = false, has_atomic_or = false, has_bitcount = false;
+    bool writes_depth = false, has_discard = false, already = false, has_amd_ext = false;
     uint32_t main_id = 0;
     size_t entry_at = 0, after_caps = 5;
     for (size_t i = 5; i < in.size();) {
@@ -1303,14 +1305,24 @@ bool spirv_add_early_fragment_tests(const std::vector<uint32_t>& in, std::vector
             if (s == "SPV_AMD_shader_early_and_late_fragment_tests") has_amd_ext = true;
         }
         if (op == OpEntryPointOp && in[i + 1] == ModelFragment) { fragment = true; main_id = in[i + 2]; entry_at = i; }
-        if (op == OpImageWriteOp || op == OpImageTexelPointerOp) image_write = true;
+        if (op == OpImageTexelPointerOp) { image_write = true; has_texel_ptr = true; }
+        if (op == OpImageWriteOp) image_write = true;
+        if (op == OpAtomicOrOp) has_atomic_or = true;
+        if (op == OpBitCountOp) has_bitcount = true;
+        if (op == OpKillOp || op == OpTerminateInvocationOp || op == OpDemoteToHelperInvocationOp) has_discard = true;
         if (op == OpExecutionModeOp && main_id && in[i + 1] == main_id &&
             (in[i + 2] == ExecutionModeEarlyFragmentTests || in[i + 2] == ExecutionModeEarlyAndLateFragmentTestsAMD || in[i + 2] == ExecutionModeDepthReplacing))
             already = true;
         if (op == OpDecorateOp && len >= 4 && in[i + 2] == DecorationBuiltIn && in[i + 3] == BuiltInFragDepth) writes_depth = true;
         i += len;
     }
+    const bool is_light_list = has_texel_ptr && has_atomic_or && has_bitcount;
     if (!fragment || !image_write || writes_depth || already || !entry_at) return false;
+    if (only_light_list) {
+        if (!is_light_list) return false;
+    } else if (has_discard && !is_light_list) {
+        return false;
+    }
     // AMD's mode also wants the extension declared: a null-terminated literal, padded to whole words, after the capabilities
     std::vector<uint32_t> ext;
     if (amd && !has_amd_ext) {

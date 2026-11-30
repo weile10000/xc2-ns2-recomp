@@ -313,8 +313,7 @@ static VkShaderModule create_module(const std::vector<uint32_t>& words, const ch
     // rectangle (HANDOVER 42.21). Only the listed shaders are touched - the general rule crashed amdvlk while it built pipelines.
     std::vector<uint32_t> with_early;
     {
-        static const std::string list = config_get_str("nvn", "early_fragment_tests_fs",
-            "eb74f4cb,077ceb59,d3d6d5bf,a6db222b,1eb6d5fe,238b7791,fe2136f8,3c39992a,b8843fe5,766314ee,a629f4ac");
+        static const std::string list = config_get_str("nvn", "early_fragment_tests_fs", "auto");
         // [nvn] early_fragment_tests = off | early | amd | auto (default off).
         // "amd" (and "auto" on AMD GPUs exposing VK_AMD_shader_early_and_late_fragment_tests) uses EarlyAndLateFragmentTestsAMD.
         static const std::string cfg_mode = config_get_str("nvn", "early_fragment_tests", "off");
@@ -337,7 +336,7 @@ static VkShaderModule create_module(const std::vector<uint32_t>& words, const ch
                 }
             }
         }
-        if (want && spirv_add_early_fragment_tests(*code, with_early, amd)) {
+        if (want && spirv_add_early_fragment_tests(*code, with_early, amd, list == "auto")) {
             code = &with_early;
             note_early_fragment_tests_patched(what);
             static std::atomic<int> logged{0};
@@ -648,8 +647,7 @@ bool early_fragment_tests_active() {
             ? (device().features().early_and_late_fragment_tests_amd ? std::string("amd") : std::string("off"))
             : cfg_mode;
         if (mode != "early" && !((mode == "amd") && device().features().early_and_late_fragment_tests_amd)) return false;
-        const std::string list = config_get_str("nvn", "early_fragment_tests_fs",
-            "eb74f4cb,077ceb59,d3d6d5bf,a6db222b,1eb6d5fe,238b7791,fe2136f8,3c39992a,b8843fe5,766314ee,a629f4ac");
+        const std::string list = config_get_str("nvn", "early_fragment_tests_fs", "auto");
         return list == "auto" || list == "*";
     }();
     return on;
@@ -685,7 +683,7 @@ const ProgLayout* prog_layout(const ShaderInfo* const stages[6]) {
                 d.nvn_stage = st;
                 index[k] = pl.bindings.size();
                 pl.has_sampler |= d.type == VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
-                pl.has_storage_writes |= d.type == VK_DESCRIPTOR_TYPE_STORAGE_BUFFER || d.type == VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
+                pl.has_storage_writes |= (d.type == VK_DESCRIPTOR_TYPE_STORAGE_BUFFER && (d.stages == VK_SHADER_STAGE_COMPUTE_BIT || b.written)) || d.type == VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
                 pl.bindings.push_back(d);
             } else {
                 pl.bindings[f->second].stages |= stage_bit(s->stage);   // shared binding (the support buffer)

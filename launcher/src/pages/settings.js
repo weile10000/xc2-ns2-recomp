@@ -1,4 +1,4 @@
-import { api, esc, icon, refreshIcons, toast, errText } from '../util.js';
+import { api, esc, icon, refreshIcons, toast, errText, VOICE_LANG_NAMES } from '../util.js';
 import { t, getLang, listLangs, setLang } from '../i18n.js';
 import { fileDetail } from '../rusttext.js';
 
@@ -12,6 +12,30 @@ import { fileDetail } from '../rusttext.js';
  */
 // The WebKitGTK launcher on Linux (the Windows one is WebView2)
 const IS_LINUX = /Linux/.test(navigator.userAgent) && !/Android/.test(navigator.userAgent);
+
+// Stems of the subtitle packs actually present in <game>/voice_subtitles/, filled in by render(). The
+// runtime uses voice_lang verbatim as <stem>.json, so the selector has to offer whatever is installed:
+// a player who drops in fr.json or a community ar.json should be able to pick it here instead of
+// editing nxrt.ini by hand.
+let installedVoiceLangs = [];
+
+function voiceLangOptions() {
+  const base = [
+    ['zh_hans', 'settings.voiceLang.zhHans'],
+    ['zh_hant', 'settings.voiceLang.zhHant'],
+    ['en', 'settings.voiceLang.en'],
+    ['ja', 'settings.voiceLang.ja'],
+  ];
+  const seen = new Set(base.map(([v]) => v));
+  const extra = [];
+  for (const stem of installedVoiceLangs) {
+    const code = String(stem).trim().toLowerCase();
+    if (!code || seen.has(code)) continue;
+    seen.add(code);
+    extra.push([code, VOICE_LANG_NAMES[code] || code]);
+  }
+  return [...base, ...extra];
+}
 
 const SECTIONS = [
   {
@@ -122,13 +146,16 @@ const SECTIONS = [
         options: [['full', 'settings.voiceDensity.full'], ['balanced', 'settings.voiceDensity.balanced'], ['minimal', 'settings.voiceDensity.minimal']],
         hint: 'settings.voiceDensity.hint' },
       { id: 'voice_lang', type: 'select', label: 'settings.voiceLang.label', sec: 'xc2', key: 'voice_lang', def: 'zh_hans',
-        options: [['zh_hans', 'settings.voiceLang.zhHans'], ['zh_hant', 'settings.voiceLang.zhHant'], ['en', 'settings.voiceLang.en'], ['ja', 'settings.voiceLang.ja']],
+        // Built-in labels plus whatever is installed (see voiceLangOptions above).
+        options: voiceLangOptions,
         normalize: (v) => {
           const s = String(v).trim().toLowerCase();
           if (s === 'zh_cn' || s === 'zh-cn' || s === 'zh_hans') return 'zh_hans';
           if (s === 'zh_tw' || s === 'zh-tw' || s === 'zh_hant') return 'zh_hant';
-          if (s === 'en' || s === 'ja') return s;
-          return 'zh_hans';
+          if (s === 'jp') return 'ja';
+          // Any other code is kept as written: rewriting an installed pack's stem back to Chinese on
+          // the next save would silently switch the player's subtitles off.
+          return /^[a-z0-9_-]{1,32}$/.test(s) ? s : 'zh_hans';
         },
         hint: 'settings.voiceLang.hint' },
     ],
@@ -153,7 +180,12 @@ const fwd = (s) => String(s).trim().replace(/\\/g, '/');
 const optName = (label) => (String(label).includes('.') ? t(label) : label);
 
 export async function render(el, ctx) {
-  const [cfg, status] = await Promise.all([api('get_config'), api('game_status')]);
+  const [cfg, status, voiceStatus] = await Promise.all([
+    api('get_config'),
+    api('game_status'),
+    api('voice_subtitles_status').catch(() => null),
+  ]);
+  installedVoiceLangs = voiceStatus && Array.isArray(voiceStatus.packs) ? voiceStatus.packs : [];
   const data = await api('read_settings').catch(() => ({ game_dir: '', game: {}, controls: {}, controls_exists: false }));
   const files = { game: data.game, controls: data.controls, config: { repo_dir: cfg.repo_dir, game_dir: cfg.game_dir, jobs: String(cfg.jobs || 0), minimize_on_play: cfg.minimize_on_play ? '1' : '0', runner: cfg.runner || '' } };
   const exists = { game: true, controls: data.controls_exists, config: true };
@@ -209,7 +241,8 @@ export async function render(el, ctx) {
   const dis = (f) => (exists[f.file] ? '' : 'disabled');
   const CONTROL = {
     select: (f, x) => {
-      const opts = f.options.some(([v]) => String(v) === String(x)) ? f.options : [...f.options, [x, x]];
+      const base = typeof f.options === 'function' ? f.options() : f.options;
+      const opts = base.some(([v]) => String(v) === String(x)) ? base : [...base, [x, x]];
       return `<select data-f="${f.id}" ${dis(f)}>${opts.map(([v, l]) => `<option value="${esc(v)}" ${String(v) === String(x) ? 'selected' : ''}>${esc(optName(l))}</option>`).join('')}</select>`;
     },
     toggle: (f, x) => `<label class="switch"><input type="checkbox" data-f="${f.id}" ${x ? 'checked' : ''} ${dis(f)}>${esc(t(x ? f.onLabel || 'common.on' : f.offLabel || 'common.off'))}</label>`,

@@ -33,6 +33,7 @@ $env:XC2_ENV = '<path to your env script>.ps1'     # optional, if the tools are 
 | `unicorn` | the upstream differential oracle (optional) |
 | `zstandard` | `tools/analysis/nup_extract.py` (zstd records in a `.nup`) |
 | `pyelftools` | only the upstream survey tools (optional) |
+| `torch` + `transformers` + `av` | only the optional voice tools in `tools/voice/` (see below) |
 
 `tools\setup\check-env.ps1` installs `lz4`/`capstone`/`unicorn` for you if it can find them locally.
 `ModuleNotFoundError: No module named 'lz4'` (from `nso_info`) or `'capstone'` (from `jumptables`) means the
@@ -40,6 +41,24 @@ environment is incomplete.
 
 The project's own tools do **not** need them: `nso_seg.py` carries a pure-Python LZ4 block decoder and
 `symat.py` reads the NSO header directly.
+
+### Optional: the voice tools
+
+`tools/voice/` is a self-contained toolkit for building pure-JSON subtitle packs from your own local copy of
+the game audio. Nothing in the runtime depends on it, and the repository ships no transcripts, audio or packs.
+See `docs/VOICE-SUBTITLES.md` for the pack format.
+
+The transcription scripts need a PyTorch environment with a GPU backend and a speech-recognition model that
+you supply yourself; they are not part of the default setup:
+
+| what | how |
+|---|---|
+| `transcribe_voices_rocm.py` / `transcribe_voices_qwen3.py` | any CUDA or ROCm PyTorch environment with `transformers` and `av` |
+| `--model` | a local directory (or Hub id) holding a compatible ASR model, e.g. `<path-to-your-asr-model>` |
+| `--romfs` | the same 3.0.1 romfs as the runtime; the audio is read in place, never copied |
+
+If `torch` is missing you get `ModuleNotFoundError: No module named 'torch'`; that only affects these
+optional tools, so the build and the runtime keep working.
 
 ## 3. Build and run
 

@@ -45,6 +45,16 @@ Players can install a pack in two ways:
 1. **Via XC2 Launcher (v0.3.0+)**: **Play → In-Game Features → Voice Subtitles → Import Subtitle Pack**, selecting either a `.json` file or a `.zip` containing one or more `.json` files (at archive root or inside a `voice_subtitles/` folder). The launcher validates that each JSON has a non-empty `cues` object before copying it into `voice_subtitles/`.
 2. **Manual**: Copy `<lang>.json` directly into `<install_dir>/voice_subtitles/`.
 
+> **Any language code works.** `voice_lang` is used verbatim as the file stem, so a pack named `fr.json`,
+> `de.json`, `ko.json` or a custom `mypack.json` all load. The launcher's **Voice subtitle language** selector
+> lists every pack it finds in `voice_subtitles/`, so a code that is not one of the four built-in labels can be
+> chosen without editing `nxrt.ini`. Only `en`, `ja` and the `zh` codes change the overlay's own label language;
+> every other code uses the Latin labels.
+>
+> **Text width follows the script, not the language code.** A CJK ideograph, kana or Hangul syllable counts as
+> two half-width units and everything else as one, so a combat card holds 28 ideographs or 56 Latin letters
+> whichever pack is active.
+
 ---
 
 ## 3. JSON Schema Specification
@@ -168,6 +178,13 @@ Keys are Wwise event names (e.g. `voice_01050101_Play`) or decimal cue ID string
 玩家有两种安装方式：
 1. **启动器一键导入（v0.3.0+）**：在 **游玩页 → 游戏内增强 → 语音字幕 → 导入字幕包** 中直接选择 `.json` 或 `.zip` 压缩包（压缩包根目录或 `voice_subtitles/` 子目录均可），启动器会自动校验非空 `cues` 字段并解压导入。
 2. **手动放入**：将 `<lang>.json` 直接放到 `<安装目录>/voice_subtitles/` 中即可。
+
+> **任何语言码都能用。** `voice_lang` 会**原样**作为文件名，所以 `fr.json`、`de.json`、`ko.json` 或自定义的
+> `mypack.json` 都能加载。启动器的「语音字幕语言」下拉框会**自动列出** `voice_subtitles/` 里已有的所有包，
+> 不必手改 `nxrt.ini`。只有 `en`、`ja` 与 `zh` 开头的码会切换覆盖层自己的界面标签语言，其余一律用拉丁标签。
+>
+> **文本宽度跟着文字走，不跟语言码走。** 汉字/假名/谚文一个算两个半宽单位，其余算一个，所以无论加载哪份包，
+> 战斗卡都装得下 28 个汉字或 56 个拉丁字母。
 
 ---
 

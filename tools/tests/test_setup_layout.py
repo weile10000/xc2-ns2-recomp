@@ -339,7 +339,7 @@ class AppLayoutTests(unittest.TestCase):
         proc = subprocess.run(
             [sys.executable, str(SETUP), "--check-manifest",
              "--repo", str(payload), "--install", str(self.root), "--cpu", "x86_64+cx16+fma"],
-            capture_output=True, text=True,
+            capture_output=True, text=True, encoding="utf-8", errors="replace",
         )
 
         self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
@@ -379,7 +379,7 @@ class AppLayoutTests(unittest.TestCase):
         good = subprocess.run(
             [sys.executable, str(SETUP), "--check-manifest",
              "--repo", str(self.root), "--install", str(self.root), "--cpu", "x86_64+cx16+fma"],
-            capture_output=True, text=True,
+            capture_output=True, text=True, encoding="utf-8", errors="replace",
         )
         self.assertEqual(good.returncode, 0, good.stdout + good.stderr)
         self.assertEqual(json.loads(good.stdout)["mode"], "package")
@@ -389,7 +389,7 @@ class AppLayoutTests(unittest.TestCase):
         bad = subprocess.run(
             [sys.executable, str(SETUP), "--check-manifest",
              "--repo", str(self.root), "--install", str(self.root), "--cpu", "x86_64+cx16+fma"],
-            capture_output=True, text=True,
+            capture_output=True, text=True, encoding="utf-8", errors="replace",
         )
         self.assertEqual(bad.returncode, 0, bad.stdout + bad.stderr)
         parsed = json.loads(bad.stdout)
@@ -419,7 +419,7 @@ class AppLayoutTests(unittest.TestCase):
         proc = subprocess.run(
             [sys.executable, str(SETUP), "--repo", str(app), "--install", str(self.root),
              "--nup", str(self.base / "missing.nup")],
-            capture_output=True, text=True,
+            capture_output=True, text=True, encoding="utf-8", errors="replace",
         )
 
         self.assertEqual(proc.returncode, 2, proc.stdout + proc.stderr)
@@ -431,7 +431,7 @@ class AppLayoutTests(unittest.TestCase):
         proc = subprocess.run(
             [sys.executable, str(SETUP), "--package", "--repo", str(self.root), "--install", str(self.root),
              "--nup", str(self.base / "missing.nup")],
-            capture_output=True, text=True,
+            capture_output=True, text=True, encoding="utf-8", errors="replace",
         )
 
         self.assertEqual(proc.returncode, 2, proc.stdout + proc.stderr)
@@ -479,7 +479,7 @@ class AppLayoutTests(unittest.TestCase):
         proc = subprocess.run(
             [sys.executable, str(SETUP), "--repo", str(payload), "--install", str(self.root),
              "--nup", str(nup), "--skip", "doctor,lift,link,shaders,done"],
-            capture_output=True, text=True, env=env,
+            capture_output=True, text=True, encoding="utf-8", errors="replace", env=env,
         )
 
         self.assertEqual(proc.returncode, 1, proc.stdout + proc.stderr)
@@ -588,7 +588,7 @@ class AppLayoutTests(unittest.TestCase):
     # ---- --migrate-layout -----------------------------------------------------------------------------------------
     def _migrate(self, repo):
         return subprocess.run([sys.executable, str(SETUP), "--migrate-layout", "--repo", str(repo)],
-                              capture_output=True, text=True)
+                              capture_output=True, text=True, encoding="utf-8", errors="replace")
 
     def test_migrate_layout_cli_moves_a_flat_package_and_is_idempotent(self):
         proc = self._migrate(self.root)
@@ -611,7 +611,7 @@ class AppLayoutTests(unittest.TestCase):
         raw = str(self.root) + os.sep
 
         proc = subprocess.run([sys.executable, str(SETUP), "--migrate-layout", "--repo", raw],
-                              capture_output=True, text=True)
+                              capture_output=True, text=True, encoding="utf-8", errors="replace")
 
         self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
         parsed = json.loads(proc.stdout)
@@ -822,7 +822,7 @@ class PayloadVersionTests(unittest.TestCase):
     # ---- --migrate-layout reports the version it wrote ------------------------------------------------------------
     def migrate(self, repo):
         return subprocess.run([sys.executable, str(SETUP), "--migrate-layout", "--repo", str(repo)],
-                              capture_output=True, text=True)
+                              capture_output=True, text=True, encoding="utf-8", errors="replace")
 
     def test_migrate_layout_json_carries_the_version_it_wrote(self):
         self.put_version("0.3.1\n")
@@ -864,6 +864,8 @@ class PayloadVersionTests(unittest.TestCase):
         self.assertIsNone(json.loads(proc.stdout)["version"])
 
 
+@unittest.skipUnless(sys.platform == "win32",
+                     "junctions are an NTFS feature: mklink /J and 'cmd' do not exist on the Linux runner")
 class MovedInstallTest(unittest.TestCase):
     """Issue #95: renaming the install folder left the exefs/romfs junctions pointing at the old absolute path.
 

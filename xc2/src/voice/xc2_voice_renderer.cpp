@@ -647,20 +647,33 @@ void VoiceRenderer::render_exploration_bar(const nxrt::gfx::HudCanvas& c, const 
                             cur_line.primary_color_rgba,
                             cur_line.primary_color_rgba, cur_line.primary_glyph, cur_a);
 
-    // 4. Speaker nameplate + subtle speaker-color underline + crisp dialogue body
-    const float tx = x0 + portrait_space;
+    // 4. Speaker nameplate + subtle speaker-color underline + crisp dialogue body.
+    // A right-to-left pack is stored in visual order, so the line hugs the plate's right edge instead
+    // of the portrait: right-align the name and the body, and mirror the underline so it still fades
+    // away from the text.
+    const bool rtl = is_rtl_text(cur_line.text_line1);
+    const float right_pad = 27.0f * sr.scale;
+    const float tx = rtl ? std::max(x0 + portrait_space, x1 - right_pad - nw) : x0 + portrait_space;
+    const float bx = rtl ? std::max(x0 + portrait_space, x1 - right_pad - bw) : x0 + portrait_space;
     const float name_y = y0 + 11.0f * sr.scale;
     c.text_outlined(tx, name_y, name_sz,
                     with_alpha(cur_line.primary_color_rgba, cur_a),
                     with_alpha(0x000000E4u, cur_a),
                     cur_line.primary_name.c_str());
     const float ul_y = name_y + nh + 3.0f * sr.scale;
-    c.rect_filled_hgrad(tx, ul_y, tx + std::max(nw + 36.0f * sr.scale, 130.0f * sr.scale), ul_y + 1.4f * sr.scale,
-                        with_alpha(cur_line.primary_color_rgba, cur_a * 0.85f),
-                        with_alpha(cur_line.primary_color_rgba, 0.f));
+    const float ul_w = std::max(nw + 36.0f * sr.scale, 130.0f * sr.scale);
+    if (rtl) {
+        c.rect_filled_hgrad(tx - (ul_w - nw), ul_y, tx + nw, ul_y + 1.4f * sr.scale,
+                            with_alpha(cur_line.primary_color_rgba, 0.f),
+                            with_alpha(cur_line.primary_color_rgba, cur_a * 0.85f));
+    } else {
+        c.rect_filled_hgrad(tx, ul_y, tx + ul_w, ul_y + 1.4f * sr.scale,
+                            with_alpha(cur_line.primary_color_rgba, cur_a * 0.85f),
+                            with_alpha(cur_line.primary_color_rgba, 0.f));
+    }
 
     const float body_y = ul_y + 8.0f * sr.scale;
-    c.text_outlined(tx, body_y, body_sz,
+    c.text_outlined(bx, body_y, body_sz,
                     with_alpha(0xF8FAFCFFu, cur_a),
                     with_alpha(0x000000ECu, cur_a),
                     cur_line.text_line1.c_str());

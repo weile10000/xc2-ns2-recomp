@@ -91,7 +91,7 @@ bool spirv_outputs_to_private(const std::vector<uint32_t>& in, std::vector<uint3
 // land while their colour does not (HANDOVER 42.21).
 // amd: use EarlyAndLateFragmentTestsAMD (mode 5017, extension SPV_AMD_shader_early_and_late_fragment_tests) instead of
 // EarlyFragmentTests - the mode amdvlk takes without faulting while it builds the pipeline.
-bool spirv_add_early_fragment_tests(const std::vector<uint32_t>& in, std::vector<uint32_t>& out, bool amd = false);
+bool spirv_add_early_fragment_tests(const std::vector<uint32_t>& in, std::vector<uint32_t>& out, bool amd = false, bool only_light_list = false);
 
 // Stores the console's start value (component 3 = 1, the others 0, counted from the Component decoration; 1.0f for floats, 1 for
 // integers) to every Location output a Vertex / TessellationEvaluation / Geometry entry point lists, right after the leading OpVariables

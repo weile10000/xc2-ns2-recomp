@@ -19,18 +19,45 @@ float ease_out_cubic(float t) {
     return 1.f - inv * inv * inv;
 }
 
-std::string truncate_utf8(const std::string& s, size_t max_chars) {
-    size_t count = 0;
-    size_t i = 0;
-    while (i < s.size()) {
-        const unsigned char c = static_cast<unsigned char>(s[i]);
-        size_t len = 1;
-        if ((c & 0xE0u) == 0xC0u)      len = 2;
-        else if ((c & 0xF0u) == 0xE0u) len = 3;
-        else if ((c & 0xF8u) == 0xF0u) len = 4;
-        if (count >= max_chars) return s.substr(0, i) + "...";
-        i += std::min(len, s.size() - i);
-        ++count;
+// Truncate by display width rather than by codepoint count: 28 CJK ideographs and 56 Latin letters
+// both fill the same 56-unit line, and a mixed line is cut where the space actually runs out. The old
+// version counted codepoints and picked the cap from the configured language, which is wrong for any
+// pack that is not one of the four built-in ones.
+std::string truncate_units(const std::string& s, size_t max_units) {
+    size_t total = 0;
+    for (size_t i = 0; i < s.size();) {
+        uint32_t cp = 0;
+        i += utf8_decode(s, i, cp);
+        total += is_wide_codepoint(cp) ? 2u : 1u;
+    }
+    if (total <= max_units) return s;
+
+    if (!is_rtl_text(s)) {
+        size_t units = 0;
+        size_t i = 0;
+        while (i < s.size()) {
+            uint32_t cp = 0;
+            const size_t len = utf8_decode(s, i, cp);
+            const size_t w = is_wide_codepoint(cp) ? 2u : 1u;
+            if (units + w > max_units) return s.substr(0, i) + "...";
+            units += w;
+            i += len;
+        }
+        return s;
+    }
+    // Right-to-left text in visual order: the head of the string is the end of the sentence, so keep
+    // the tail (where the sentence starts) and put the ellipsis on the left where it was cut.
+    size_t units = 0;
+    size_t end = s.size();
+    while (end > 0) {
+        size_t start = end - 1;
+        while (start > 0 && (static_cast<unsigned char>(s[start]) & 0xC0u) == 0x80u) --start;
+        uint32_t cp = 0;
+        utf8_decode(s, start, cp);
+        const size_t w = is_wide_codepoint(cp) ? 2u : 1u;
+        if (units + w > max_units) return "..." + s.substr(end);
+        units += w;
+        end = start;
     }
     return s;
 }
@@ -161,8 +188,8 @@ void VoiceDirector::enqueue_combat(const CueEntry& cue, const SpeakerInfo* sp, f
     // Always display the character's actual spoken line (text_full) rather than the generic tactical summary
     // (text_compact); semantic tactical tags (必杀就绪 / 破防 / 倒地 / 危机) are already shown as header badges.
     const std::string& raw_text = !cue.text_full.empty() ? cue.text_full : cue.text_compact;
-    const size_t max_chars = (state_.ui_lang == VoiceUILang::En) ? 56 : 28;
-    const std::string text = truncate_utf8(raw_text, max_chars);
+    // 56 half-width units = 28 ideographs or 56 Latin letters, decided by the text itself.
+    const std::string text = truncate_units(raw_text, 56);
     const float target_dur = std::max(dur_hint, 2.2f);
 
     // Check Driver + Blade partner merge within 2.0s
@@ -231,8 +258,7 @@ void VoiceDirector::enqueue_combat(const CueEntry& cue, const SpeakerInfo* sp, f
 
 void VoiceDirector::enqueue_exploration(const CueEntry& cue, const SpeakerInfo* sp, float dur_hint) {
     const std::string& text = !cue.text_full.empty() ? cue.text_full : cue.text_compact;
-    const float sec_per_cp = (state_.ui_lang == VoiceUILang::En) ? 0.075f : 0.16f;
-    const float est = std::min(6.5f, static_cast<float>(count_utf8_codepoints(text)) * sec_per_cp + 1.4f);
+    const float est = std::min(6.5f, estimate_read_seconds(text) + 1.4f);
     const float target_dur = std::max(dur_hint, est);
 
     ActiveVoiceCard line;

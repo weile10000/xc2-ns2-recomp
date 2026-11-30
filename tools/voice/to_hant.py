@@ -68,13 +68,16 @@ def main() -> int:
     ap.add_argument("--hans", required=True, help="zh_hans json (source of the text)")
     ap.add_argument("--reference", required=True, help="existing zh_hant json (source of the name table)")
     ap.add_argument("--out", required=True)
+    ap.add_argument("--refresh", action="store_true",
+                    help="re-convert every cue from --hans instead of keeping the reference text; "
+                         "use this when the Simplified side was revised, not just extended")
     args = ap.parse_args()
 
     hans = json.loads(pathlib.Path(args.hans).read_text(encoding="utf-8"))
     ref = json.loads(pathlib.Path(args.reference).read_text(encoding="utf-8"))
     pairs = build_pairs(hans, ref)
 
-    out = {"speakers": ref["speakers"], "cues": dict(ref["cues"])}
+    out = {"speakers": ref["speakers"], "cues": {} if args.refresh else dict(ref["cues"])}
     added = 0
     for ev, cue in hans["cues"].items():
         if ev in out["cues"]:

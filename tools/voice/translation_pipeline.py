@@ -15,6 +15,9 @@ import json
 import pathlib
 from collections import defaultdict
 
+# Built-in fallback labels (Simplified Chinese). Prefer --speaker-names with the JSON written by
+# tools/voice/resolve_speaker_names.py: that table comes from the game's own /bdat/<lang>/common_ms.bdat
+# and therefore carries the official name in each language instead of a hand-written transliteration.
 SPEAKER_NAMES: dict[int, str] = {
     1: "莱克斯", 2: "尼娅", 3: "虎", 4: "凡达姆", 5: "梅勒芙", 6: "齐格", 7: "真", 8: "灭", 10: "青龙",
     11: "焰", 12: "光", 13: "灵魂", 14: "白虎", 15: "花JS", 16: "花JK", 17: "花JD",
@@ -51,6 +54,23 @@ KK_DEFAULT_TAG = {
     42: "Banter",
     44: "Banter",
 }
+
+
+def apply_speaker_names(path: pathlib.Path, lang: str) -> None:
+    """Replace the built-in label table with the BDAT-resolved official names for one language."""
+    data = json.loads(path.read_text(encoding="utf-8"))
+    speakers = data.get("speakers", data)
+    updated = 0
+    for vid, entry in speakers.items():
+        name = (entry or {}).get(lang) or (entry or {}).get("ja")
+        if not name:
+            continue
+        try:
+            SPEAKER_NAMES[int(vid)] = name
+            updated += 1
+        except (TypeError, ValueError):
+            continue
+    print(f"speaker names: {updated} label(s) from {path.name} ({lang})")
 
 
 def load_transcripts(path: pathlib.Path) -> dict[str, dict]:
@@ -324,7 +344,15 @@ def main():
     p4.add_argument("--target-json", required=True)
     p4.set_defaults(func=cmd_export_raw)
 
+    ap.add_argument("--speaker-names", default="",
+                    help="JSON from tools/voice/resolve_speaker_names.py; overrides the built-in table")
+    ap.add_argument("--speaker-lang", default="zh_hans",
+                    choices=["ja", "en", "zh_hans", "zh_hant"],
+                    help="Which language column of --speaker-names to use as the label (default zh_hans)")
+
     args = ap.parse_args()
+    if args.speaker_names:
+        apply_speaker_names(pathlib.Path(args.speaker_names), args.speaker_lang)
     args.func(args)
 
 

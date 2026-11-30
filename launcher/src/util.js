@@ -21,6 +21,17 @@ const ICONS = {
 /** Calls a Rust command. */
 export const api = (cmd, args) => invoke(cmd, args);
 
+/**
+ * Native names for the language codes a voice subtitle pack may use. The pack file is `<code>.json`
+ * and the code is free-form, so this only covers the ones worth a readable label - anything else is
+ * shown as the raw stem, which is also what the game itself would ask for.
+ */
+export const VOICE_LANG_NAMES = {
+  fr: 'Français', de: 'Deutsch', it: 'Italiano', es: 'Español', ko: '한국어', ar: 'العربية',
+  ru: 'Русский', pt: 'Português', 'pt-br': 'Português (BR)', pl: 'Polski', nl: 'Nederlands',
+  tr: 'Türkçe', uk: 'Українська', vi: 'Tiếng Việt', th: 'ไทย', id: 'Bahasa Indonesia',
+};
+
 export function esc(s) {
   return String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
 }

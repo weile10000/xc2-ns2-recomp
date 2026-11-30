@@ -136,4 +136,108 @@ inline size_t count_utf8_codepoints(const std::string& s) {
     return n;
 }
 
+// Decode the codepoint starting at i and return how many bytes it took (1..4).
+inline size_t utf8_decode(const std::string& s, size_t i, uint32_t& cp) {
+    const unsigned char c = static_cast<unsigned char>(s[i]);
+    if ((c & 0xE0u) == 0xC0u && i + 1 < s.size()) {
+        cp = (static_cast<uint32_t>(c & 0x1Fu) << 6) | (static_cast<unsigned char>(s[i + 1]) & 0x3Fu);
+        return 2;
+    }
+    if ((c & 0xF0u) == 0xE0u && i + 2 < s.size()) {
+        cp = (static_cast<uint32_t>(c & 0x0Fu) << 12) | ((static_cast<unsigned char>(s[i + 1]) & 0x3Fu) << 6)
+           | (static_cast<unsigned char>(s[i + 2]) & 0x3Fu);
+        return 3;
+    }
+    if ((c & 0xF8u) == 0xF0u && i + 3 < s.size()) {
+        cp = (static_cast<uint32_t>(c & 0x07u) << 18) | ((static_cast<unsigned char>(s[i + 1]) & 0x3Fu) << 12)
+           | ((static_cast<unsigned char>(s[i + 2]) & 0x3Fu) << 6) | (static_cast<unsigned char>(s[i + 3]) & 0x3Fu);
+        return 4;
+    }
+    cp = c;
+    return 1;
+}
+
+// A subtitle pack may be any <code>.json, so the width class has to come from the text and not from
+// the configured language: a CJK ideograph, a kana or a Hangul syllable occupies two half-width
+// units, everything else one. Capping at 56 units is therefore 28 ideographs or 56 Latin letters,
+// which is exactly what the two hard-coded language branches used to produce - but it now also does
+// the right thing for French, German, Spanish, Italian, Korean and any pack a player writes.
+inline bool is_wide_codepoint(uint32_t cp) {
+    return (cp >= 0x1100u && cp <= 0x115Fu)      // Hangul Jamo
+        || (cp >= 0x2E80u && cp <= 0x303Eu)      // CJK radicals, Kangxi, CJK symbols and punctuation
+        || (cp >= 0x3041u && cp <= 0x33FFu)      // Hiragana, Katakana, Bopomofo, Hangul compat Jamo, CJK compat
+        || (cp >= 0x3400u && cp <= 0x4DBFu)      // CJK Ext A
+        || (cp >= 0x4E00u && cp <= 0x9FFFu)      // CJK Unified Ideographs
+        || (cp >= 0xA000u && cp <= 0xA4CFu)      // Yi
+        || (cp >= 0xAC00u && cp <= 0xD7A3u)      // Hangul syllables
+        || (cp >= 0xF900u && cp <= 0xFAFFu)      // CJK compatibility ideographs
+        || (cp >= 0xFE30u && cp <= 0xFE4Fu)      // CJK compatibility forms
+        || (cp >= 0xFF00u && cp <= 0xFF60u)      // Fullwidth forms
+        || (cp >= 0xFFE0u && cp <= 0xFFE6u)      // Fullwidth signs
+        || (cp >= 0x20000u && cp <= 0x3FFFDau);  // CJK Ext B and beyond
+}
+
+// Right-to-left scripts. A pack may store its text in visual order (the Arabic pack does: the first
+// codepoint is the leftmost glyph, so the sentence ENDS at the head of the string), which changes both
+// where a truncation belongs and how the line should be aligned.
+inline bool is_rtl_codepoint(uint32_t cp) {
+    return (cp >= 0x0590u && cp <= 0x05FFu)      // Hebrew
+        || (cp >= 0x0600u && cp <= 0x06FFu)      // Arabic
+        || (cp >= 0x0700u && cp <= 0x074Fu)      // Syriac
+        || (cp >= 0x0750u && cp <= 0x077Fu)      // Arabic Supplement
+        || (cp >= 0x0780u && cp <= 0x07BFu)      // Thaana
+        || (cp >= 0x08A0u && cp <= 0x08FFu)      // Arabic Extended-A
+        || (cp >= 0xFB1Du && cp <= 0xFDFFu)      // Hebrew / Arabic presentation forms A
+        || (cp >= 0xFE70u && cp <= 0xFEFFu);     // Arabic presentation forms B
+}
+
+// Strong left-to-right letters: enough to stop the direction probe.
+inline bool is_strong_ltr_codepoint(uint32_t cp) {
+    return (cp >= 0x41u && cp <= 0x5Au)       // A-Z
+        || (cp >= 0x61u && cp <= 0x7Au)       // a-z
+        || (cp >= 0x00C0u && cp <= 0x02AFu)   // Latin supplement .. IPA
+        || (cp >= 0x0370u && cp <= 0x058Fu)   // Greek, Cyrillic, Armenian
+        || (cp >= 0x0900u && cp <= 0x1FFFu)   // Indic .. Greek Extended
+        || (cp >= 0x2E80u && cp <= 0x9FFFu)   // CJK radicals .. ideographs
+        || (cp >= 0xAC00u && cp <= 0xD7A3u)   // Hangul syllables
+        || (cp >= 0xF900u && cp <= 0xFAFFu)   // CJK compatibility ideographs
+        || (cp >= 0xFF21u && cp <= 0xFF5Au);  // Fullwidth Latin
+}
+
+// The paragraph direction is the direction of its first STRONG codepoint. Punctuation, digits and
+// whitespace carry no direction and have to be skipped: a right-to-left line stored in visual order
+// usually BEGINS with its sentence-final punctuation ("." or "!"), and reading the first codepoint
+// literally classified exactly those lines as left-to-right.
+inline bool is_rtl_text(const std::string& s) {
+    for (size_t i = 0; i < s.size();) {
+        uint32_t cp = 0;
+        i += utf8_decode(s, i, cp);
+        if (is_rtl_codepoint(cp)) return true;
+        if (is_strong_ltr_codepoint(cp)) return false;
+    }
+    return false;
+}
+
+inline size_t text_width_units(const std::string& s) {
+    size_t units = 0;
+    for (size_t i = 0; i < s.size();) {
+        uint32_t cp = 0;
+        i += utf8_decode(s, i, cp);
+        units += is_wide_codepoint(cp) ? 2u : 1u;
+    }
+    return units;
+}
+
+// Reading time: 0.16 s per wide codepoint, 0.075 s per narrow one. Those are the numbers the En and
+// non-En branches used, now selected per codepoint instead of per language code.
+inline float estimate_read_seconds(const std::string& s) {
+    float sec = 0.f;
+    for (size_t i = 0; i < s.size();) {
+        uint32_t cp = 0;
+        i += utf8_decode(s, i, cp);
+        sec += is_wide_codepoint(cp) ? 0.16f : 0.075f;
+    }
+    return sec;
+}
+
 }  // namespace xc2::voice

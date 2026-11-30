@@ -169,6 +169,9 @@ inline void flush_write_mem_barrier() {
         g_wm_last_addr = g_wm_last_size = 0;
     }
 }
+void flush_pending_reports();
+void flush_pending_reports_if_overlaps(uint64_t addr, uint64_t size);
+void flush_pending_reports_for_query(VkQueryPool qp, uint32_t slot);
 // This submission's descriptor sets by content key: open addressing, emptied by moving the generation (an unordered_map's node per set
 // and its lookups were ~1.7 % of the render thread; rt agent, notes/rt.md). Grows when half full.
 struct SetCache {
@@ -379,7 +382,7 @@ uint8_t g_key_binding[16] = {};
 uint32_t g_key_inst_mask = 0;   // bit b set when current pipeline binding b is per-instance (divisor > 0)
 // Occlusion counter (NVN_COUNTER_TYPE_SAMPLES_PASSED): ResetCounter starts a Vulkan occlusion query outside any pass; it stays active across
 // the passes that follow (the console counts continuously); ReportCounter ends it and copies its 64-bit result into the report.
-constexpr uint32_t kOccSlots = 256;
+constexpr uint32_t kOccSlots = 2048;
 VkQueryPool g_occ_pool = VK_NULL_HANDLE;
 bool g_occ_tried = false;
 uint32_t g_occ_next = 0;
@@ -945,6 +948,7 @@ void split_maybe() {
             return;
         g_split_t0 = now;
     }
+    flush_pending_reports();
     if (!split_flush(*F)) return;
     g_split_since = 0;
     invalidate_bound_state();
@@ -1071,7 +1075,18 @@ bool ensure_pass(bool depth_ro = false, bool writes = false, bool depth_general 
         if (!conflict && S.depth_tex)
             conflict = pending_conflict(S.depth_tex.get(), depth_pass_layout(depth_ro, depth_general));
         if (conflict) {
-            memory_barrier(F->cb);
+            VkMemoryBarrier2 mb = {VK_STRUCTURE_TYPE_MEMORY_BARRIER_2};
+            mb.srcStageMask = VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT | VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT;
+            mb.srcAccessMask = VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT;
+            mb.dstStageMask = VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT | VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT |
+                              VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT;
+            mb.dstAccessMask = VK_ACCESS_2_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT |
+                               VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_READ_BIT | VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT |
+                               VK_ACCESS_2_SHADER_SAMPLED_READ_BIT;
+            VkDependencyInfo di = {VK_STRUCTURE_TYPE_DEPENDENCY_INFO};
+            di.memoryBarrierCount = 1;
+            di.pMemoryBarriers = &mb;
+            vkCmdPipelineBarrier2(F->cb, &di);
             g_pending.clear();
         }
     }
@@ -2860,9 +2875,8 @@ VkDescriptorSet build_set(const ProgLayout& pl, uint32_t set, PushSet0* out_push
                     const int slot = b.nvn.index >= 0 ? b.nvn.index : storage_slot_for(d.nvn_stage, b.nvn.c0_offset);   // NVN2 compute: index from the c[0] table
                     if (slot >= 0 && slot < 16 && S.ssbo[d.nvn_stage][slot].addr) {
                         const GState::Bind& bind = S.ssbo[d.nvn_stage][slot];
-                        BufRef br = resolve_buffer(bind.addr, bind.size);
-                        bi = {br.buffer, br.offset, std::min<VkDeviceSize>(bind.size ? bind.size : br.avail, br.avail)};
-                        if (br.ok && mirror_capture_on()) {   // [nvn] mirror_capture: reads and writes go through the pool's copy
+                        BufRef br;
+                        if (mirror_capture_on()) {   // [nvn] mirror_capture: reads and writes go through the pool's copy
                             static const bool ro_cap = nxrt::config_get_bool("nvn", "gfx_ssbo_readonly", true);
                             // [nvn] mirror_gfx_storage_writeback (default on; XC2 NS2 turns it off, xc2_boot.cpp): off keeps what a graphics
                             // stage writes into storage in the copy - not written back to the pool, and the CPU's pages there are not left out
@@ -2876,13 +2890,15 @@ VkDescriptorSet build_set(const ProgLayout& pl, uint32_t set, PushSet0* out_push
                             const bool gpu_written = !(ro_cap && d.nvn_stage != kCompute && !b.written);
                             const bool wr = gpu_written && (gfx_wb || d.nvn_stage == kCompute);
                             const bool gfx_no_wb = gpu_written && !wr;
-                            const BufRef cr = mirror_capture_bind(bind.addr, bi.range, wr, gfx_no_wb);
-                            if (cr.ok && cr.buffer != br.buffer) {
-                                bi.buffer = cr.buffer;
-                                bi.offset = cr.offset;
+                            br = mirror_capture_bind(bind.addr, bind.size, wr, gfx_no_wb);
+                            if (br.ok && br.snapped) {
+                                bi = {br.buffer, br.offset, std::min<VkDeviceSize>(bind.size ? bind.size : br.avail, br.avail)};
                                 break;
                             }
+                        } else {
+                            br = resolve_buffer(bind.addr, bind.size);
                         }
+                        bi = {br.buffer, br.offset, std::min<VkDeviceSize>(bind.size ? bind.size : br.avail, br.avail)};
                         if (!g_shadowing && br.ok && out_lazy() && out_overlaps(bind.addr, bi.range)) {   // a draw over a held compute result: the copy
                             const BufRef hb = held_or_pool(bind.addr, bi.range, kOutStorageXfb, false);
                             if (hb.buffer != br.buffer) {
@@ -6142,6 +6158,151 @@ void do_write_memory(uint64_t gpu_addr, const void* data, uint32_t size);
 // written into the pool as a placeholder and completed only by the write-back at the end of the submission, the game's memory read
 // "0 samples passed, new timestamp" for most of the frame, and a game a frame ahead ([nvn] present_ahead) culled the effects behind those
 // queries (flames, smoke and water reflections flickering in and out).
+struct PendingReport {
+    uint64_t address;
+    uint64_t timestamp;
+    VkQueryPool qp;
+    int query;
+    bool stamp_after;
+    BufRef pool;
+    BufRef copy;
+};
+std::vector<PendingReport> g_pending_reports;
+uint64_t g_pending_rep_lo = UINT64_MAX;
+uint64_t g_pending_rep_hi = 0;
+
+bool pending_report_overlaps(uint64_t addr, uint64_t size) {
+    if (g_pending_reports.empty() || !size) return false;
+    const uint64_t end = addr + size;
+    if (end <= g_pending_rep_lo || addr >= g_pending_rep_hi) return false;
+    for (const PendingReport& r : g_pending_reports) {
+        if (end > r.address && addr < r.address + 16) return true;
+    }
+    return false;
+}
+
+void flush_pending_reports() {
+    if (g_pending_reports.empty() || !F) return;
+    constexpr VkQueryResultFlags kFlags = VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WAIT_BIT;
+    end_pass();
+    transfer_pre_barrier(F->cb);
+    bool has_stamp_after = false;
+    for (const PendingReport& r : g_pending_reports) {
+        gpu_wrote(r.address, 16, kWriteUpdate);
+        if (r.query < 0) {
+            struct { uint64_t counter, timestamp; } rep = {0, r.timestamp};
+            vkCmdUpdateBuffer(F->cb, r.copy.buffer, r.copy.offset, sizeof rep, &rep);
+        } else if (!r.stamp_after) {
+            // Counter lands in [0, 8) and timestamp in [8, 16); disjoint ranges need no barrier between them.
+            vkCmdUpdateBuffer(F->cb, r.copy.buffer, r.copy.offset + 8, 8, &r.timestamp);
+            vkCmdCopyQueryPoolResults(F->cb, r.qp, static_cast<uint32_t>(r.query), 1, r.copy.buffer, r.copy.offset, 8, kFlags);
+        } else {
+            vkCmdCopyQueryPoolResults(F->cb, r.qp, static_cast<uint32_t>(r.query), 1, r.copy.buffer, r.copy.offset, 16, kFlags);
+            has_stamp_after = true;
+        }
+    }
+    if (has_stamp_after) {
+        transfer_post_barrier(F->cb);
+        for (const PendingReport& r : g_pending_reports) {
+            if (r.query >= 0 && r.stamp_after)
+                vkCmdUpdateBuffer(F->cb, r.copy.buffer, r.copy.offset + 8, 8, &r.timestamp);
+        }
+    }
+    transfer_post_barrier(F->cb);
+    for (const PendingReport& r : g_pending_reports) {
+        const VkBufferCopy c{r.copy.offset, r.pool.offset, 16};
+        vkCmdCopyBuffer(F->cb, r.copy.buffer, r.pool.buffer, 1, &c);
+    }
+    transfer_post_barrier(F->cb);
+    gstamp("report");
+    g_pending_reports.clear();
+    g_pending_rep_lo = UINT64_MAX;
+    g_pending_rep_hi = 0;
+}
+
+void flush_pending_reports_if_overlaps(uint64_t addr, uint64_t size) {
+    if (pending_report_overlaps(addr, size)) flush_pending_reports();
+}
+
+void flush_pending_reports_for_query(VkQueryPool qp, uint32_t slot) {
+    if (g_pending_reports.empty()) return;
+    for (const PendingReport& r : g_pending_reports) {
+        if (r.qp == qp && r.query == static_cast<int>(slot)) {
+            flush_pending_reports();
+            return;
+        }
+    }
+}
+
+void pending_reports_before_op(const RecordReader& r) {
+    if (g_pending_reports.empty()) return;
+    auto check_stage = [](int st) {
+        for (uint32_t bm = g_bm_ubo[st]; bm; bm &= bm - 1) {
+            const uint32_t k = static_cast<uint32_t>(std::countr_zero(bm));
+            if (pending_report_overlaps(S.ubo[st][k].addr, S.ubo[st][k].size ? S.ubo[st][k].size : 65536)) return true;
+        }
+        for (uint32_t bm = g_bm_ssbo[st]; bm; bm &= bm - 1) {
+            const uint32_t k = static_cast<uint32_t>(std::countr_zero(bm));
+            if (pending_report_overlaps(S.ssbo[st][k].addr, S.ssbo[st][k].size ? S.ssbo[st][k].size : 65536)) return true;
+        }
+        return false;
+    };
+    switch (r.op()) {
+        case Op::DrawArrays:
+        case Op::DrawElements:
+        case Op::DrawIndirect: {
+            for (uint32_t bm = g_bm_vtx; bm; bm &= bm - 1) {
+                const uint32_t k = static_cast<uint32_t>(std::countr_zero(bm));
+                if (pending_report_overlaps(S.vtx[k].addr, S.vtx[k].size ? S.vtx[k].size : 65536)) { flush_pending_reports(); return; }
+            }
+            for (int st = 0; st < kCompute; ++st) {
+                if (S.stage[st] && check_stage(st)) { flush_pending_reports(); return; }
+            }
+            if (r.op() == Op::DrawElements) {
+                const auto& p = r.payload<P_DrawElements>();
+                const uint32_t isz = index_size_bytes(static_cast<int>(p.type));
+                if (pending_report_overlaps(p.index_address, static_cast<uint64_t>(p.count) * (isz ? isz : 4))) flush_pending_reports();
+            } else if (r.op() == Op::DrawIndirect) {
+                const auto& p = r.payload<P_DrawIndirect>();
+                const uint64_t cmd = p.type != 0xffffffffu ? 20 : 16;
+                const uint64_t stride = p.stride ? static_cast<uint64_t>(p.stride) : cmd;
+                const uint64_t n = p.multi && p.count_address ? std::max<uint64_t>(1, p.max_count) : 1;
+                if (pending_report_overlaps(p.indirect_address, stride * (n - 1) + cmd) ||
+                    (p.multi && p.count_address && pending_report_overlaps(p.count_address, 4)))
+                    flush_pending_reports();
+            }
+            return;
+        }
+        case Op::Dispatch:
+        case Op::DispatchIndirect: {
+            if (check_stage(kCompute)) { flush_pending_reports(); return; }
+            if (r.op() == Op::DispatchIndirect && pending_report_overlaps(r.payload<P_DispatchIndirect>().address, 12))
+                flush_pending_reports();
+            return;
+        }
+        case Op::ClearBuffer: {
+            const auto& p = r.payload<P_ClearBuffer>();
+            flush_pending_reports_if_overlaps(p.address, p.size);
+            return;
+        }
+        case Op::CopyBufferToBuffer: {
+            const auto& p = r.payload<P_CopyBufferToBuffer>();
+            if (pending_report_overlaps(p.src, p.size) || pending_report_overlaps(p.dst, p.size)) flush_pending_reports();
+            return;
+        }
+        case Op::CopyBufferToTexture:
+        case Op::CopyTextureToBuffer:
+            flush_pending_reports();
+            return;
+        case Op::UpdateUniformBuffer: {
+            const auto& p = r.payload<P_UpdateUniformBuffer>();
+            flush_pending_reports_if_overlaps(p.address + static_cast<uint64_t>(p.offset), p.size);
+            return;
+        }
+        default: return;
+    }
+}
+
 void report_from_query(uint64_t address, uint64_t timestamp, VkQueryPool qp, int query, bool stamp_after) {
     struct { uint64_t counter, timestamp; } rep = {0, timestamp};
     constexpr VkQueryResultFlags kFlags = VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WAIT_BIT;
@@ -6150,23 +6311,10 @@ void report_from_query(uint64_t address, uint64_t timestamp, VkQueryPool qp, int
         const BufRef pool = resolve_buffer(address, sizeof rep);
         const BufRef copy = pool.ok ? mirror_capture_bind(address, sizeof rep, true) : BufRef{};
         if (copy.ok && copy.buffer != pool.buffer) {
-            end_pass();
-            memory_barrier(F->cb);
-            gpu_wrote(address, sizeof rep, kWriteUpdate);
-            vkCmdUpdateBuffer(F->cb, copy.buffer, copy.offset, sizeof rep, &rep);
-            if (query >= 0) {
-                memory_barrier(F->cb);
-                vkCmdCopyQueryPoolResults(F->cb, qp, static_cast<uint32_t>(query), 1, copy.buffer, copy.offset, 16, kFlags);
-                if (stamp_after) {
-                    memory_barrier(F->cb);
-                    vkCmdUpdateBuffer(F->cb, copy.buffer, copy.offset + 8, 8, &rep.timestamp);
-                }
-            }
-            memory_barrier(F->cb);
-            const VkBufferCopy c{copy.offset, pool.offset, sizeof rep};
-            vkCmdCopyBuffer(F->cb, copy.buffer, pool.buffer, 1, &c);
-            memory_barrier(F->cb);
-            gstamp("report");
+            flush_pending_reports_if_overlaps(address, sizeof rep);
+            g_pending_reports.push_back({address, timestamp, qp, query, stamp_after, pool, copy});
+            if (address < g_pending_rep_lo) g_pending_rep_lo = address;
+            if (address + sizeof rep > g_pending_rep_hi) g_pending_rep_hi = address + sizeof rep;
             return;
         }
     }
@@ -6494,6 +6642,7 @@ void do_downsample(const P_Downsample& p) {
 void do_write_memory(uint64_t gpu_addr, const void* data, uint32_t size) {
     // a GPU-ordered write of up to 64 KiB into pool memory (UpdateUniformBuffer, counters, events).
     // Narrow coalesced transfer barriers: avoids TWO full ALL_COMMANDS->ALL_COMMANDS GPU stalls per write.
+    flush_pending_reports_if_overlaps(gpu_addr, size);
     const bool had_barrier = end_pass(true);
     if (g_pending_write_mem) {
         const bool overlaps = g_wm_last_size && gpu_addr < g_wm_last_addr + g_wm_last_size && g_wm_last_addr < gpu_addr + size;
@@ -6698,10 +6847,13 @@ void run_list(const CmdList& list, int depth) {
     const bool check_same = sb_on || rs_on();
     for (RecordReader r(list); r.next();) {
         const Op op = r.op();
-        if (op >= Op::DrawArrays && out_any()) {
-            RsScope rs(kRsOut);
-            if (out_lazy()) out_before_op(r);                                               // compute shadows: results back to the pool first
-            else if (!compute_out_may_wait(op)) flush_compute_out(kOutOther);
+        if (op >= Op::DrawArrays) {
+            if (!g_pending_reports.empty()) pending_reports_before_op(r);
+            if (out_any()) {
+                RsScope rs(kRsOut);
+                if (out_lazy()) out_before_op(r);                                           // compute shadows: results back to the pool first
+                else if (!compute_out_may_wait(op)) flush_compute_out(kOutOther);
+            }
         }
         switch (op) {
             case Op::Nop: break;
@@ -7166,7 +7318,7 @@ void run_list(const CmdList& list, int depth) {
                 const auto& p = r.payload<P_Counter>();
                 struct { uint64_t counter, timestamp; } rep = {1, timestamp_ns()};   // counters other than the ones handled below are reported as non-zero
                 if (p.type == NVN_COUNTER_TYPE_SAMPLES_PASSED && occ_ready()) {
-                    end_pass();
+                    end_pass(true);
                     if (g_occ_active >= 0) {
                         vkCmdEndQuery(F->cb, g_occ_pool, static_cast<uint32_t>(g_occ_active));
                         g_occ_last = g_occ_active;
@@ -7178,7 +7330,7 @@ void run_list(const CmdList& list, int depth) {
                 if (p.type == NVN_COUNTER_TYPE_PRIMITIVES_GENERATED || p.type == NVN_COUNTER_TYPE_TRANSFORM_FEEDBACK_PRIMITIVES_WRITTEN) {
                     CounterWindow& cw = g_cw[p.type == NVN_COUNTER_TYPE_PRIMITIVES_GENERATED ? 0 : 1];
                     if (cw.active >= 0) {   // the GPU counted this window (it holds indirect or feedback draws): the report is the query's result
-                        end_pass();
+                        end_pass(true);
                         cw_end_query(cw, &cw == &g_cw[1]);
                         cw.last = cw.active;
                         cw.active = -1;
@@ -7209,9 +7361,10 @@ void run_list(const CmdList& list, int depth) {
             case Op::ResetCounter: {
                 const auto& p = r.payload<P_Counter>();
                 if (p.type == NVN_COUNTER_TYPE_SAMPLES_PASSED && occ_ready()) {
-                    end_pass();
+                    end_pass(true);
                     if (g_occ_active >= 0) vkCmdEndQuery(F->cb, g_occ_pool, static_cast<uint32_t>(g_occ_active));
                     const uint32_t slot = g_occ_next++ % kOccSlots;
+                    flush_pending_reports_for_query(g_occ_pool, slot);
                     vkCmdResetQueryPool(F->cb, g_occ_pool, slot, 1);
                     vkCmdBeginQuery(F->cb, g_occ_pool, slot, device().features().occlusion_query_precise ? VK_QUERY_CONTROL_PRECISE_BIT : 0);
                     g_occ_active = static_cast<int32_t>(slot);
@@ -7220,12 +7373,13 @@ void run_list(const CmdList& list, int depth) {
                     const bool gen = p.type == NVN_COUNTER_TYPE_PRIMITIVES_GENERATED;
                     (gen ? g_prims_generated : g_prims_xfb) = 0;
                     CounterWindow& cw = g_cw[gen ? 0 : 1];
-                    if (cw.active >= 0) { end_pass(); cw_end_query(cw, !gen); cw.active = -1; }   // an unreported window is over
+                    if (cw.active >= 0) { end_pass(true); cw_end_query(cw, !gen); cw.active = -1; }   // an unreported window is over
                     if (counter_window_has_gpu_draw(r, p.type) && cw_ready(cw, !gen)) {
                         static bool noted = false;
                         if (!noted) { noted = true; NXLOG_I("nvn.replay", "replay: primitive counter %u counted by a GPU query (first): its window holds an indirect or feedback draw", p.type); }
-                        end_pass();
+                        end_pass(true);
                         const uint32_t slot = cw.next++ % kCounterSlots;
+                        flush_pending_reports_for_query(cw.pool, slot);
                         vkCmdResetQueryPool(F->cb, cw.pool, slot, 1);
                         if (gen) vkCmdBeginQuery(F->cb, cw.pool, slot, 0);
                         else vkCmdBeginQueryIndexedEXT(F->cb, cw.pool, slot, 0, 0);
@@ -7265,6 +7419,7 @@ void run_list(const CmdList& list, int depth) {
                     vkCmdPipelineBarrier2(F->cb, &di);
                     break;
                 }
+                flush_pending_reports();
                 if (P.open) {
                     if (barrier_keeps_pass()) {
                         memory_barrier_in_pass(F->cb);
@@ -7547,6 +7702,9 @@ void replay_begin_submit(Frame& f) {
     g_fb_seen = false;
     g_pending_write_mem = false;
     g_wm_last_addr = g_wm_last_size = 0;
+    g_pending_reports.clear();
+    g_pending_rep_lo = UINT64_MAX;
+    g_pending_rep_hi = 0;
     g_key_dummy_binding = 0;
     g_split_since = 0;
     g_split_t0 = std::chrono::steady_clock::now();
@@ -7696,6 +7854,7 @@ void replay_end_submit(Frame& f) {
         end_pass();
         out_end_submit(F->cb, F->serial);
     }
+    flush_pending_reports();
     end_pass();
     if (mirror_capture_on()) mirror_capture_end(F->cb);   // GPU writes in the copies back to the pools before the serial signals
     mirror_end_submit();
@@ -7737,6 +7896,9 @@ void replay_abort_submit() {
     g_fb_valid.clear();
     g_pending_write_mem = false;
     g_wm_last_addr = g_wm_last_size = 0;
+    g_pending_reports.clear();
+    g_pending_rep_lo = UINT64_MAX;
+    g_pending_rep_hi = 0;
     g_vb_dirty_mask = 0xFFFF;
     F = nullptr;
 }
