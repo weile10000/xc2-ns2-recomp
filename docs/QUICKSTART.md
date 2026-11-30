@@ -21,6 +21,16 @@ outside it (`save/`, `mods/`, `shader_cache/`, `build/`, `game/`, `work/`, `setu
 yours, and no update touches it. The folder is self-contained in the file sense — setup writes
 `exefs`/`romfs`/`dlc` and the launcher writes `save_dir = save`, all relative to it, so moving or renaming
 it moves the game, its saves and `app/` together. It still holds your own dump; that is what makes it run.
+
+### Play from Steam Link on Windows
+
+After setup, add `xc2-launcher.exe` to your Steam library as a
+[non-Steam game](https://help.steampowered.com/en/faqs/view/4B8B-9697-2338-40EC).
+Set the shortcut's **Launch Options** to `--play`. Enable Steam Input and the Steam Overlay for the shortcut,
+then open it from your Steam Link library to start XC2 directly. Add `--safe-mode` to those options when you
+need to start without mods, for example `--play --safe-mode`. Steam Input remaps the controller for the game.
+If inputs happen twice, disable Steam Input for this shortcut.
+
 Everything below is the source path — clone and build it yourself.
 
 ## Before you start

@@ -807,11 +807,15 @@ fn cancel_setup(state: State<Arc<setup::Shared>>) {
 }
 
 #[tauri::command]
-fn play(app: AppHandle, state: State<Arc<setup::Shared>>, safe_mode: Option<bool>) -> Result<(), String> {
-    if state.progress.lock().unwrap().state == "running" {
+fn play(app: AppHandle, safe_mode: Option<bool>) -> Result<(), String> {
+    start_play(&app, safe_mode.unwrap_or(false), false)
+}
+
+fn start_play(app: &AppHandle, safe_mode: bool, close_on_exit: bool) -> Result<(), String> {
+    if app.state::<Arc<setup::Shared>>().progress.lock().unwrap().state == "running" {
         return Err("Setup is running. Wait for it or pause it first.".into());
     }
-    let cfg = load_config(&app);
+    let cfg = load_config(app);
     let p = paths(&cfg)?;
     if !setup::complete(&p) {
         let gate = setup::manifest_gate(&p);
@@ -825,7 +829,7 @@ fn play(app: AppHandle, state: State<Arc<setup::Shared>>, safe_mode: Option<bool
         return Err("Setup is not finished: open Setup and press Set up.".into());
     }
     settings::ensure_play_paths(&p.game_dir, &p)?;
-    play::start(&app, &p, &exe_dir(), cfg.minimize_on_play, &cfg.runner, safe_mode.unwrap_or(false))
+    play::start(app, &p, &exe_dir(), cfg.minimize_on_play, &cfg.runner, safe_mode, close_on_exit)
 }
 
 /// Linux: whether Steam is installed and the shortcut to fefw.exe exists.
@@ -1420,7 +1424,20 @@ fn restart_launcher(app: AppHandle) -> Result<(), String> {
     Ok(())
 }
 
+fn play_on_start(args: impl IntoIterator<Item = impl AsRef<std::ffi::OsStr>>) -> bool {
+    let args: Vec<_> = args.into_iter().collect();
+    args.iter().any(|arg| arg.as_ref() == "--play")
+}
+
+fn safe_mode_on_start(args: impl IntoIterator<Item = impl AsRef<std::ffi::OsStr>>) -> bool {
+    let args: Vec<_> = args.into_iter().collect();
+    play_on_start(args.iter()) && args.iter().any(|arg| arg.as_ref() == "--safe-mode")
+}
+
 fn main() {
+    let args: Vec<_> = std::env::args_os().skip(1).collect();
+    let play_on_start = cfg!(windows) && play_on_start(&args);
+    let safe_mode = safe_mode_on_start(&args);
     // #92 phase 2: a package install keeps its program files in <install>/app. An install from before that (or a zip
     // unpacked by hand) still has them flat: the engine moves them once, here, before anything reads a path. A failure
     // only logs and the launcher runs in the flat layout.
@@ -1440,6 +1457,18 @@ fn main() {
         .manage(Arc::new(update::Shared::default()))
         .manage(Arc::new(streamline::Shared::default()))
         .manage(Arc::new(fsr::Shared::default()))
+        .setup(move |app| {
+            if play_on_start {
+                if let Err(error) = start_play(app.handle(), safe_mode, true) {
+                    app.dialog()
+                        .message(error)
+                        .title("Could not start XC2")
+                        .kind(tauri_plugin_dialog::MessageDialogKind::Error)
+                        .show(|_| {});
+                }
+            }
+            Ok(())
+        })
         .on_window_event(|window, event| {
             // closing the window pauses a running setup rather than leaving its compilers behind
             if let tauri::WindowEvent::Destroyed = event {
@@ -1507,6 +1536,15 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn play_arguments_enable_direct_and_safe_mode() {
+        assert!(!play_on_start(["--safe-mode"]));
+        assert!(play_on_start(["--play"]));
+        assert!(!safe_mode_on_start(["--play"]));
+        assert!(safe_mode_on_start(["--play", "--safe-mode"]));
+        assert!(!safe_mode_on_start(["--safe-mode", "--help"]));
+    }
 
     #[test]
     fn copy_saves_keeps_names_and_uses_the_runtime_account() {

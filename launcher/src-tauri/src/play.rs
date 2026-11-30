@@ -305,7 +305,7 @@ fn package_command(app: &Path, dir: &Path, exe: &Path) -> Command {
     c
 }
 
-pub fn start(app: &AppHandle, p: &crate::setup::Paths, launcher_dir: &Path, minimize: bool, runner_setting: &str, safe_mode: bool) -> Result<(), String> {
+pub fn start(app: &AppHandle, p: &crate::setup::Paths, launcher_dir: &Path, minimize: bool, runner_setting: &str, safe_mode: bool, close_on_exit: bool) -> Result<(), String> {
     if app.state::<PlayState>().0.lock().unwrap().state == "running" {
         return Err("The game is already running.".into());
     }
@@ -380,7 +380,7 @@ pub fn start(app: &AppHandle, p: &crate::setup::Paths, launcher_dir: &Path, mini
             }
         };
         set_status(&app2, Status { state: "running".into(), message: format!("xc2_boot.exe started (process {})", child.id()), ..Default::default() });
-        if minimize {
+        if minimize || close_on_exit {
             if let Some(w) = app2.get_webview_window("main") {
                 let _ = w.minimize();
             }
@@ -424,7 +424,11 @@ pub fn start(app: &AppHandle, p: &crate::setup::Paths, launcher_dir: &Path, mini
             (None, None) => "xc2_boot.exe was ended by the system.".to_string(),
         };
         set_status(&app2, Status { state: "exited".into(), code, crashed, files, message });
-        if minimize {
+        if close_on_exit && !crashed {
+            app2.exit(0);
+            return;
+        }
+        if minimize || close_on_exit {
             if let Some(w) = app2.get_webview_window("main") {
                 let _ = w.unminimize();
                 let _ = w.set_focus();
