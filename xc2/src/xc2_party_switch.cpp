@@ -22,7 +22,12 @@ namespace {
 uint64_t g_main_base = 0;
 std::atomic<int> g_cycle_req{0};
 std::atomic<bool> g_chord_ready{false};
+std::atomic<bool> g_lb_held{false};
+std::atomic<bool> g_rb_held{false};
+std::atomic<bool> g_hud_active{false};
+std::atomic<uint64_t> g_hud_ids_packed{0};
 int g_suppress_tm_reset_frames = 0;
+bool g_arts_palette_hidden = false;
 
 nxrt::GuestFn g_orig_game_applet_update = nullptr;  // 0x149250
 nxrt::GuestFn g_orig_tm_on_reset = nullptr;         // 0x338170
@@ -603,15 +608,21 @@ void dismount_nia_dromarch(::Ctx* c, uint64_t scratch_drv_handle, uint32_t drive
     nxrt::dispatch_call(c, g_main_base + 0x263170ull);  // close Driver handle
 }
 
-void cycle_field_blade(::Ctx* c, CycleMode mode, uint64_t req) {
-    auto* slots = reinterpret_cast<uint8_t*>(req);
+BladeCycleInput read_blade_cycle_input(uint64_t req, bool next) {
+    auto* slots = reinterpret_cast<const uint8_t*>(req);
     BladeCycleInput in{};
     std::memcpy(&in.driver_id, slots, sizeof(uint32_t));
     std::memcpy(&in.cur_active_blade_idx, slots + 4, sizeof(uint32_t));
     std::memcpy(in.raw_blades, slots + 8, sizeof(in.raw_blades));
     read_guest(req + 260ull, in.cur_leader_type);
     read_guest(req + 264ull, in.cur_leader_id);
-    in.next = (mode == CycleMode::NextBlade);
+    in.next = next;
+    return in;
+}
+
+void cycle_field_blade(::Ctx* c, CycleMode mode, uint64_t req) {
+    auto* slots = reinterpret_cast<uint8_t*>(req);
+    const BladeCycleInput in = read_blade_cycle_input(req, mode == CycleMode::NextBlade);
 
     const BladeCyclePlan plan = plan_blade_cycle(in);
     if (!plan.valid) {
@@ -676,12 +687,112 @@ void try_cycle_leader(::Ctx* c, CycleMode mode) {
     *c = saved;
 }
 
+void publish_hud_preview(const SwitchHudPreview& p) {
+    const uint64_t packed = static_cast<uint64_t>(p.west_id) |
+                            (static_cast<uint64_t>(p.east_id) << 16) |
+                            (static_cast<uint64_t>(p.north_id) << 32) |
+                            (static_cast<uint64_t>(p.south_id) << 48);
+    g_hud_ids_packed.store(packed, std::memory_order_relaxed);
+    g_hud_active.store(p.active, std::memory_order_release);
+}
+
+// Hides or restores the bottom-right Arts command palette (mnu004_palette, UI window 0x27) while LB is held in battle.
+void set_arts_palette_visible(::Ctx* c, uint64_t scratch_buf, bool visible) {
+    if (!c || !g_main_base || !scratch_buf || !nxrt::mem::is_mapped(scratch_buf, 0x80)) return;
+    c->x[0] = 0x27u;
+    nxrt::dispatch_call(c, g_main_base + 0x3e1300ull);  // getUiWindowId(0x27 = mnu004_palette)
+    const uint32_t win_id = static_cast<uint32_t>(c->x[0]);
+    if (win_id == 0u || win_id == ~0u) return;
+
+    const uint64_t handle_buf = scratch_buf;
+    const uint64_t name_buf = scratch_buf + 0x40ull;
+    std::memset(reinterpret_cast<void*>(handle_buf), 0, 0x30);
+    c->x[0] = handle_buf;
+    c->x[1] = win_id;
+    nxrt::dispatch_call(c, g_main_base + 0x7891c0ull);  // openUiRootHandle
+
+    uint64_t obj_ptr = 0;
+    if (read_guest(handle_buf + 8ull, obj_ptr) && obj_ptr != 0) {
+        static const char* const kPanes[3] = {"LAY_palette", "LAY_spsign", "IMG_frame"};
+        for (const char* pane : kPanes) {
+            const size_t len = std::strlen(pane) + 1;
+            std::memcpy(reinterpret_cast<void*>(name_buf), pane, len);
+            c->x[0] = handle_buf;
+            c->x[1] = visible ? 1u : 0u;
+            c->x[2] = name_buf;
+            nxrt::dispatch_call(c, g_main_base + 0x7896e0ull);  // setChildVisible
+        }
+    }
+
+    c->x[0] = handle_buf;
+    nxrt::dispatch_call(c, g_main_base + 0x7892a0ull);  // closeUiObjectHandle
+}
+
+void update_lb_hud(::Ctx* c, bool state_ready) {
+    const bool lb = g_lb_held.load(std::memory_order_relaxed);
+    const bool rb = g_rb_held.load(std::memory_order_relaxed);
+    if (!lb && !g_arts_palette_hidden) {
+        publish_hud_preview(SwitchHudPreview{});
+        return;
+    }
+
+    const ::Ctx saved = *c;
+    const uint64_t scratch = (c->x[31] & ~0xfull) - 0x280ull;
+    if (!nxrt::mem::is_mapped(scratch, 0x280)) {
+        publish_hud_preview(SwitchHudPreview{});
+        return;
+    }
+    c->x[31] = scratch;
+
+    SwitchHudPreview preview{};
+    bool hide_battle_palette = false;
+    if (lb && !rb && state_ready) {
+        nxrt::dispatch_call(c, g_main_base + 0x305bc0ull);  // isIra()
+        if ((c->x[0] & 1ull) == 0) {
+            nxrt::dispatch_call(c, g_main_base + 0x012fe0ull);  // getBattlePcNum()
+            const bool in_battle = static_cast<uint32_t>(c->x[0]) != 0u;
+            if (in_battle) {
+                const bool chain = is_chain_or_special_override(c);
+                const uint64_t btl_actor_list = deref_ptr2(g_main_base + 0xe65000ull + 3536ull);
+                BattlePartySnapshot snap{};
+                if (!chain) snapshot_battle_party(c, btl_actor_list, snap);
+                preview = compute_battle_switch_hud(lb, rb, state_ready, in_battle, chain,
+                                                    snap.cur_slot, snap.active, snap.drv_id, snap.alive);
+                hide_battle_palette = preview.active;
+            } else {
+                const int active = init_party_change_request(c, scratch);
+                uint16_t drv_ids[3] = {};
+                auto* slots = reinterpret_cast<const uint8_t*>(scratch);
+                for (int i = 0; i < active && i < 3; ++i) {
+                    uint32_t id32 = 0;
+                    std::memcpy(&id32, slots + i * kPartySlotBytes, sizeof(uint32_t));
+                    drv_ids[i] = static_cast<uint16_t>(id32);
+                }
+                const BladeCycleInput blade_in = read_blade_cycle_input(scratch, true);
+                preview = compute_field_switch_hud(lb, rb, state_ready, active, drv_ids, blade_in);
+            }
+        }
+    }
+
+    publish_hud_preview(preview);
+    if (hide_battle_palette) {
+        set_arts_palette_visible(c, scratch, false);
+        g_arts_palette_hidden = true;
+    } else if (g_arts_palette_hidden) {
+        set_arts_palette_visible(c, scratch, true);
+        g_arts_palette_hidden = false;
+    }
+    *c = saved;
+}
+
 void wrap_game_applet_update(::Ctx* c) {
-    g_chord_ready.store(is_cycle_state_ready(false), std::memory_order_relaxed);
+    const bool ready = is_cycle_state_ready(false);
+    g_chord_ready.store(ready, std::memory_order_relaxed);
     if (c) {
         if (g_suppress_tm_reset_frames > 0) --g_suppress_tm_reset_frames;
         const auto mode = static_cast<CycleMode>(g_cycle_req.exchange(0, std::memory_order_acq_rel));
         if (mode != CycleMode::None) try_cycle_leader(c, mode);
+        update_lb_hud(c, ready);
     }
     if (g_orig_game_applet_update) g_orig_game_applet_update(c);
 }
@@ -705,6 +816,23 @@ void request_cycle(CycleMode mode) {
 
 bool is_chord_ready() {
     return g_chord_ready.load(std::memory_order_relaxed);
+}
+
+void set_pad_modifiers(bool lb_held, bool rb_held) {
+    g_lb_held.store(lb_held, std::memory_order_relaxed);
+    g_rb_held.store(rb_held, std::memory_order_relaxed);
+}
+
+SwitchHudPreview switch_hud_preview() {
+    SwitchHudPreview out{};
+    if (!g_hud_active.load(std::memory_order_acquire)) return out;
+    const uint64_t packed = g_hud_ids_packed.load(std::memory_order_relaxed);
+    out.active = true;
+    out.west_id = static_cast<uint16_t>(packed & 0xFFFFu);
+    out.east_id = static_cast<uint16_t>((packed >> 16) & 0xFFFFu);
+    out.north_id = static_cast<uint16_t>((packed >> 32) & 0xFFFFu);
+    out.south_id = static_cast<uint16_t>((packed >> 48) & 0xFFFFu);
+    return out;
 }
 
 void arm_301(uint64_t main_base) {

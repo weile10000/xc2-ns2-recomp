@@ -290,6 +290,89 @@ void test_poll_leader_chord() {
               static_cast<int>(CycleMode::NextBlade));
 }
 
+void test_battle_switch_hud_preview() {
+    const uint16_t drvs[3] = {1u, 2u, 4u};  // Rex, Nia, Tora (CHR_Dr IDs)
+    const bool all_alive[3] = {true, true, true};
+
+    // Active while LB held in battle (not RB, not chain attack, >= 2 Drivers).
+    SwitchHudPreview p = compute_battle_switch_hud(true, false, true, true, false, 0, 3, drvs, all_alive);
+    EXPECT_TRUE(p.active);
+    EXPECT_EQ(p.west_id, 4u);  // Prev = Tora
+    EXPECT_EQ(p.east_id, 2u);  // Next = Nia
+    EXPECT_EQ(p.north_id, 0u);
+    EXPECT_EQ(p.south_id, 0u);
+
+    // RB held yields to native R-menu.
+    EXPECT_TRUE(!compute_battle_switch_hud(true, true, true, true, false, 0, 3, drvs, all_alive).active);
+    // Out of battle, not ready, chain attack, or solo party -> inactive.
+    EXPECT_TRUE(!compute_battle_switch_hud(true, false, true, false, false, 0, 3, drvs, all_alive).active);
+    EXPECT_TRUE(!compute_battle_switch_hud(true, false, false, true, false, 0, 3, drvs, all_alive).active);
+    EXPECT_TRUE(!compute_battle_switch_hud(true, false, true, true, true, 0, 3, drvs, all_alive).active);
+    EXPECT_TRUE(!compute_battle_switch_hud(true, false, true, true, false, 0, 1, drvs, all_alive).active);
+
+    // KO'd ally is skipped in both East and West previews.
+    const bool nia_ko[3] = {true, false, true};
+    p = compute_battle_switch_hud(true, false, true, true, false, 0, 3, drvs, nia_ko);
+    EXPECT_TRUE(p.active);
+    EXPECT_EQ(p.west_id, 4u);
+    EXPECT_EQ(p.east_id, 4u);
+}
+
+void test_field_switch_hud_and_portraits() {
+    const uint16_t drvs[3] = {1u, 2u, 4u};  // Rex, Nia, Tora
+    BladeCycleInput rex_blades{};
+    rex_blades.driver_id = 1u;
+    rex_blades.raw_blades[0] = 1001u;  // Pyra
+    rex_blades.raw_blades[1] = 1027u;  // Kora
+    rex_blades.cur_leader_type = kLeaderTypeDriver;
+
+    // Field with Rex leading: W=Tora, E=Nia, N=Pyra, S=Kora.
+    SwitchHudPreview p = compute_field_switch_hud(true, false, true, 3, drvs, rex_blades);
+    EXPECT_TRUE(p.active);
+    EXPECT_EQ(p.west_id, 4u);
+    EXPECT_EQ(p.east_id, 2u);
+    EXPECT_EQ(p.north_id, 1001u);
+    EXPECT_EQ(p.south_id, 1027u);
+
+    // Field with Pyra currently leading: N=Kora, S=Rex (returns to Driver).
+    rex_blades.cur_leader_type = kLeaderTypeBlade;
+    rex_blades.cur_leader_id = 1001u;
+    p = compute_field_switch_hud(true, false, true, 3, drvs, rex_blades);
+    EXPECT_TRUE(p.active);
+    EXPECT_EQ(p.north_id, 1027u);
+    EXPECT_EQ(p.south_id, 1u);
+
+    // Solo Driver with Blades still shows N/S Blade diamonds (E/W empty).
+    const uint16_t solo[3] = {1u, 0u, 0u};
+    p = compute_field_switch_hud(true, false, true, 1, solo, rex_blades);
+    EXPECT_TRUE(p.active);
+    EXPECT_EQ(p.west_id, 0u);
+    EXPECT_EQ(p.east_id, 0u);
+    EXPECT_EQ(p.north_id, 1027u);
+    EXPECT_EQ(p.south_id, 1u);
+
+    // Known base-game CHR_Dr Driver face cells (Rex=1, Nia=2, Zeke=3, Tora=4, Vandham=5, Morag=6).
+    EXPECT_EQ(driver_face_cell(1u), 8);
+    EXPECT_EQ(driver_face_cell(2u), 9);
+    EXPECT_EQ(driver_face_cell(3u), 10);
+    EXPECT_EQ(driver_face_cell(4u), 11);
+    EXPECT_EQ(driver_face_cell(5u), 13);
+    EXPECT_EQ(driver_face_cell(6u), 12);
+    EXPECT_EQ(driver_face_cell(99u), -1);
+
+    // Blade portraits across face.wilay and mnu_face.wilay.
+    const PortraitCellRef pyra = portrait_for_character(1001u);
+    EXPECT_EQ(static_cast<int>(pyra.atlas), static_cast<int>(PortraitAtlasKind::FaceWilay));
+    EXPECT_EQ(pyra.cell, 0u);
+    const PortraitCellRef kora = portrait_for_character(1027u);
+    EXPECT_EQ(static_cast<int>(kora.atlas), static_cast<int>(PortraitAtlasKind::FaceWilay));
+    EXPECT_EQ(kora.cell, 43u);
+    const PortraitCellRef shulk = portrait_for_character(1106u);
+    EXPECT_EQ(static_cast<int>(shulk.atlas), static_cast<int>(PortraitAtlasKind::MenuFaceWilay));
+    EXPECT_EQ(shulk.cell, 51u);
+    EXPECT_EQ(static_cast<int>(portrait_for_character(0u).atlas), static_cast<int>(PortraitAtlasKind::None));
+}
+
 }  // namespace
 
 int main() {
@@ -300,6 +383,8 @@ int main() {
     test_blade_cycle_standard_driver();
     test_blade_cycle_nia_dromarch();
     test_poll_leader_chord();
+    test_battle_switch_hud_preview();
+    test_field_switch_hud_and_portraits();
 
     if (g_failures != 0) {
         std::fprintf(stderr, "party_logic tests: %d failure(s)\n", g_failures);

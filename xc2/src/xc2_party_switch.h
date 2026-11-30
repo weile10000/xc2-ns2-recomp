@@ -17,4 +17,10 @@ void request_cycle(CycleMode mode);
 // True while in-game state is active, unlocked, and not in a cutscene (controls LB+ABXY chord masking).
 bool is_chord_ready();
 
+// Publishes live LB/RB shoulder button state from the input thread for the battle LB-hold palette UI.
+void set_pad_modifiers(bool lb_held, bool rb_held);
+
+// Lock-free snapshot read by the HUD overlay to draw the 4-diamond switch palette while LB is held.
+SwitchHudPreview switch_hud_preview();
+
 }  // namespace xc2::party

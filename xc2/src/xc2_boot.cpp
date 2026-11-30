@@ -59,6 +59,7 @@
 #include "xc2ns2/xc2ns2_game.h"
 #include "xc2_modules.h"
 #include "xc2_nav_overlay.h"
+#include "xc2_party_overlay.h"
 #include "xc2_party_switch.h"
 #include "voice/xc2_voice_overlay.h"
 
@@ -812,6 +813,8 @@ void LiveInput::live(nxrt::hid::InputSnapshot &out) {
     {
         const uint64_t all_face = btn(kBtnA) | btn(kBtnB) | btn(kBtnX) | btn(kBtnY);
         const bool lb_held = (pb & btn(kBtnL)) != 0;
+        const bool rb_held = (pb & btn(kBtnR)) != 0;
+        xc2::party::set_pad_modifiers(lb_held && !menu_blocked, rb_held);
         const bool ready = !menu_blocked && xc2::party::is_chord_ready();
         const xc2::party::CycleMode trig =
             xc2::party::poll_leader_chord(leader_chord, ready, lb_held, phys_face, pb, all_face);
@@ -2950,6 +2953,7 @@ int main(int argc, char **argv) {
             nxrt::play::set_hud_callback([](const nxrt::gfx::HudCanvas& c) {
                 xc2::nav::draw(c);
                 xc2::voice::draw(c);
+                xc2::party::draw_overlay(c);
             });
             nxrt::play::set_picker(xc2::nav::make_picker_callbacks());
         }

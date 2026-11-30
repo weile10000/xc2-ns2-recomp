@@ -205,4 +205,165 @@ inline BladeCyclePlan plan_blade_cycle(const BladeCycleInput& in) {
     return plan;
 }
 
+struct SwitchHudPreview {
+    bool active = false;
+    uint16_t west_id = 0;   // LB+West  (prev Driver CHR_Dr ID, 0 if none)
+    uint16_t east_id = 0;   // LB+East  (next Driver CHR_Dr ID, 0 if none)
+    uint16_t north_id = 0;  // LB+North (next Blade CHR_Bl ID or Driver CHR_Dr ID, field only)
+    uint16_t south_id = 0;  // LB+South (prev Blade CHR_Bl ID or Driver CHR_Dr ID, field only)
+};
+
+// Computes the battle LB-hold Driver-switch diamond preview (E/W = next/prev alive Driver, N/S = empty).
+inline SwitchHudPreview compute_battle_switch_hud(bool lb_held,
+                                                  bool rb_held,
+                                                  bool ready,
+                                                  bool in_battle,
+                                                  bool chain_or_special,
+                                                  int cur_slot,
+                                                  int active_count,
+                                                  const uint16_t drv_id[3],
+                                                  const bool alive[3]) {
+    SwitchHudPreview out{};
+    if (!lb_held || rb_held || !ready || !in_battle || chain_or_special || active_count < 2) {
+        return out;
+    }
+    out.active = true;
+    const int prev_slot = select_next_alive_driver(cur_slot, active_count, alive, false);
+    const int next_slot = select_next_alive_driver(cur_slot, active_count, alive, true);
+    if (prev_slot >= 0) out.west_id = drv_id[prev_slot];
+    if (next_slot >= 0) out.east_id = drv_id[next_slot];
+    return out;
+}
+
+// Computes the field LB-hold 4-diamond preview:
+//   W/E = prev/next active Driver (after normalizing current controlled Driver to slot 0)
+//   N/S = next/prev Blade (or Driver on return) in slot 0's Blade cycle ring.
+inline SwitchHudPreview compute_field_switch_hud(bool lb_held,
+                                                 bool rb_held,
+                                                 bool ready,
+                                                 int active_count,
+                                                 const uint16_t drv_id[3],
+                                                 const BladeCycleInput& blade_in) {
+    SwitchHudPreview out{};
+    if (!lb_held || rb_held || !ready) return out;
+    if (active_count >= 2 && active_count <= 3) {
+        out.west_id = drv_id[active_count - 1];
+        out.east_id = drv_id[1];
+    }
+    BladeCycleInput next_in = blade_in;
+    next_in.next = true;
+    const BladeCyclePlan next_p = plan_blade_cycle(next_in);
+    if (next_p.valid) {
+        out.north_id = static_cast<uint16_t>(
+            next_p.next_leader_type == kLeaderTypeBlade ? next_p.next_leader_id : blade_in.driver_id);
+    }
+    BladeCycleInput prev_in = blade_in;
+    prev_in.next = false;
+    const BladeCyclePlan prev_p = plan_blade_cycle(prev_in);
+    if (prev_p.valid) {
+        out.south_id = static_cast<uint16_t>(
+            prev_p.next_leader_type == kLeaderTypeBlade ? prev_p.next_leader_id : blade_in.driver_id);
+    }
+    out.active = (out.west_id != 0u || out.east_id != 0u || out.north_id != 0u || out.south_id != 0u);
+    return out;
+}
+
+enum class PortraitAtlasKind : uint8_t {
+    None = 0,
+    FaceWilay = 1,      // /menu/image/face.wilay (8x26, 256x256 BC3)
+    MenuFaceWilay = 2,  // /menu/image/mnu_face.wilay (8x12, 192x192 BC7, native diamond)
+};
+
+struct PortraitCellRef {
+    PortraitAtlasKind atlas = PortraitAtlasKind::None;
+    uint8_t cell = 0;
+};
+
+// Maps a base-game XC2 CHR_Dr row ID to its 256x256 cell index in /menu/image/face.wilay (8x26 atlas).
+// Verified against common.bdat CHR_Dr (note: CHR_Dr IDs differ from VoiceIDs for Zeke/Tora/Vandham/Morag).
+inline int driver_face_cell(uint16_t driver_id) {
+    switch (driver_id) {
+        case 1:
+        case 11: return 8;   // Rex
+        case 2:  return 9;   // Nia
+        case 3:
+        case 10: return 10;  // Zeke
+        case 4:  return 11;  // Tora
+        case 5:  return 13;  // Vandham
+        case 6:  return 12;  // Morag
+        case 7:
+        case 9:
+        case 12: return 14;  // Jin
+        case 8:  return 15;  // Malos
+        default: return -1;
+    }
+}
+
+// Maps any XC2 CHR_Dr (1..12) or CHR_Bl (1001..1114) character ID to its portrait atlas + cell.
+inline PortraitCellRef portrait_for_character(uint16_t char_id) {
+    if (const int dc = driver_face_cell(char_id); dc >= 0) {
+        return {PortraitAtlasKind::FaceWilay, static_cast<uint8_t>(dc)};
+    }
+    // Base-game Story, Rare, and Torna organization Blades in /menu/image/face.wilay.
+    switch (char_id) {
+        case 1001: case 1075: return {PortraitAtlasKind::FaceWilay, 0};   // Pyra
+        case 1002:            return {PortraitAtlasKind::FaceWilay, 1};   // Mythra
+        case 1003: case 1074: return {PortraitAtlasKind::FaceWilay, 2};   // Pneuma
+        case 1004:            return {PortraitAtlasKind::FaceWilay, 4};   // Dromarch
+        case 1005:            return {PortraitAtlasKind::FaceWilay, 5};   // Poppi alpha
+        case 1006:            return {PortraitAtlasKind::FaceWilay, 6};   // Poppi QT
+        case 1007:            return {PortraitAtlasKind::FaceWilay, 7};   // Poppi QTpi
+        case 1008:            return {PortraitAtlasKind::FaceWilay, 26};  // Roc
+        case 1009: case 1103: return {PortraitAtlasKind::FaceWilay, 25};  // Brighid
+        case 1010: case 1076: return {PortraitAtlasKind::FaceWilay, 24};  // Pandoria
+        case 1011:            return {PortraitAtlasKind::FaceWilay, 3};   // Nia (Blade)
+        case 1014:            return {PortraitAtlasKind::FaceWilay, 27};  // Aegaeon
+        case 1015:            return {PortraitAtlasKind::FaceWilay, 16};  // Godfrey
+        case 1017:            return {PortraitAtlasKind::FaceWilay, 18};  // Perceval
+        case 1020:            return {PortraitAtlasKind::FaceWilay, 21};  // Gorg
+        case 1021:            return {PortraitAtlasKind::FaceWilay, 22};  // Boreas
+        case 1022: case 1050: return {PortraitAtlasKind::FaceWilay, 39};  // Dagas
+        case 1023:            return {PortraitAtlasKind::FaceWilay, 23};  // Kasandra
+        case 1024:            return {PortraitAtlasKind::FaceWilay, 40};  // Praxis
+        case 1025:            return {PortraitAtlasKind::FaceWilay, 41};  // Theory
+        case 1026:            return {PortraitAtlasKind::FaceWilay, 42};  // Perun
+        case 1027:            return {PortraitAtlasKind::FaceWilay, 43};  // Kora
+        case 1028:            return {PortraitAtlasKind::FaceWilay, 44};  // Azami
+        case 1029:            return {PortraitAtlasKind::FaceWilay, 45};  // Ursula
+        case 1030:            return {PortraitAtlasKind::FaceWilay, 46};  // Newt
+        case 1031:            return {PortraitAtlasKind::FaceWilay, 47};  // Nim
+        case 1032:            return {PortraitAtlasKind::FaceWilay, 32};  // Sheba
+        case 1033:            return {PortraitAtlasKind::FaceWilay, 33};  // Vess
+        case 1034:            return {PortraitAtlasKind::FaceWilay, 34};  // Adenine
+        case 1035:            return {PortraitAtlasKind::FaceWilay, 35};  // Electra
+        case 1036:            return {PortraitAtlasKind::FaceWilay, 36};  // Zenobia
+        case 1037:            return {PortraitAtlasKind::FaceWilay, 37};  // Finch
+        case 1038:            return {PortraitAtlasKind::FaceWilay, 20};  // Floren
+        case 1039:            return {PortraitAtlasKind::FaceWilay, 56};  // KOS-MOS
+        case 1042: case 1049: case 1077: return {PortraitAtlasKind::FaceWilay, 28};  // Sever
+        case 1043:            return {PortraitAtlasKind::FaceWilay, 17};  // Akhos
+        case 1044:            return {PortraitAtlasKind::FaceWilay, 19};  // Patroka
+        case 1045:            return {PortraitAtlasKind::FaceWilay, 38};  // Mikhail
+        case 1046: case 1078: case 1079: return {PortraitAtlasKind::FaceWilay, 31};  // Obrona
+        case 1047: case 1080: return {PortraitAtlasKind::FaceWilay, 30};  // Perdido
+        case 1048: case 1081: return {PortraitAtlasKind::FaceWilay, 29};  // Cressidus
+        // Rare / Expansion Pass / Switch 2 Edition Blades in /menu/image/mnu_face.wilay (BC7).
+        case 1016:            return {PortraitAtlasKind::MenuFaceWilay, 83};  // Wulfric
+        case 1018:            return {PortraitAtlasKind::MenuFaceWilay, 87};  // Vale
+        case 1019:            return {PortraitAtlasKind::MenuFaceWilay, 86};  // Agate
+        case 1040: case 1102: return {PortraitAtlasKind::MenuFaceWilay, 85};  // Herald
+        case 1041:            return {PortraitAtlasKind::MenuFaceWilay, 93};  // Dahlia
+        case 1104:            return {PortraitAtlasKind::MenuFaceWilay, 50};  // T-elos
+        case 1105:            return {PortraitAtlasKind::MenuFaceWilay, 49};  // Poppibuster
+        case 1106:            return {PortraitAtlasKind::MenuFaceWilay, 51};  // Shulk
+        case 1107:            return {PortraitAtlasKind::MenuFaceWilay, 52};  // Fiora
+        case 1108: case 1112: return {PortraitAtlasKind::MenuFaceWilay, 53};  // Corvin
+        case 1109:            return {PortraitAtlasKind::MenuFaceWilay, 54};  // Crossette
+        case 1111:            return {PortraitAtlasKind::MenuFaceWilay, 55};  // Elma
+        case 1113:            return {PortraitAtlasKind::MenuFaceWilay, 60};  // MOMO
+        case 1114:            return {PortraitAtlasKind::MenuFaceWilay, 63};  // MOMO (i)
+        default:              return {};
+    }
+}
+
 }  // namespace xc2::party
