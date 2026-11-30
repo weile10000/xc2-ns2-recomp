@@ -748,15 +748,24 @@ bool parse_onto(const std::string& text, Settings* s, std::string* err, std::vec
         }
 
         if (line[0] == '[') {
-            if (line.back() != ']') {
-                bail(i, "section header without ']'");
-                return false;
+            // In a bindings section the left-bracket key ("[") is a real binding, not a section header.
+            bool binding_line = false;
+            if (sec == Sec::Bindings) {
+                const size_t eq = line.rfind('=');
+                InputId probe;
+                binding_line = eq != kNpos && parse_input(trim(line.substr(0, eq)), &probe);
             }
-            const std::string name = trim(line.substr(1, line.size() - 2));
-            const std::string key = lower(name);
-            if (key.compare(0, 9, "bindings.") == 0 && parse_ctx(name.substr(9), &ctx)) sec = Sec::Bindings;
-            else if ((sec = fixed_sec(key)) == Sec::Unknown) warn(i, "unknown section '[" + name + "]'");
-            continue;
+            if (!binding_line) {
+                if (line.back() != ']') {
+                    bail(i, "section header without ']'");
+                    return false;
+                }
+                const std::string name = trim(line.substr(1, line.size() - 2));
+                const std::string key = lower(name);
+                if (key.compare(0, 9, "bindings.") == 0 && parse_ctx(name.substr(9), &ctx)) sec = Sec::Bindings;
+                else if ((sec = fixed_sec(key)) == Sec::Unknown) warn(i, "unknown section '[" + name + "]'");
+                continue;
+            }
         }
 
         if (sec == Sec::Unknown) continue;   // the keys of an unknown section are skipped

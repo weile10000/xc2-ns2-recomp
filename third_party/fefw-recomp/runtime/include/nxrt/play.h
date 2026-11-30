@@ -64,6 +64,8 @@ bool overlay_blocks_game();                 // true while the F1 overlay (or on-
 // own input source (PlaySource) that already merges this, but a game whose own source replaces it (xc2_boot's LiveInput
 // does, on purpose) gets nothing from the keyboard unless it asks for this. False when play mode is not running.
 bool binding_output(uint64_t now_ns, uint64_t* buttons, float* lx, float* ly, float* rx, float* ry);
+// Activation edge counter for a play::Act slot (static_cast<int>(Act::...)), for game-side custom actions bound in F1.
+uint64_t act_activations(int act);
 
 // Hands the pointer to an external input source (xc2_boot's LiveInput turns the counts into right-stick camera
 // movement). While this is on, play mode stops capturing and releasing the mouse itself, and stops reading the

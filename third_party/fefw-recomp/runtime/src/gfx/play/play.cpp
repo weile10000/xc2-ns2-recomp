@@ -1699,6 +1699,12 @@ bool binding_output(uint64_t now_ns, uint64_t* buttons, float* lx, float* ly, fl
     return true;
 }
 
+uint64_t act_activations(int act) {
+    const G& st = g();
+    if (!st.started || !st.engine || act <= 0 || act >= kActCount) return 0;
+    return st.engine->activations(static_cast<Act>(act));
+}
+
 LivePadConfig live_pad_config() {
     const G& st = g();
     LivePadConfig c;

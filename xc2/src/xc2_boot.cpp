@@ -72,7 +72,7 @@
 // is written with, and every one of them can be changed in the F1 page (controls.ini is the file that page edits).
 static const char* const kXc2SettingsText = R"INI(
 [meta]
-defaults_rev = 13
+defaults_rev = 14
 
 [bindings.all]
 # movement: WASD and the arrow keys
@@ -120,6 +120,11 @@ Z = dpad_left
 C = dpad_right
 # stick clicks (the left one sits on M, see above)
 Left Ctrl = btn_rstick
+# on-the-fly party leader switch: [ / ] cycle Driver, ; / ' cycle Blade (field)
+[ = set_a_1
+] = set_a_2
+; = set_a_3
+' = set_a_4
 
 [mouse]
 # The mouse drives the camera and its buttons are bound above, so it must not also act as a menu pointer: with
@@ -176,6 +181,10 @@ static const nxrt::play::GameDefaultAddition kXc2Additions[] = {
     {7, nxrt::play::Ctx::All, "M", nxrt::play::Act::BtnMinus},
     {8, nxrt::play::Ctx::All, "V", nxrt::play::Act::BtnLStick},
     {7, nxrt::play::Ctx::All, "Left Ctrl", nxrt::play::Act::BtnRStick},
+    {14, nxrt::play::Ctx::All, "[", nxrt::play::Act::SetA1},
+    {14, nxrt::play::Ctx::All, "]", nxrt::play::Act::SetA2},
+    {14, nxrt::play::Ctx::All, ";", nxrt::play::Act::SetA3},
+    {14, nxrt::play::Ctx::All, "'", nxrt::play::Act::SetA4},
 };
 
 // Readable names for the slots the F1 rebind page lists. The settings-file key stays act_info(a).name ("btn_a"); these
@@ -205,6 +214,10 @@ static const nxrt::play::GameActLabel kXc2Labels[] = {
     {nxrt::play::Act::DpadDown, "十字键 下", "按键"},
     {nxrt::play::Act::DpadLeft, "十字键 左", "按键"},
     {nxrt::play::Act::DpadRight, "十字键 右", "按键"},
+    {nxrt::play::Act::SetA1, "上一名御刃者 / Prev Driver", "队伍"},
+    {nxrt::play::Act::SetA2, "下一名御刃者 / Next Driver", "队伍"},
+    {nxrt::play::Act::SetA3, "上一名异刃 / Prev Blade", "队伍"},
+    {nxrt::play::Act::SetA4, "下一名异刃 / Next Blade", "队伍"},
 };
 
 static const nxrt::play::GameVocabulary& xc2_vocabulary() {
@@ -227,7 +240,7 @@ static const nxrt::play::GameDefaults& xc2_play_defaults() {
     static const nxrt::play::GameDefaults d = [] {
         nxrt::play::GameDefaults g;
         g.settings_text = kXc2SettingsText;
-        g.defaults_rev = 12;
+        g.defaults_rev = 14;
         g.additions = kXc2Additions;
         g.addition_count = static_cast<unsigned>(sizeof kXc2Additions / sizeof kXc2Additions[0]);
         g.vocabulary = &xc2_vocabulary();
@@ -553,23 +566,28 @@ void LiveInput::live(nxrt::hid::InputSnapshot &out) {
             const bool f8 = down(VK_F8) || tapped(VK_F8);
             if (f8 && !f8_was_down) xc2::voice::toggle_mock_combat_mode();
             f8_was_down = f8;
-        } else {
-            static bool f6_leader_was_down = false;
-            const bool f6 = down(VK_F6) || tapped(VK_F6);
-            if (f6 && !f6_leader_was_down) {
-                const bool prev = down(VK_SHIFT);
-                xc2::party::request_cycle(prev ? xc2::party::CycleMode::PrevDriver : xc2::party::CycleMode::NextDriver);
-                NXLOG_I("party", "%sF6: cycle leading driver (%s) requested", prev ? "Shift+" : "", prev ? "prev" : "next");
+        }
+        // Rebindable keyboard party-leader cycling (F1 menu: SetA1..SetA4, defaults [ ] ; ').
+        {
+            static bool party_act_init = false;
+            static uint64_t party_act_prev[4] = {};
+            static constexpr nxrt::play::Act kPartyActs[4] = {
+                nxrt::play::Act::SetA1, nxrt::play::Act::SetA2,
+                nxrt::play::Act::SetA3, nxrt::play::Act::SetA4,
+            };
+            static constexpr xc2::party::CycleMode kPartyModes[4] = {
+                xc2::party::CycleMode::PrevDriver, xc2::party::CycleMode::NextDriver,
+                xc2::party::CycleMode::PrevBlade,  xc2::party::CycleMode::NextBlade,
+            };
+            for (int i = 0; i < 4; ++i) {
+                const uint64_t cur = nxrt::play::act_activations(static_cast<int>(kPartyActs[i]));
+                if (party_act_init && !menu_blocked && cur != party_act_prev[i]) {
+                    xc2::party::request_cycle(kPartyModes[i]);
+                    NXLOG_I("party", "keyboard binding: cycle mode %d requested", static_cast<int>(kPartyModes[i]));
+                }
+                party_act_prev[i] = cur;
             }
-            f6_leader_was_down = f6;
-            static bool f7_blade_was_down = false;
-            const bool f7 = down(VK_F7) || tapped(VK_F7);
-            if (f7 && !f7_blade_was_down) {
-                const bool prev = down(VK_SHIFT);
-                xc2::party::request_cycle(prev ? xc2::party::CycleMode::PrevBlade : xc2::party::CycleMode::NextBlade);
-                NXLOG_I("party", "%sF7: cycle blade leader (%s) requested", prev ? "Shift+" : "", prev ? "prev" : "next");
-            }
-            f7_blade_was_down = f7;
+            party_act_init = true;
         }
         if (shot_raw) {
             if (f12_left > 0 && shot_raw_have) {

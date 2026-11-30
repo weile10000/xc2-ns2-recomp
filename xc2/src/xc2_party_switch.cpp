@@ -842,7 +842,7 @@ void arm_301(uint64_t main_base) {
     register_hook(0x3ab7b0ull, wrap_blade_hud_binder, g_orig_blade_hud_binder, "blade HUD binder");
     register_hook(0x3b1580ull, wrap_blade_name_binder, g_orig_blade_name_binder, "blade name binder");
     register_hook(0x149250ull, wrap_game_applet_update, g_orig_game_applet_update,
-                  "leader cycle (GameApplet::update, F6/F7 + LB+ABXY)");
+                  "leader cycle (GameApplet::update, [ ] / ; ' + LB+ABXY)");
 }
 
 }  // namespace xc2::party

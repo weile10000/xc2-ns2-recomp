@@ -1543,10 +1543,20 @@ void tab_controls(UiHost& host, const LiveStatus& live, Page& p, float bottom_h)
             Act::BtnL, Act::BtnR, Act::BtnZL, Act::BtnZR,
             Act::DpadUp, Act::DpadDown, Act::DpadLeft, Act::DpadRight,
             Act::BtnPlus, Act::BtnMinus, Act::BtnLStick, Act::BtnRStick,
+            Act::SetA1, Act::SetA2, Act::SetA3, Act::SetA4,
+        };
+        auto is_game_labeled = [](Act a) {
+            const GameVocabulary* v = game_vocabulary();
+            if (!v || !v->labels) return false;
+            for (unsigned i = 0; i < v->label_count; ++i)
+                if (v->labels[i].act == a && v->labels[i].label) return true;
+            return false;
         };
         int shown = 0;
         int erase_at = -1;
         for (Act a : kOrder) {
+            if ((a == Act::SetA1 || a == Act::SetA2 || a == Act::SetA3 || a == Act::SetA4) && !is_game_labeled(a))
+                continue;
             std::vector<int> rows;
             for (int i = 0; i < static_cast<int>(p.edit.bindings.size()); ++i) {
                 const Binding& b = p.edit.bindings[static_cast<std::size_t>(i)];
