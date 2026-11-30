@@ -1,0 +1,310 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Host unit tests for xc2/src/xc2_party_logic.h (no game data or runtime required).
+
+#include <cstdio>
+#include <cstdint>
+#include <cstring>
+
+#include "../src/xc2_party_logic.h"
+
+namespace {
+
+using namespace xc2::party;
+
+int g_failures = 0;
+
+#define EXPECT_TRUE(cond)                                                                                \
+    do {                                                                                                 \
+        if (!(cond)) {                                                                                   \
+            std::fprintf(stderr, "FAIL %s:%d: expected true: %s\n", __FILE__, __LINE__, #cond);          \
+            ++g_failures;                                                                                \
+        }                                                                                                \
+    } while (0)
+
+#define EXPECT_EQ(actual, expected)                                                                      \
+    do {                                                                                                 \
+        const auto _a = (actual);                                                                        \
+        const auto _e = (expected);                                                                      \
+        if (!(_a == _e)) {                                                                               \
+            std::fprintf(stderr, "FAIL %s:%d: %s != %s (%lld vs %lld)\n", __FILE__, __LINE__, #actual,   \
+                         #expected, static_cast<long long>(_a), static_cast<long long>(_e));             \
+            ++g_failures;                                                                                \
+        }                                                                                                \
+    } while (0)
+
+void test_special_hud_bijection() {
+    for (int ps = 0; ps < 3; ++ps) {
+        // Active player always owns widget 0 (Bottom / East face button A).
+        EXPECT_EQ(remap_special_hud_slot(ps, static_cast<uint16_t>(ps)), 0u);
+        EXPECT_EQ(special_hud_portrait_slot(ps, 0), static_cast<uint8_t>(ps));
+
+        // Exact bijection between widget index and party slot.
+        bool seen_widget[3] = {};
+        for (uint16_t slot = 0; slot < 3; ++slot) {
+            const uint16_t w = remap_special_hud_slot(ps, slot);
+            EXPECT_TRUE(w < 3u);
+            seen_widget[w] = true;
+            EXPECT_EQ(special_hud_portrait_slot(ps, static_cast<int>(w)), static_cast<uint8_t>(slot));
+        }
+        EXPECT_TRUE(seen_widget[0] && seen_widget[1] && seen_widget[2]);
+    }
+
+    // Specific expected AI ally positions (Left=1, Right=2).
+    EXPECT_EQ(remap_special_hud_slot(0, 1), 1u);
+    EXPECT_EQ(remap_special_hud_slot(0, 2), 2u);
+    EXPECT_EQ(remap_special_hud_slot(1, 0), 1u);
+    EXPECT_EQ(remap_special_hud_slot(1, 2), 2u);
+    EXPECT_EQ(remap_special_hud_slot(2, 0), 1u);
+    EXPECT_EQ(remap_special_hud_slot(2, 1), 2u);
+
+    // Out-of-range inputs pass through safely.
+    EXPECT_EQ(remap_special_hud_slot(0, 5), 5u);
+    EXPECT_EQ(remap_special_hud_slot(-1, 2), 2u);
+    EXPECT_EQ(remap_special_hud_slot(3, 1), 1u);
+}
+
+void test_select_next_alive_driver() {
+    const bool all_alive[3] = {true, true, true};
+    EXPECT_EQ(select_next_alive_driver(0, 3, all_alive, true), 1);
+    EXPECT_EQ(select_next_alive_driver(2, 3, all_alive, true), 0);
+    EXPECT_EQ(select_next_alive_driver(0, 3, all_alive, false), 2);
+    EXPECT_EQ(select_next_alive_driver(1, 3, all_alive, false), 0);
+
+    // Skip KO'd slot 1.
+    const bool mid_ko[3] = {true, false, true};
+    EXPECT_EQ(select_next_alive_driver(0, 3, mid_ko, true), 2);
+    EXPECT_EQ(select_next_alive_driver(2, 3, mid_ko, false), 0);
+
+    // Only current driver alive -> -1.
+    const bool only_0[3] = {true, false, false};
+    EXPECT_EQ(select_next_alive_driver(0, 3, only_0, true), -1);
+    EXPECT_EQ(select_next_alive_driver(0, 3, only_0, false), -1);
+
+    // 2-driver party.
+    const bool two_alive[3] = {true, true, false};
+    EXPECT_EQ(select_next_alive_driver(0, 2, two_alive, true), 1);
+    EXPECT_EQ(select_next_alive_driver(1, 2, two_alive, false), 0);
+
+    // Solo party -> -1.
+    EXPECT_EQ(select_next_alive_driver(0, 1, all_alive, true), -1);
+}
+
+void test_compute_battle_order_pairs() {
+    uint16_t d[3] = {}, b[3] = {};
+    compute_battle_order_pairs(1, 3, d, b);
+    EXPECT_EQ(d[1], 1u); EXPECT_EQ(b[1], 2u);
+    EXPECT_EQ(d[2], 3u); EXPECT_EQ(b[2], 4u);
+    EXPECT_EQ(d[0], 5u); EXPECT_EQ(b[0], 6u);
+
+    compute_battle_order_pairs(2, 3, d, b);
+    EXPECT_EQ(d[2], 1u); EXPECT_EQ(b[2], 2u);
+    EXPECT_EQ(d[0], 3u); EXPECT_EQ(b[0], 4u);
+    EXPECT_EQ(d[1], 5u); EXPECT_EQ(b[1], 6u);
+
+    uint16_t d2[3] = {9, 9, 9}, b2[3] = {9, 9, 9};
+    compute_battle_order_pairs(1, 2, d2, b2);
+    EXPECT_EQ(d2[1], 1u); EXPECT_EQ(b2[1], 2u);
+    EXPECT_EQ(d2[0], 3u); EXPECT_EQ(b2[0], 4u);
+    EXPECT_EQ(d2[2], 9u); EXPECT_EQ(b2[2], 9u);
+}
+
+void test_rotate_party_slots() {
+    uint8_t slots[3 * kPartySlotBytes];
+    for (int i = 0; i < 3; ++i) {
+        std::memset(slots + i * kPartySlotBytes, static_cast<int>(0x10 + i), kPartySlotBytes);
+    }
+
+    // Rotate left by 1: [0, 1, 2] -> [1, 2, 0].
+    rotate_party_slots(slots, 3, 1);
+    EXPECT_EQ(slots[0 * kPartySlotBytes], 0x11u);
+    EXPECT_EQ(slots[1 * kPartySlotBytes], 0x12u);
+    EXPECT_EQ(slots[2 * kPartySlotBytes], 0x10u);
+    EXPECT_EQ(slots[2 * kPartySlotBytes + 19], 0x10u);
+
+    // Rotate right by 1 (shift_left = -1): back to [0, 1, 2].
+    rotate_party_slots(slots, 3, -1);
+    EXPECT_EQ(slots[0 * kPartySlotBytes], 0x10u);
+    EXPECT_EQ(slots[1 * kPartySlotBytes], 0x11u);
+    EXPECT_EQ(slots[2 * kPartySlotBytes], 0x12u);
+
+    // Normalize field_ctrl_slot = 2 to index 0: [2, 0, 1].
+    rotate_party_slots(slots, 3, 2);
+    EXPECT_EQ(slots[0 * kPartySlotBytes], 0x12u);
+    EXPECT_EQ(slots[1 * kPartySlotBytes], 0x10u);
+    EXPECT_EQ(slots[2 * kPartySlotBytes], 0x11u);
+
+    // 2-driver swap leaves slot 2 untouched.
+    rotate_party_slots(slots, 2, 1);
+    EXPECT_EQ(slots[0 * kPartySlotBytes], 0x10u);
+    EXPECT_EQ(slots[1 * kPartySlotBytes], 0x12u);
+    EXPECT_EQ(slots[2 * kPartySlotBytes], 0x11u);
+}
+
+void test_blade_cycle_standard_driver() {
+    // Rex (driver 1) with sparse blades in slots 0 and 2.
+    BladeCycleInput in{};
+    in.driver_id = 1u;
+    in.raw_blades[0] = 1001u;
+    in.raw_blades[1] = 0u;
+    in.raw_blades[2] = 1005u;
+    in.cur_leader_type = kLeaderTypeDriver;
+    in.cur_leader_id = 0u;
+    in.next = true;
+
+    BladeCyclePlan p = plan_blade_cycle(in);
+    EXPECT_TRUE(p.valid);
+    EXPECT_EQ(p.next_leader_type, kLeaderTypeBlade);
+    EXPECT_EQ(p.next_leader_id, 1001u);
+    EXPECT_EQ(p.next_active_blade_idx, 0u);
+    EXPECT_TRUE(p.update_active_blade_slot);
+    EXPECT_TRUE(!p.dismount_dromarch);
+
+    // Advance from 1001 -> 1005 (slot index 2).
+    in.cur_leader_type = kLeaderTypeBlade;
+    in.cur_leader_id = 1001u;
+    p = plan_blade_cycle(in);
+    EXPECT_TRUE(p.valid);
+    EXPECT_EQ(p.next_leader_type, kLeaderTypeBlade);
+    EXPECT_EQ(p.next_leader_id, 1005u);
+    EXPECT_EQ(p.next_active_blade_idx, 2u);
+
+    // Advance from 1005 -> back to Driver.
+    in.cur_leader_id = 1005u;
+    p = plan_blade_cycle(in);
+    EXPECT_TRUE(p.valid);
+    EXPECT_EQ(p.next_leader_type, kLeaderTypeDriver);
+    EXPECT_EQ(p.next_leader_id, 0u);
+    EXPECT_TRUE(!p.update_active_blade_slot);
+    EXPECT_TRUE(!p.dismount_dromarch);
+
+    // Backward from Driver -> last equipped blade (1005 at slot 2).
+    in.cur_leader_type = kLeaderTypeDriver;
+    in.cur_leader_id = 0u;
+    in.next = false;
+    p = plan_blade_cycle(in);
+    EXPECT_TRUE(p.valid);
+    EXPECT_EQ(p.next_leader_type, kLeaderTypeBlade);
+    EXPECT_EQ(p.next_leader_id, 1005u);
+    EXPECT_EQ(p.next_active_blade_idx, 2u);
+
+    // Empty blades or missing driver -> invalid.
+    BladeCycleInput empty{};
+    empty.driver_id = 1u;
+    EXPECT_TRUE(!plan_blade_cycle(empty).valid);
+    empty.driver_id = 0u;
+    empty.raw_blades[0] = 1001u;
+    EXPECT_TRUE(!plan_blade_cycle(empty).valid);
+}
+
+void test_blade_cycle_nia_dromarch() {
+    // Nia with ONLY Dromarch -> cannot cycle.
+    BladeCycleInput only_dromarch{};
+    only_dromarch.driver_id = kDriverNiaId;
+    only_dromarch.raw_blades[0] = kBladeDromarchId;
+    EXPECT_TRUE(!plan_blade_cycle(only_dromarch).valid);
+
+    // Nia with Dromarch (slot 0) + second blade 1020 (slot 1).
+    BladeCycleInput nia{};
+    nia.driver_id = kDriverNiaId;
+    nia.raw_blades[0] = kBladeDromarchId;
+    nia.raw_blades[1] = 1020u;
+    nia.cur_active_blade_idx = 0u;  // Dromarch active -> visually Mounted Nia (ring pos 1)
+    nia.cur_leader_type = kLeaderTypeDriver;
+    nia.cur_leader_id = 0u;
+    nia.next = true;
+
+    // Next from Mounted Nia -> Blade 1020 (no duplicate Dromarch step).
+    BladeCyclePlan p = plan_blade_cycle(nia);
+    EXPECT_TRUE(p.valid);
+    EXPECT_EQ(p.next_leader_type, kLeaderTypeBlade);
+    EXPECT_EQ(p.next_leader_id, 1020u);
+    EXPECT_EQ(p.next_active_blade_idx, 1u);
+    EXPECT_TRUE(!p.dismount_dromarch);
+
+    // Next from Blade 1020 -> on-foot Nia (dismounts Dromarch by activating slot 1).
+    nia.cur_leader_type = kLeaderTypeBlade;
+    nia.cur_leader_id = 1020u;
+    p = plan_blade_cycle(nia);
+    EXPECT_TRUE(p.valid);
+    EXPECT_EQ(p.next_leader_type, kLeaderTypeDriver);
+    EXPECT_EQ(p.next_leader_id, 0u);
+    EXPECT_EQ(p.next_active_blade_idx, 1u);
+    EXPECT_TRUE(p.update_active_blade_slot);
+    EXPECT_TRUE(p.dismount_dromarch);
+
+    // Backward from Mounted Nia -> directly to on-foot Nia with dismount.
+    nia.cur_leader_type = kLeaderTypeDriver;
+    nia.cur_leader_id = 0u;
+    nia.cur_active_blade_idx = 0u;
+    nia.next = false;
+    p = plan_blade_cycle(nia);
+    EXPECT_TRUE(p.valid);
+    EXPECT_EQ(p.next_leader_type, kLeaderTypeDriver);
+    EXPECT_TRUE(p.dismount_dromarch);
+    EXPECT_EQ(p.next_active_blade_idx, 1u);
+}
+
+void test_poll_leader_chord() {
+    constexpr uint64_t kBitA = 1ull << 0;
+    constexpr uint64_t kBitB = 1ull << 1;
+    constexpr uint64_t kBitX = 1ull << 2;
+    constexpr uint64_t kBitY = 1ull << 3;
+    constexpr uint64_t kAllFace = kBitA | kBitB | kBitX | kBitY;
+
+    ChordState st{};
+
+    // Not ready: no trigger, no mask.
+    EXPECT_EQ(static_cast<int>(poll_leader_chord(st, false, true, kFaceEast, kBitA, kAllFace)),
+              static_cast<int>(CycleMode::None));
+    EXPECT_EQ(st.pad_mask, 0ull);
+
+    // Release face button, then press LB + East while ready -> NextDriver + face masked.
+    poll_leader_chord(st, true, true, 0u, 0ull, kAllFace);
+    EXPECT_EQ(static_cast<int>(poll_leader_chord(st, true, true, kFaceEast, kBitA, kAllFace)),
+              static_cast<int>(CycleMode::NextDriver));
+    EXPECT_EQ(st.pad_mask, kBitA);
+
+    // Holding East does not re-trigger, keeps mask active.
+    EXPECT_EQ(static_cast<int>(poll_leader_chord(st, true, true, kFaceEast, kBitA, kAllFace)),
+              static_cast<int>(CycleMode::None));
+    EXPECT_EQ(st.pad_mask, kBitA);
+
+    // Releasing LB while East is still held keeps East masked until East is released.
+    EXPECT_EQ(static_cast<int>(poll_leader_chord(st, true, false, kFaceEast, kBitA, kAllFace)),
+              static_cast<int>(CycleMode::None));
+    EXPECT_EQ(st.pad_mask, kBitA);
+
+    // Releasing East clears mask.
+    EXPECT_EQ(static_cast<int>(poll_leader_chord(st, true, false, 0u, 0ull, kAllFace)),
+              static_cast<int>(CycleMode::None));
+    EXPECT_EQ(st.pad_mask, 0ull);
+
+    // Check remaining 3 chord directions.
+    EXPECT_EQ(static_cast<int>(poll_leader_chord(st, true, true, kFaceWest, kBitY, kAllFace)),
+              static_cast<int>(CycleMode::PrevDriver));
+    poll_leader_chord(st, true, true, 0u, 0ull, kAllFace);
+    EXPECT_EQ(static_cast<int>(poll_leader_chord(st, true, true, kFaceSouth, kBitB, kAllFace)),
+              static_cast<int>(CycleMode::PrevBlade));
+    poll_leader_chord(st, true, true, 0u, 0ull, kAllFace);
+    EXPECT_EQ(static_cast<int>(poll_leader_chord(st, true, true, kFaceNorth, kBitX, kAllFace)),
+              static_cast<int>(CycleMode::NextBlade));
+}
+
+}  // namespace
+
+int main() {
+    test_special_hud_bijection();
+    test_select_next_alive_driver();
+    test_compute_battle_order_pairs();
+    test_rotate_party_slots();
+    test_blade_cycle_standard_driver();
+    test_blade_cycle_nia_dromarch();
+    test_poll_leader_chord();
+
+    if (g_failures != 0) {
+        std::fprintf(stderr, "party_logic tests: %d failure(s)\n", g_failures);
+        return 1;
+    }
+    std::printf("party_logic tests: all passed\n");
+    return 0;
+}

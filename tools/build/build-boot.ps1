@@ -91,6 +91,7 @@ $objOpus = Join-Path $bd 'x2_opus301.obj'
 $objAudio = Join-Path $bd 'x2_audio301.obj'
 $objNav = Join-Path $bd 'xc2_nav_overlay.obj'
 $objNavMesh = Join-Path $bd 'xc2_nav_mesh.obj'
+$objParty = Join-Path $bd 'xc2_party_switch.obj'
 $objVoiceDb = Join-Path $bd 'xc2_voice_db.obj'
 $objVoiceDir = Join-Path $bd 'xc2_voice_director.obj'
 $objVoiceRen = Join-Path $bd 'xc2_voice_renderer.obj'
@@ -144,6 +145,9 @@ if ($LASTEXITCODE -ne 0) { throw 'compile failed: xc2_nav_overlay.cpp' }
 & clang-cl.exe /nologo /std:c++20 /O2 /MT /c (Join-Path $root 'src\xc2_nav_mesh.cpp') "/Fo$objNavMesh" @defArgs `
     "/I$nxinc" "/I$rt\runtime\include" "/I$rt\runtime\games" "/I$volk" "/I$vkinc" "/I$vma" "/I$sdlinc"
 if ($LASTEXITCODE -ne 0) { throw 'compile failed: xc2_nav_mesh.cpp' }
+& clang-cl.exe /nologo /std:c++20 /O2 /MT /c (Join-Path $root 'src\xc2_party_switch.cpp') "/Fo$objParty" @defArgs `
+    "/I$nxinc" "/I$rt\runtime\include" "/I$rt\runtime\games" "/I$volk" "/I$vkinc" "/I$vma" "/I$sdlinc"
+if ($LASTEXITCODE -ne 0) { throw 'compile failed: xc2_party_switch.cpp' }
 & clang-cl.exe /nologo /std:c++20 /O2 /MT /c (Join-Path $root 'src\voice\xc2_voice_db.cpp') "/Fo$objVoiceDb" @defArgs `
     "/I$nxinc" "/I$rt\runtime\include" "/I$rt\runtime\games" "/I$volk" "/I$vkinc" "/I$vma" "/I$sdlinc"
 if ($LASTEXITCODE -ne 0) { throw 'compile failed: xc2_voice_db.cpp' }
@@ -211,7 +215,7 @@ $exe = Join-Path $bd 'xc2_boot.exe'
 # backtrace instead of printing bare offsets. Without it a dump says "xc2_boot+0x8383d" and nothing else - and the PDB of this
 # exe is 492 MB and only exists for the MSVC release build, never for this one (2026-11-22).
 $mapFile = Join-Path $bd 'xc2_boot.map'
-& clang-cl.exe /nologo /MT "/Fe:$exe" $obj $objOpus $objAudio $objNav $objNavMesh $objVoiceDb $objVoiceDir $objVoiceRen $objVoiceHooks $objVoiceOvl @iconRes `
+& clang-cl.exe /nologo /MT "/Fe:$exe" $obj $objOpus $objAudio $objNav $objNavMesh $objParty $objVoiceDb $objVoiceDir $objVoiceRen $objVoiceHooks $objVoiceOvl @iconRes `
     "$gfxDir\nxrt_gfx.lib" "$gfxDir\nxrt.lib" "$game\nxrt_game_xc2ns2_core.lib" "$game\nxrt_game_xc2ns2_data.lib" `
     $mainlib (Join-Path $libdir 'sdk.lib') `
     (Join-Path $libdir 'subsdk0.lib') (Join-Path $libdir 'rtld.lib') @extraLibs @vpxLibs @vorbisLibs @ffLibs `

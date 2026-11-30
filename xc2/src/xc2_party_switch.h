@@ -1,0 +1,20 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// On-the-fly party Driver/Blade leader switching (field + live mid-battle with Special & Blade HUD sync) for XC2 3.0.1.
+#pragma once
+
+#include <cstdint>
+
+#include "xc2_party_logic.h"
+
+namespace xc2::party {
+
+// Registers the 3.0.1 runtime hooks (GameApplet::update, TargetManager::onReset, Special HUD, Blade HUD binders).
+void arm_301(uint64_t main_base);
+
+// Queues a leader-cycle request from the input thread to execute safely on the next GameApplet::update tick.
+void request_cycle(CycleMode mode);
+
+// True while in-game state is active, unlocked, and not in a cutscene (controls LB+ABXY chord masking).
+bool is_chord_ready();
+
+}  // namespace xc2::party
