@@ -75,8 +75,34 @@ bool is_event_active() {
     return ev && read_guest(ev + 0x78ull, flags) && (flags & 2u) != 0;  // GfGameEvent::isEvent()
 }
 
+// The game's own mode mask (f_71003d0950): bit n is set while the mode byte is 1. Bits 0/1 are on during battles;
+// bit 9 is on while the party is in a Mercenary Assault.
+constexpr int kModeBitMercAssault = 9;
+
+bool game_mode_bit(int bit) {
+    if (!g_main_base) return false;
+    const uint64_t mode_obj = deref_ptr(g_main_base + 0x11a9000ull + 2968ull);
+    uint8_t active = 0;
+    uint32_t mask = 0;
+    if (!mode_obj || !read_guest(mode_obj + 0x4000ull + 224ull, active) || active != 1u) return false;
+    return read_guest(mode_obj + 0x4000ull + 200ull, mask) && (mask & (1u << bit)) != 0;
+}
+
+// The + main menu does not pause GameMain, so it is detected through its UI windows (kinds 0x5f / 0x60, which get a new
+// window id every time the menu opens). Updated once per GameApplet tick by update_game_menu_state().
+bool g_game_menu_open = false;
+
 bool is_cycle_state_ready(bool log_reason) {
     if (!g_main_base) return false;
+
+    if (game_mode_bit(kModeBitMercAssault)) {
+        if (log_reason) NXLOG_I("party", "cycle skipped: Mercenary Assault in progress");
+        return false;
+    }
+    if (g_game_menu_open) {
+        if (log_reason) NXLOG_I("party", "cycle skipped: main menu open");
+        return false;
+    }
 
     // 1. GameMain state is active and not paused/transitioning (same check as GameMain::update 0x7100399420).
     const uint64_t game_state = deref_ptr(g_main_base + 0x11a9000ull + 2944ull);
@@ -129,6 +155,38 @@ int get_battle_player_party_slot() {
     return 0;
 }
 
+// The Blade Diamond lays out a Driver's reserve Blades around the active-Blade index cached per party slot at battle
+// start (table at main+0x10710f0, entry +20 + slot*4; f_710031dcd0 reads it). A live battle switch makes the game wipe
+// all three entries to -1, so they are put back afterwards; otherwise the Diamond draws the reserves in a different
+// order than the D-pad uses.
+struct BladeUiCache {
+    int32_t idx[3] = {-1, -1, -1};
+};
+
+uint64_t blade_ui_cache_table() {
+    return g_main_base ? deref_ptr(g_main_base + 0x1071000ull + 240ull) : 0;
+}
+
+BladeUiCache read_blade_ui_cache() {
+    BladeUiCache out;
+    if (const uint64_t tbl = blade_ui_cache_table()) {
+        for (int s = 0; s < 3; ++s) read_guest(tbl + 20ull + static_cast<uint64_t>(s) * 4ull, out.idx[s]);
+    }
+    return out;
+}
+
+int restore_blade_ui_cache(const BladeUiCache& saved) {
+    const uint64_t tbl = blade_ui_cache_table();
+    if (!tbl) return 0;
+    int restored = 0;
+    for (int s = 0; s < 3; ++s) {
+        const uint64_t at = tbl + 20ull + static_cast<uint64_t>(s) * 4ull;
+        int32_t now = 0;
+        if (saved.idx[s] >= 0 && read_guest(at, now) && now < 0 && write_guest(at, saved.idx[s])) ++restored;
+    }
+    return restored;
+}
+
 bool is_blade_ui_cache_invalid(uint32_t party_slot) {
     if (!g_main_base || party_slot >= 3u) return false;
     const uint64_t tbl = deref_ptr(g_main_base + 0x1071000ull + 240ull);
@@ -154,8 +212,9 @@ void wrap_tm_on_reset(::Ctx* c) {
 }
 
 // Shared wrapper for bottom-left Blade Switch diamond virtual binders (0x3ab7b0 flag@+17, 0x3b1580 flag@+16).
-// Retargets party_slot 0 to the currently controlled Driver and falls back to live active Blade index when
-// f_710031dcd0(target_slot) was cleared to -1 (which otherwise hides/shifts secondary Blades off the diamond).
+// Retargets party_slot 0 to the currently controlled Driver. The battle switch puts the cached anchor back
+// (restore_blade_ui_cache); only when f_710031dcd0(target_slot) is still -1 does the binder fall back to the live active
+// Blade index, which would otherwise hide/shift the reserve Blades off the diamond.
 // Stock play always controls party slot 0, so with the feature off and no live switch in effect the binder runs as is.
 void wrap_blade_binder_common(::Ctx* c, nxrt::GuestFn orig, uint64_t flag_offset) {
     uint64_t obj = 0;
@@ -169,11 +228,9 @@ void wrap_blade_binder_common(::Ctx* c, nxrt::GuestFn orig, uint64_t flag_offset
         uint32_t orig_slot = 0;
         if (read_guest(obj + 8ull, orig_slot) && read_guest(obj + flag_offset, orig_flag)) {
             uint32_t target_slot = orig_slot;
-            if (orig_slot == 0u) {
-                if (ps > 0 && ps < 3) {
-                    target_slot = static_cast<uint32_t>(ps);
-                    patched_slot = write_guest(obj + 8ull, target_slot);
-                }
+            if (orig_slot == 0u && ps > 0 && ps < 3) {
+                target_slot = static_cast<uint32_t>(ps);
+                patched_slot = write_guest(obj + 8ull, target_slot);
             }
             if ((orig_flag & 1u) != 0 && is_blade_ui_cache_invalid(target_slot)) {
                 const uint8_t no_flag = static_cast<uint8_t>(orig_flag & ~1u);
@@ -188,7 +245,6 @@ void wrap_blade_binder_common(::Ctx* c, nxrt::GuestFn orig, uint64_t flag_offset
         write_guest(obj + 8ull, zero);
     }
 }
-
 void wrap_blade_hud_binder(::Ctx* c) {
     wrap_blade_binder_common(c, g_orig_blade_hud_binder, 17ull);
 }
@@ -511,6 +567,8 @@ void cycle_battle_driver(::Ctx* c, CycleMode mode, uint64_t scratch_buf) {
     if (live_tgt == ~0ull && old_ba) read_guest(old_ba + 288ull, live_tgt);
     if (live_tgt == ~0ull && btl_mgr) read_guest(btl_mgr + 24ull, live_tgt);
 
+    const BladeUiCache blade_ui = read_blade_ui_cache();
+
     uint16_t d_ord[3] = {}, b_ord[3] = {};
     compute_battle_order_pairs(next_slot, snap.active, d_ord, b_ord);
     for (int s = 0; s < snap.active; ++s) {
@@ -530,12 +588,13 @@ void cycle_battle_driver(::Ctx* c, CycleMode mode, uint64_t scratch_buf) {
     // preventing TargetManager from clearing lock-on and sheathing weapons.
     g_suppress_tm_reset_frames = 2;
     refresh_special_hud_on_switch(c, scratch_buf);
+    const int ui_restored = restore_blade_ui_cache(blade_ui);
 
-    NXLOG_I("party", "battle live switch (%s): slot %d (drv=%u, ctrl=%d) -> slot %d (drv=%u, ctrl=%d) [swap=%d clr=%d tgt=0x%llx]",
+    NXLOG_I("party", "battle live switch (%s): slot %d (drv=%u, ctrl=%d) -> slot %d (drv=%u, ctrl=%d) [swap=%d clr=%d tgt=0x%llx ui=%d]",
             mode == CycleMode::NextDriver ? "next" : "prev",
             snap.cur_slot, snap.drv_id[snap.cur_slot], xfer.ctrl_idx_old,
             next_slot, snap.drv_id[next_slot], xfer.ctrl_idx_new,
-            xfer.swapped_ctrl_comp ? 1 : 0, cleared_ba, static_cast<unsigned long long>(live_tgt));
+            xfer.swapped_ctrl_comp ? 1 : 0, cleared_ba, static_cast<unsigned long long>(live_tgt), ui_restored);
 }
 
 // ---- field Driver & Blade switch ------------------------------------------------------------------------------------
@@ -830,6 +889,37 @@ void set_arts_palette_visible(::Ctx* c, uint64_t scratch_buf, bool visible) {
     nxrt::dispatch_call(c, g_main_base + 0x7892a0ull);  // closeUiObjectHandle
 }
 
+// True when the UI window currently registered for `kind` resolves to a live window object.
+bool ui_window_alive(::Ctx* c, uint64_t scratch_buf, uint32_t kind) {
+    c->x[0] = kind;
+    nxrt::dispatch_call(c, g_main_base + 0x3e1300ull);  // getUiWindowId(kind)
+    const uint32_t win_id = static_cast<uint32_t>(c->x[0]);
+    if (win_id == 0u || win_id == ~0u) return false;
+    const uint64_t handle_buf = scratch_buf;
+    std::memset(reinterpret_cast<void*>(handle_buf), 0, 0x30);
+    c->x[0] = handle_buf;
+    c->x[1] = win_id;
+    nxrt::dispatch_call(c, g_main_base + 0x7891c0ull);  // openUiRootHandle
+    uint64_t obj_ptr = 0;
+    read_guest(handle_buf + 8ull, obj_ptr);
+    c->x[0] = handle_buf;
+    nxrt::dispatch_call(c, g_main_base + 0x7892a0ull);  // closeUiObjectHandle
+    return obj_ptr != 0;
+}
+
+void update_game_menu_state(::Ctx* c) {
+    const uint64_t scratch = request_buffer_below_sp(c);
+    if (!scratch) return;
+    const ::Ctx saved = *c;
+    c->x[31] = scratch;
+    const bool open = ui_window_alive(c, scratch, 0x5fu) || ui_window_alive(c, scratch, 0x60u);
+    *c = saved;
+    if (open != g_game_menu_open) {
+        g_game_menu_open = open;
+        NXLOG_I("party", "main menu %s: leader switching %s", open ? "open" : "closed", open ? "blocked" : "allowed");
+    }
+}
+
 void update_lb_hud(::Ctx* c, bool state_ready) {
     const bool lb = g_lb_held.load(std::memory_order_relaxed);
     const bool rb = g_rb_held.load(std::memory_order_relaxed);
@@ -925,6 +1015,7 @@ void wrap_game_applet_update(::Ctx* c) {
     g_restore_pending.store(next_restore_pending(g_was_enabled, feature_on, g_restore_pending.load(std::memory_order_relaxed)),
                             std::memory_order_relaxed);
     g_was_enabled = feature_on;
+    if (c && (feature_on || g_restore_pending.load(std::memory_order_relaxed))) update_game_menu_state(c);
     const bool ready = feature_on && is_cycle_state_ready(false);
     g_chord_ready.store(ready, std::memory_order_relaxed);
     if (!feature_on) {
