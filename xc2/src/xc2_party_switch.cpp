@@ -10,6 +10,7 @@
 #include <atomic>
 #include <cstring>
 
+#include "nxrt/config.h"
 #include "nxrt/dispatch.h"
 #include "nxrt/log.h"
 #include "nxrt/memory.h"
@@ -20,6 +21,7 @@ namespace {
 // ---- module state ---------------------------------------------------------------------------------------------------
 
 uint64_t g_main_base = 0;
+std::atomic<bool> g_enabled{false};  // [xc2] party_switch (default off); F1 toggles live via sync_enabled()
 std::atomic<int> g_cycle_req{0};
 std::atomic<bool> g_chord_ready{false};
 std::atomic<bool> g_lb_held{false};
@@ -786,13 +788,23 @@ void update_lb_hud(::Ctx* c, bool state_ready) {
 }
 
 void wrap_game_applet_update(::Ctx* c) {
-    const bool ready = is_cycle_state_ready(false);
+    // F1 writes [xc2] party_switch through config_write; pick it up each tick so the switch is live.
+    g_enabled.store(nxrt::config_get_bool("xc2", "party_switch", false), std::memory_order_relaxed);
+    const bool feature_on = g_enabled.load(std::memory_order_relaxed);
+    const bool ready = feature_on && is_cycle_state_ready(false);
     g_chord_ready.store(ready, std::memory_order_relaxed);
+    if (!feature_on) {
+        g_cycle_req.store(0, std::memory_order_relaxed);
+        g_hud_active.store(false, std::memory_order_relaxed);
+        g_lb_held.store(false, std::memory_order_relaxed);
+    }
     if (c) {
         if (g_suppress_tm_reset_frames > 0) --g_suppress_tm_reset_frames;
-        const auto mode = static_cast<CycleMode>(g_cycle_req.exchange(0, std::memory_order_acq_rel));
-        if (mode != CycleMode::None) try_cycle_leader(c, mode);
-        update_lb_hud(c, ready);
+        if (feature_on) {
+            const auto mode = static_cast<CycleMode>(g_cycle_req.exchange(0, std::memory_order_acq_rel));
+            if (mode != CycleMode::None) try_cycle_leader(c, mode);
+            update_lb_hud(c, ready);
+        }
     }
     if (g_orig_game_applet_update) g_orig_game_applet_update(c);
 }
@@ -810,22 +822,36 @@ void register_hook(uint64_t rva, nxrt::GuestFn wrapper, nxrt::GuestFn& orig_out,
 
 }  // namespace
 
+bool enabled() {
+    return g_enabled.load(std::memory_order_relaxed);
+}
+
+void sync_enabled() {
+    g_enabled.store(nxrt::config_get_bool("xc2", "party_switch", false), std::memory_order_relaxed);
+}
+
 void request_cycle(CycleMode mode) {
+    if (!enabled()) return;
     g_cycle_req.store(static_cast<int>(mode), std::memory_order_release);
 }
 
 bool is_chord_ready() {
-    return g_chord_ready.load(std::memory_order_relaxed);
+    return enabled() && g_chord_ready.load(std::memory_order_relaxed);
 }
 
 void set_pad_modifiers(bool lb_held, bool rb_held) {
+    if (!enabled()) {
+        g_lb_held.store(false, std::memory_order_relaxed);
+        g_rb_held.store(rb_held, std::memory_order_relaxed);
+        return;
+    }
     g_lb_held.store(lb_held, std::memory_order_relaxed);
     g_rb_held.store(rb_held, std::memory_order_relaxed);
 }
 
 SwitchHudPreview switch_hud_preview() {
     SwitchHudPreview out{};
-    if (!g_hud_active.load(std::memory_order_acquire)) return out;
+    if (!enabled() || !g_hud_active.load(std::memory_order_acquire)) return out;
     const uint64_t packed = g_hud_ids_packed.load(std::memory_order_relaxed);
     out.active = true;
     out.west_id = static_cast<uint16_t>(packed & 0xFFFFu);
@@ -837,6 +863,9 @@ SwitchHudPreview switch_hud_preview() {
 
 void arm_301(uint64_t main_base) {
     g_main_base = main_base;
+    sync_enabled();
+    NXLOG_I("party", "party_switch=%s ([xc2] party_switch; F1 Controls can toggle live)",
+            enabled() ? "on" : "off");
     register_hook(0x338170ull, wrap_tm_on_reset, g_orig_tm_on_reset, "TargetManager::onReset hook");
     register_hook(0x4f5570ull, wrap_special_hud_on_msg, g_orig_special_hud_on_msg, "special HUD onMessage hook");
     register_hook(0x3ab7b0ull, wrap_blade_hud_binder, g_orig_blade_hud_binder, "blade HUD binder");

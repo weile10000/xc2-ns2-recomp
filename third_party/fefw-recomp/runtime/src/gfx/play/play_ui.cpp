@@ -19,6 +19,7 @@
 #include "imgui.h"
 #include "imgui_internal.h"
 #include "nxrt/audio_sink.h"
+#include "nxrt/config.h"
 #include "nxrt/extras.h"
 #include "extras/hdr_pattern.h"
 #include "extras/temporal.h"
@@ -219,7 +220,7 @@ struct Page {
     double monitors_at = -1e9;
     std::vector<std::string> audio_devices;
     bool audio_loaded = false;
-    int active_tab = 0;   // 0 Display, 1 Graphics, 2 Audio, 3 Controls, 4 Overlay
+    int active_tab = 0;   // 0 Display, 1 Graphics, 2 Audio, 3 Controls, 4 Gameplay, 5 Overlay
 };
 
 void mark(Page& p) { p.dirty = true; }
@@ -1622,7 +1623,35 @@ void tab_controls(UiHost& host, const LiveStatus& live, Page& p, float bottom_h)
     pane_end(live);
 }
 
-// ---- Tab 4: Overlay, Hotkeys & Language ---------------------------------------------------------------------------------------------
+// ---- Tab 4: Gameplay (features that change stock behaviour; not input tuning) -------------------------------------------------------
+void tab_gameplay(const LiveStatus& live, Page& p, float bottom_h) {
+    pane_begin("tab_gameplay", bottom_h);
+
+    card_group("游戏功能 (实时生效)", "Game Features (Live)");
+    {
+        bool party = config_get_bool("xc2", "party_switch", false);
+        if (card_toggle("party_sw", "即时切换队伍领袖", "Party leader switching",
+                        "开启：按住 LB + 面按钮（键盘绑定在「控制」页）在大地图与战斗中切换御刃者 / 异刃，并短暂屏蔽被占用的面按钮。"
+                        "关闭：完全恢复原版输入，避免与使用 LB+A（South）的金手指（如月球跳）冲突。写入 [xc2] party_switch，实时生效。",
+                        "On: hold LB + face buttons (keyboard binds are on the Controls tab) to cycle Drivers / Blades "
+                        "in the field and in battle; those face buttons are masked while LB is held. Off: stock input only, "
+                        "so cheats that use LB+South (e.g. moonjump) are not intercepted. Writes [xc2] party_switch; applies live.",
+                        &party, false, true)) {
+            std::string err;
+            if (!config_write("xc2", "party_switch", party ? "true" : "false", &err)) {
+                set_notice(p, tr("无法写入 party_switch：", "Could not save party_switch: ") + err, true);
+            } else {
+                set_notice(p, party ? tr("即时切队已开启", "Party leader switching on")
+                                    : tr("即时切队已关闭（原版输入）", "Party leader switching off (stock input)"),
+                           false);
+            }
+        }
+    }
+
+    pane_end(live);
+}
+
+// ---- Tab 5: Overlay, Hotkeys & Language ---------------------------------------------------------------------------------------------
 void tab_overlay(UiHost& host, const LiveStatus& live, Page& p, float bottom_h) {
     const FpsSettings fps = host.settings().fps;
 
@@ -1722,6 +1751,7 @@ void draw_category_tabs(Page& p) {
         {"画质", "Graphics"},
         {"音频", "Audio"},
         {"控制", "Controls"},
+        {"玩法", "Gameplay"},
         {"界面与快捷键", "Overlay"},
     };
     constexpr int kTabCount = static_cast<int>(sizeof kTabs / sizeof kTabs[0]);
@@ -1803,6 +1833,7 @@ void draw_settings_page(UiHost& host) {
         case 1: tab_graphics(live, p, bottom_h); break;
         case 2: tab_audio(live, p, bottom_h); break;
         case 3: tab_controls(host, live, p, bottom_h); break;
+        case 4: tab_gameplay(live, p, bottom_h); break;
         default: tab_overlay(host, live, p, bottom_h); break;
     }
 

@@ -573,7 +573,9 @@ void LiveInput::live(nxrt::hid::InputSnapshot &out) {
             f8_was_down = f8;
         }
         // Rebindable keyboard party-leader cycling (F1 menu: SetA1..SetA4, defaults [ ] ; ').
+        // Gated by [xc2] party_switch (F1 Controls toggle) so moonjump-style LB+South cheats are not stolen.
         {
+            xc2::party::sync_enabled();
             static bool party_act_init = false;
             static uint64_t party_act_prev[4] = {};
             static constexpr nxrt::play::Act kPartyActs[4] = {
@@ -584,9 +586,10 @@ void LiveInput::live(nxrt::hid::InputSnapshot &out) {
                 xc2::party::CycleMode::PrevDriver, xc2::party::CycleMode::NextDriver,
                 xc2::party::CycleMode::PrevBlade,  xc2::party::CycleMode::NextBlade,
             };
+            const bool party_on = xc2::party::enabled();
             for (int i = 0; i < 4; ++i) {
                 const uint64_t cur = nxrt::play::act_activations(static_cast<int>(kPartyActs[i]));
-                if (party_act_init && !menu_blocked && cur != party_act_prev[i]) {
+                if (party_on && party_act_init && !menu_blocked && cur != party_act_prev[i]) {
                     xc2::party::request_cycle(kPartyModes[i]);
                     NXLOG_I("party", "keyboard binding: cycle mode %d requested", static_cast<int>(kPartyModes[i]));
                 }
@@ -862,13 +865,16 @@ void LiveInput::live(nxrt::hid::InputSnapshot &out) {
     //   LB + South (Xbox A / Switch B) = previous Blade (field only)
     //   LB + North (Xbox Y / Switch X) = next Blade (field only)
     // While LB is held in-game (not in menus), face buttons are suppressed from reaching the game until released.
+    // Off when [xc2] party_switch = false so LB+South reaches the game (e.g. moonjump cheats).
     static xc2::party::ChordState leader_chord;
     {
+        xc2::party::sync_enabled();
         const uint64_t all_face = btn(kBtnA) | btn(kBtnB) | btn(kBtnX) | btn(kBtnY);
         const bool lb_held = (pb & btn(kBtnL)) != 0;
         const bool rb_held = (pb & btn(kBtnR)) != 0;
-        xc2::party::set_pad_modifiers(lb_held && !menu_blocked, rb_held);
-        const bool ready = !menu_blocked && xc2::party::is_chord_ready();
+        const bool party_on = xc2::party::enabled();
+        xc2::party::set_pad_modifiers(party_on && lb_held && !menu_blocked, rb_held);
+        const bool ready = party_on && !menu_blocked && xc2::party::is_chord_ready();
         const xc2::party::CycleMode trig =
             xc2::party::poll_leader_chord(leader_chord, ready, lb_held, phys_face, pb, all_face);
         if (trig != xc2::party::CycleMode::None) {

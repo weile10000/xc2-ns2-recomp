@@ -11,10 +11,15 @@ namespace xc2::party {
 // Registers the 3.0.1 runtime hooks (GameApplet::update, TargetManager::onReset, Special HUD, Blade HUD binders).
 void arm_301(uint64_t main_base);
 
+// Live master switch for the whole feature ([xc2] party_switch, default off). On enables LB+face chords,
+// keyboard cycles, and the diamond HUD; off keeps stock input so cheats that use those buttons are not masked.
+bool enabled();
+void sync_enabled();  // re-read [xc2] party_switch (F1 writes it live)
+
 // Queues a leader-cycle request from the input thread to execute safely on the next GameApplet::update tick.
 void request_cycle(CycleMode mode);
 
-// True while in-game state is active, unlocked, and not in a cutscene (controls LB+ABXY chord masking).
+// True while the feature is on, in-game state is active, unlocked, and not in a cutscene (controls LB+ABXY chord masking).
 bool is_chord_ready();
 
 // Publishes live LB/RB shoulder button state from the input thread for the battle LB-hold palette UI.
