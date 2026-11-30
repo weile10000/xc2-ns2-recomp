@@ -2,13 +2,21 @@
 // Small services of the title's Service Access Control list (S3c): csrng, ldr:ro, mm:u, hwopus, aoc:u, caps:u, mii:u, irs,
 // nfc:user, nfp:user, ectx:aw, banana, htc, htcs. Request bytes and expected results are written out from Switchbrew (command tables
 // and the Error_codes page), not read from the implementation.
+#include <algorithm>
+#include <array>
+#include <chrono>
+#include <condition_variable>
 #include <filesystem>
+#include <mutex>
+#include <span>
+#include <thread>
 #include <vector>
 #include <windows.h>
 
 #include "svc_test_util.h"
 
 #include "nxrt/config.h"
+#include "../src/services/amiibo.h"
 
 NXTEST_GROUP(svc_misc)
 
@@ -281,6 +289,145 @@ NXTEST(misc_nfp_user_no_device) {
     // StartDetection (cmd 3): device handle (8 bytes). No device: an error result (its value is ScarletNX's, not checked here).
     nxsvc::Reply det = u.call(3, nxsvc::Args().u64(0));
     CHECK(det.result != 0u);
+}
+
+namespace {
+
+namespace amiibo = services::amiibo;
+using namespace std::chrono_literals;
+
+struct NfpClient {
+    std::shared_ptr<ipc::Service> service;
+    uint64_t handle = 0;
+    ipc::Response reply;
+
+    uint32_t call(uint32_t command, std::span<uint8_t> output = {}, uint32_t target = 0) {
+        const std::array<uint64_t, 2> args{handle, static_cast<uint64_t>(target) << 32};
+        ipc::Request request{};
+        request.cmd = command;
+        request.in = reinterpret_cast<const uint8_t*>(args.data());
+        request.in_size = sizeof(args);
+        if (!output.empty()) request.b.push_back({reinterpret_cast<uint64_t>(output.data()), output.size()});
+        reply = {};
+        return service->handle(request, reply);
+    }
+
+    uint32_t value() const {
+        uint32_t result = UINT32_MAX;
+        if (reply.out.size() >= sizeof(result)) std::memcpy(&result, reply.out.data(), sizeof(result));
+        return result;
+    }
+
+    uint32_t list() {
+        std::array<uint8_t, 8> buffer{};
+        if (call(2, buffer) != 0) return UINT32_MAX;
+        std::memcpy(&handle, buffer.data(), sizeof(handle));
+        return value();
+    }
+
+    std::shared_ptr<kernel::KEvent> event(uint32_t command) {
+        if (call(command) != 0 || reply.out_copy.size() != 1) return {};
+        auto event = kernel::handle_as<kernel::KEvent>(reply.out_copy.front());
+        kernel::handle_close(reply.out_copy.front());
+        return event;
+    }
+
+    bool wait_for_state(uint32_t state) {
+        const auto deadline = std::chrono::steady_clock::now() + 2s;
+        do {
+            if (call(20) == 0 && value() == state) return true;
+            std::this_thread::sleep_for(1ms);
+        } while (std::chrono::steady_clock::now() < deadline);
+        return false;
+    }
+};
+
+} // namespace
+
+NXTEST(misc_nfp_cached_no_controller) {
+    int probes = 0;
+    NfpClient nfp{amiibo::make_nfp_user([&] {
+        ++probes;
+        return std::wstring{};
+    }, [](const std::wstring&, std::stop_token) -> std::optional<amiibo::Tag> { return {}; })};
+
+    CHECK_EQ(nfp.list(), 0u);
+    CHECK_EQ(probes, 0);
+    REQUIRE(nfp.call(0) == 0);
+    CHECK_EQ(nfp.list(), 0u);
+    CHECK_EQ(nfp.list(), 0u);
+    CHECK_EQ(probes, 1);
+}
+
+NXTEST(misc_nfp_scan_mount_unmount) {
+    nxsvc::Env env;
+    constexpr uint32_t kWrongDeviceState = (73u << 9) | 115u;
+    constexpr std::array<uint8_t, 7> uid{1, 2, 3, 4, 5, 6, 7};
+    constexpr std::array<uint8_t, 7> raw_model{0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77};
+    amiibo::Tag tag{};
+    std::copy_n(uid.begin(), 3, tag.begin());
+    std::copy_n(uid.begin() + 3, 4, tag.begin() + 4);
+    std::copy(raw_model.begin(), raw_model.end(), tag.begin() + 0x54);
+
+    std::mutex mutex;
+    std::condition_variable_any gate;
+    bool read_ready = false;
+    int probes = 0;
+    NfpClient nfp{amiibo::make_nfp_user([&] {
+        ++probes;
+        return std::wstring(L"test controller");
+    }, [&](const std::wstring& path, std::stop_token stop) -> std::optional<amiibo::Tag> {
+        std::unique_lock lock(mutex);
+        if (path != L"test controller" || !gate.wait(lock, stop, [&] { return read_ready; })) return {};
+        return tag;
+    })};
+
+    REQUIRE(nfp.call(0) == 0);
+    REQUIRE(nfp.list() == 1);
+    REQUIRE(nfp.handle != 0);
+    const auto activate = nfp.event(17);
+    const auto deactivate = nfp.event(18);
+    REQUIRE(activate && deactivate);
+    REQUIRE(nfp.call(3) == 0);
+    CHECK_EQ(probes, 1);
+    CHECK(nfp.wait_for_state(1));
+    CHECK(!activate->signaled());
+    CHECK_EQ(nfp.call(5, {}, 1), kWrongDeviceState);
+    // Stop a pending scan, then start again with the same device.
+    REQUIRE(nfp.call(4) == 0);
+    CHECK(nfp.wait_for_state(0));
+    CHECK(!activate->signaled());
+    REQUIRE(nfp.call(3) == 0);
+    {
+        std::lock_guard lock(mutex);
+        read_ready = true;
+    }
+    gate.notify_all();
+    REQUIRE(nfp.wait_for_state(2));
+    CHECK(activate->signaled());
+
+    std::array<uint8_t, 0x58> tag_info{};
+    REQUIRE(nfp.call(13, tag_info) == 0);
+    CHECK(std::equal(uid.begin(), uid.end(), tag_info.begin()));
+    CHECK_EQ(tag_info[0xa], 7u);
+    CHECK_EQ(tag_info[0x20], 1u);
+    CHECK_EQ(tag_info[0x24], 2u);
+    CHECK_EQ(nfp.call(5, {}, 2), kWrongDeviceState);
+    REQUIRE(nfp.call(5, {}, 1) == 0);
+    CHECK(nfp.wait_for_state(4));
+    std::array<uint8_t, 0x40> model_info{};
+    REQUIRE(nfp.call(16, model_info) == 0);
+    constexpr std::array<uint8_t, 7> expected_model{0x11, 0x22, 0x33, 0x44, 0x66, 0x55, 0x77};
+    CHECK(std::equal(expected_model.begin(), expected_model.end(), model_info.begin()));
+    REQUIRE(nfp.call(6) == 0);
+    CHECK(nfp.wait_for_state(2));
+    REQUIRE(nfp.call(4) == 0);
+    CHECK(deactivate->signaled());
+    CHECK(!activate->signaled());
+    REQUIRE(nfp.call(1) == 0);
+    CHECK(!deactivate->signaled());
+    REQUIRE(nfp.call(19) == 0);
+    CHECK_EQ(nfp.value(), 0u);
 }
 
 NXTEST(misc_ectx_accepts_context) {

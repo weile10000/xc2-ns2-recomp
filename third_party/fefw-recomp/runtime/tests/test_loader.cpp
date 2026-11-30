@@ -163,7 +163,8 @@ NXTEST(call_through_got_runs_host_code) {
     reg(&c, 1) = 2;
     dispatch_call(&c, peek64(m->base() + kGotAdd));       // the PLT slot the lifted code would call through
     CHECK_EQ(reg(&c, 0), 42u);
-    CHECK_EQ(hle_calls(hle_address("hle_add")), 1u);
+    // No counter check for a plain handler: the hot path dispatches from a flat table and does not count, on purpose
+    // (see hle_calls in dispatch.h). The stub below is the path that reports, and that one is checked.
     reg(&c, 0) = 99;
     dispatch_call(&c, peek64(m->base() + kGotMul));       // logging stub: returns 0 and counts
     CHECK_EQ(reg(&c, 0), 0u);

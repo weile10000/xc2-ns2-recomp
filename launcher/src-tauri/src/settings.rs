@@ -144,10 +144,10 @@ pub fn play_paths_ok(dir: &Path, p: &Paths) -> bool {
 /// The shipped language tables (`locales\*.ini`), from the package next to the launcher or from the checkout.
 fn locale_sources(p: &Paths) -> Vec<PathBuf> {
     let mut out = Vec::new();
-    if let Some(tools) = &p.package {
-        if let Some(root) = tools.parent() {
-            out.push(root.join("locales"));
-        }
+    if p.package.is_some() {
+        // locales/ stays in the install root next to the launcher (#92 phase 2); tools/ is <install>/app/tools now, so
+        // tools.parent() no longer names the root - the launcher's own folder does
+        out.push(crate::exe_dir().join("locales"));
     }
     out.push(p.repo.join("locales"));
     out
@@ -242,6 +242,7 @@ mod tests {
     fn paths_with(repo: &Path, game: &Path) -> Paths {
         Paths {
             repo: repo.to_path_buf(),
+            app: repo.to_path_buf(),
             exefs: repo.join("exefs"),
             romfs: repo.join("romfs"),
             dlc: None,

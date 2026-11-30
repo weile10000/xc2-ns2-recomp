@@ -494,7 +494,14 @@ struct Renderer::Impl {
         }
         if (ext.width == 0 || ext.height == 0) { extent = {0, 0}; return false; }
 
-        uint32_t images = std::max(caps.minImageCount + (active == PresentMode::Mailbox ? 1u : 0u), desc.frames_in_flight + 1);
+        // One spare image past the minimum is what keeps a composited borderless window from blocking the render thread
+    // inside the driver: with exactly minImageCount and frames_in_flight 1, the desktop compositor holding a buffer
+    // left vkQueueSubmit2 waiting in nvoglv64/win32u until the freeze watchdog fired (issue #128: 1440p borderless on
+    // a 4070 Ti; 1080p squeaked past it). [gfx] swapchain_images asks for a fixed number instead - 2 restores the old
+    // behaviour if the spare image turns out to cost latency on someone's setup.
+    const int want_images = static_cast<int>(nxrt::config_get_int("gfx", "swapchain_images", 0));
+    uint32_t images = std::max(caps.minImageCount + (active == PresentMode::Mailbox ? 1u : 0u) + 1u, desc.frames_in_flight + 1u);
+    if (want_images > 0) images = std::max(static_cast<uint32_t>(want_images), caps.minImageCount);
         if (caps.maxImageCount) images = std::min(images, caps.maxImageCount);
 
         VkSwapchainKHR old = swapchain;

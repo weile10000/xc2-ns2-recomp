@@ -99,6 +99,18 @@ if (Test-Path $conf) {
 Copy-Item $exe $Out -Force
 Say ("launcher      {0:N1} MB" -f ((Get-Item $exe).Length / 1MB))
 
+# The payload version, one line at the package root (#92 phase 2). The launcher compares it with the marker inside
+# app/ at startup, so a package a player unpacks by hand over an existing install replaces app/ instead of being
+# silently ignored - the install then runs the new build rather than the old one with no way to tell.
+$payloadVersion = if ($want) { [string]$want } elseif ($have) { [string]$have } else { '' }
+# A package without a usable version would be ignored by a hand-unpacking player (the launcher cannot tell it is
+# newer), which is the exact silent failure the marker exists to remove - so refuse to build one.
+if (-not $payloadVersion -or $payloadVersion -eq 'unknown') {
+    throw 'cannot tell the package version (tauri.conf.json has no version and the launcher reports none): PAYLOAD-VERSION is what decides whether a hand-unpacked package replaces app/'
+}
+Set-Content -LiteralPath (Join-Path $Out 'PAYLOAD-VERSION') -Value $payloadVersion -Encoding ascii
+Say ("version       {0} (PAYLOAD-VERSION)" -f $payloadVersion)
+
 # --- 2. the runtime, as a DLL and the import library to link against ---------------------------------------------
 $dll = Join-Path $root 'xc2\build\release\dll\xc2_rt.dll'
 $lib = Join-Path $root 'xc2\build\release\dll\xc2_rt.lib'

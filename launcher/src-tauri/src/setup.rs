@@ -55,8 +55,12 @@ fn step_title(id: &str) -> &'static str {
 /// Every path the setup and Play use, derived from the checkout (or the release package), the dump and the run folder.
 #[derive(Clone)]
 pub struct Paths {
-    /// the checkout; in the release package, the install folder
+    /// the payload root: the checkout, or <install>/app in a package install (the folder holding tools/python, runtime/,
+    /// engine/, xc2/ and third_party/). Holds the same value as `app`.
     pub repo: PathBuf,
+    /// the payload root again, under the name the package layout uses (#92 phase 2). `game_dir` is always the install
+    /// root, which is where xc2_boot.exe, its DLLs, fonts/, upscalers/, shader_cache/, save/ and build/ stay.
+    pub app: PathBuf,
     pub exefs: PathBuf,
     pub romfs: PathBuf,
     /// the dump's dlc/ folder (add-on content the player dumped), when it holds any
@@ -406,13 +410,16 @@ fn run_manifest_check(py: &Path, engine: &Path, repo: &Path, game_dir: &Path, se
 
 /// Read-only package manifest check for `update::rebuild_needed`. Returns `None` when the package tools are absent.
 pub fn check_package_manifest_readonly(install: &Path, game_dir: &Path) -> Option<ManifestGate> {
-    let tools = install.join("tools");
+    // the payload lives in <install>/app once the install has been migrated; --repo must name that folder, or the engine
+    // reads a checkout instead of the package (#92 phase 2)
+    let app = crate::payload_root(install);
+    let tools = app.join("tools");
     let py = package_python(&tools);
-    let engine = engine_script_for_repo(install);
+    let engine = engine_script_for_repo(&app);
     if !py.is_file() || !engine.is_file() {
         return None;
     }
-    run_manifest_check(&py, &engine, install, game_dir, false)
+    run_manifest_check(&py, &engine, &app, game_dir, false)
 }
 
 /// Package manifest gate: checks whether an already-built package install matches the current package's lift, link
@@ -1011,9 +1018,16 @@ fn shader_steps(r: &Runner, p: &Paths, jobs: usize, cwd: &Path) -> Result<bool, 
     Ok(true)
 }
 
+/// `repo` is the payload root: <install>/app in a migrated package, the install root in one from before #92 phase 2, the
+/// checkout in a checkout. The engine is in <payload>/engine/ for a package and in tools/setup/ in a checkout.
 fn engine_script(repo: &Path) -> PathBuf {
+    let in_payload = repo.join("engine").join("xc2_setup.py");
+    if in_payload.is_file() {
+        return in_payload;
+    }
     if let Ok(exe) = std::env::current_exe() {
         if let Some(dir) = exe.parent() {
+            // an install that still has its payload at the root: the engine sits next to the launcher
             let p = dir.join("engine").join("xc2_setup.py");
             if p.is_file() {
                 return p;
@@ -1152,7 +1166,8 @@ fn run_steps_legacy(r: &Runner, p: &Paths, jobs: usize) -> Result<bool, String> 
 
 /// Runs the whole setup on this thread. Returns the final progress (done, cancelled or error).
 pub fn run(shared: &Arc<Shared>, p: &Paths, jobs: usize, emit: &(dyn Fn(Progress) + Sync), emit_log: &(dyn Fn(Vec<String>) + Sync)) -> Progress {
-    let _ = fs::create_dir_all(p.repo.join("work"));
+    // work/ is a player folder in the install root: in a package p.repo is <install>/app, and this used to create app/work
+    let _ = fs::create_dir_all(p.game_dir.join("work"));
     let file = fs::OpenOptions::new().create(true).append(true).open(p.log()).ok();
     let r = Runner { shared, emit, emit_log, log_file: Mutex::new(file), log_path: p.log() };
     r.log(vec![format!("--- setup: dump exefs {}, romfs {}", crate::dump::fwd(&p.exefs), crate::dump::fwd(&p.romfs))]);
@@ -1206,6 +1221,7 @@ mod tests {
         .unwrap();
         let p = Paths {
             repo: root.clone(),
+            app: root.clone(),
             exefs: root.join("exefs"),
             romfs: root.join("romfs"),
             dlc: None,
@@ -1236,6 +1252,7 @@ mod tests {
         // No tools/python/python.exe -> run_manifest_check returns None (simulates transient check failure).
         let p = Paths {
             repo: root.clone(),
+            app: root.clone(),
             exefs: root.join("exefs"),
             romfs: root.join("romfs"),
             dlc: None,

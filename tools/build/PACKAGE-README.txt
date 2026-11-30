@@ -19,22 +19,46 @@ Start here
 
 What is in here
 ---------------
+The first time you run the launcher it moves the program files it came with into
+app/ and leaves everything else where it is. That is the layout from then on:
+program files in app/, your own files at the root.
+
+  app/tools/python            Python with the lifter inside (nothing to install)
+  app/tools/build/zig         the cross compiler that builds the game
+  app/tools/spirv_harness     translates the game's shaders (self-contained)
+  app/tools/spirv-val         validates every translated shader
+  app/tools/shader-cache      archive scan and cache builder
+  app/tools/report.py         packs the log and the settings into a report zip
+  app/runtime/                the recompiler runtime (NVN/NVN2 -> Vulkan)
+  app/engine/                 the setup engine (xc2_setup.py) and the shader chain
+  app/xc2/                    the module lists and the stub sources the lift reads
+  app/third_party/            the recompiler's headers
+
   xc2-launcher.exe            the launcher: game files, set up, play, settings
   xc2_boot.exe                built by Set up (the recompiled game)
-  runtime/xc2_rt.dll          the recompiler runtime (NVN/NVN2 -> Vulkan)
-  engine/                     the setup engine (xc2_setup.py) and the shader chain
-  tools/python                Python with the lifter inside (nothing to install)
-  tools/build/zig             the cross compiler that builds the game
-  tools/spirv_harness         translates the game's shaders (self-contained)
-  tools/spirv-val             validates every translated shader
-  tools/shader-cache          archive scan and cache builder
+  fonts/                      the face the launcher and the overlay draw with
   licenses/                   our licence and every third-party one, per tool
+
+An update replaces app/ as a whole, and swaps the launcher, README.txt,
+RELEASE-NOTES.md, fonts/ and licenses/ one file at a time. Nothing else is
+written, moved or deleted: your save, your mods, your shader cache and your dump
+stay exactly where they are. That is what app/ is for: an upgrade cannot cost you
+a save.
+
+Update through the launcher. If you unpack a newer zip on top of this folder
+instead, the launcher notices it on the next start - it compares the package's
+PAYLOAD-VERSION with the marker inside app/ - and replaces app/ with the new
+files. Unpacking the same version again just clears the leftover copy away.
+
+xc2_rt.dll and the five FFmpeg DLLs also sit at the root, beside xc2_boot.exe:
+Windows loads them from the game's own folder, so Set up copies them out of
+app/runtime. Leave them there.
 
 What is new in 0.1.4
 --------------------
-  The film decoders run on the GPU: FFmpeg + D3D11VA ships in runtime/ and the 4K
-  AV1 openings play at 30 fps where the CPU managed 8-17. A GPU without a hardware
-  AV1 decoder falls back to the CPU decoders by itself.
+  The film decoders run on the GPU: FFmpeg + D3D11VA ships in app/runtime/ and the
+  4K AV1 openings play at 30 fps where the CPU managed 8-17. A GPU without a
+  hardware AV1 decoder falls back to the CPU decoders by itself.
 
   HDR is off by default: the film overlay has no HDR10 encode yet, so cutscenes
   came out green on an HDR display. Settings -> Video turns it back on.
@@ -60,16 +84,29 @@ If something goes wrong
 -----------------------
 Run this and attach the zip it prints to the issue:
 
-  tools\python\python.exe tools\report.py
+  app\tools\python\python.exe app\tools\report.py
 
 It starts the game once with the diagnostics on, then packs the log, the
 validation output and your settings into work\reports\report-<stamp>.zip.
-No PowerShell 7, no .NET: the Python in this folder runs it.
+No PowerShell 7, no .NET: the Python in app\tools\python runs it.
 
-Saves, logs, cache
-------------------
+Your own files
+--------------
+An update never reads, moves or deletes anything in this list.
+
   save/                       your save data
   shader_cache/               translated shaders (rebuilt from your dump)
+  build/                      what Set up generates: the lift, the objects, the
+                              patched exefs, the install manifest
+  mods/                       mods, in the emulator layout
+  game/                       your dump, where you pointed the launcher
+  exefs/ romfs/               the links Set up makes to it
+  work/                       scratch: reports, prefill logs
   work/logs/                  play logs, one per session
+  setup/                      the setup's own state and logs
+  nxrt.ini controls.ini       the runtime settings and your pad mapping
   nxrt.log                    the runtime log of the last session
   setup.log                   the log of the last Set up
+
+Every path here is relative to this folder, so the whole thing can be moved or
+renamed and the game still finds its saves.

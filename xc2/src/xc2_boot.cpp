@@ -61,6 +61,7 @@
 #include "xc2_nav_overlay.h"
 #include "xc2_party_overlay.h"
 #include "xc2_party_switch.h"
+#include "xc2_prompts.h"
 #include "voice/xc2_voice_overlay.h"
 
 #include "play_types.h"
@@ -341,7 +342,11 @@ static ModuleTable module_table() { return ModuleTable{kModules, int(sizeof(kMod
     std::fputc('\n', stderr);
     va_end(ap);
     nxrt::log_flush();
-    std::exit(2);
+    // A start-up failure must not run teardown. By the time die() is reachable the NVN back end is up and the shader
+    // preload has six threads running, and their static destructors abort() inside std::exit - so the process died with
+    // 0xC0000409 instead of 2 and the line above was the only clue (issue #122: setup reported "prefill crashed
+    // (0xC0000409)" and the real reason, "module file not found: <exefs>\\rtld", sat on a stderr the setup discarded).
+    std::_Exit(2);
 }
 
 bool file_exists(const std::string &p) {
@@ -677,9 +682,18 @@ void LiveInput::live(nxrt::hid::InputSnapshot &out) {
         // (and similar software) installs an "XBOX Synthetic Gamepad" that enumerates BEFORE the real pad and answers
         // every poll with zeros - taking list[0] then reads as "the controller is dead" while it is perfectly fine
         // (HANDOVER 40.43). Merging also survives SDL handing a re-attached pad a new instance id.
+        static int last_active_kind = -1;
+        static bool prev_south = false, prev_east = false;
+        static bool south_swap_latch = false, east_swap_latch = false;
+        bool any_south = false, any_east = false;
+        int fallback_kind = -1;
+        bool last_present = false;
         for (size_t i = 0; i < n; ++i) {
             nxrt::platform::GamepadRaw raw;
             if (!nxrt::platform::gamepad_poll(list[i].id, &raw)) continue;
+            const int cur_kind = static_cast<int>(list[i].kind);
+            if (cur_kind == last_active_kind) last_present = true;
+            if (fallback_kind < 0 || (fallback_kind == 0 && cur_kind > 0)) fallback_kind = cur_kind;
             // SDL's gamepad mapping can report axes but no buttons at all (a synthetic pad, or a device it has no mapping for):
             // then the unmapped mask is the only thing left, so fall back to it (HANDOVER 86.11). The bit positions differ:
             // SDL's gamepad order has BACK 4 / START 6 / LB 9 / RB 10 / L3 7 / R3 8, a device's own order is the HID one
@@ -688,24 +702,30 @@ void LiveInput::live(nxrt::hid::InputSnapshot &out) {
             const bool raw_mode = (m == 0 && raw.raw_buttons != 0);
             raw_buttons |= raw_mode ? raw.raw_buttons : m;
             raw_unmapped |= raw.raw_buttons;
+            const bool pad_active = (m != 0 || raw.raw_buttons != 0 ||
+                                     std::abs(raw.axes[0]) > 6000 || std::abs(raw.axes[1]) > 6000 ||
+                                     std::abs(raw.axes[2]) > 6000 || std::abs(raw.axes[3]) > 6000 ||
+                                     raw.axes[4] > 8000 || raw.axes[5] > 8000);
+            if (pad_active) { last_active_kind = cur_kind; last_present = true; }
             auto has = [&](int bit) { return (m >> bit) & 1u; };
             auto hasr = [&](int bit) { return (raw.raw_buttons >> bit) & 1u; };
+            // Context-aware face mapping synchronized with xc2::prompts:
+            // - Outside battle on Xbox/PlayStation: South=Confirm(A), East=Cancel(B), North=X, West=Y.
+            // - In battle (and always on Switch): positional diamond (East=A/Special, South=B/Bottom Art/QTE, North=X, West=Y).
+            // - Legacy [pad] label_abxy = 1 fallback: preserved whenever prompts::tick() is inactive (e.g. headless)
+            //   or [prompts] style = switch is explicitly combined with label_abxy = 1, so existing configs never silently lose A=A.
+            // Per-button rising-edge latch prevents accidental misfire while holding South/East across battle entry/exit.
+            const bool legacy_label_fallback =
+                pcfg.label_abxy && (!xc2::prompts::is_active() || pcfg.prompt_style == 0);
             auto map_face = [&](bool south, bool east, bool west, bool north) {
                 if (south) phys_face |= 0x1u;
                 if (east)  phys_face |= 0x2u;
                 if (west)  phys_face |= 0x4u;
                 if (north) phys_face |= 0x8u;
-                if (pcfg.label_abxy) {
-                    if (south) pb |= btn(kBtnA);
-                    if (east)  pb |= btn(kBtnB);
-                    if (west)  pb |= btn(kBtnX);
-                    if (north) pb |= btn(kBtnY);
-                } else {
-                    if (east)  pb |= btn(kBtnA);
-                    if (south) pb |= btn(kBtnB);
-                    if (north) pb |= btn(kBtnX);
-                    if (west)  pb |= btn(kBtnY);
-                }
+                if (south) any_south = true;
+                if (east)  any_east = true;
+                if (west)  pb |= btn(legacy_label_fallback ? kBtnX : kBtnY);
+                if (north) pb |= btn(legacy_label_fallback ? kBtnY : kBtnX);
             };
             if (raw_mode) {
                 map_face(hasr(0), hasr(1), hasr(2), hasr(3));
@@ -740,6 +760,21 @@ void LiveInput::live(nxrt::hid::InputSnapshot &out) {
             if (raw.axes[2] * raw.axes[2] > prx * prx) prx = raw.axes[2];
             { const int v = -raw.axes[3]; if (v * v > pry * pry) pry = v; }
         }
+        const bool legacy_label_fallback =
+            pcfg.label_abxy && (!xc2::prompts::is_active() || pcfg.prompt_style == 0);
+        const bool want_swap_ab = xc2::prompts::swap_confirm_active() || legacy_label_fallback;
+        if (any_south) {
+            if (!prev_south) south_swap_latch = want_swap_ab;
+            pb |= btn(south_swap_latch ? kBtnA : kBtnB);
+        }
+        if (any_east) {
+            if (!prev_east) east_swap_latch = want_swap_ab;
+            pb |= btn(east_swap_latch ? kBtnB : kBtnA);
+        }
+        prev_south = any_south;
+        prev_east = any_east;
+        if (!last_present) last_active_kind = -1;
+        xc2::prompts::note_pad_kind(last_active_kind >= 0 ? last_active_kind : fallback_kind);
         // What the pad reports, before anything is applied: the F1 calibration shows it and stores the rest position.
         nxrt::play::publish_raw_left_stick(static_cast<float>(px) / 32767.0f, static_cast<float>(py) / 32767.0f);
         // A worn stick rests off zero, and a radial dead zone cannot fix that: it removes the small signal but the axis
@@ -2779,6 +2814,11 @@ static bool run_shader_prepare(bool interactive, bool force, const std::string& 
 }
 
 #ifdef XC2_RT_DLL
+// The exe half (xc2_stub.cpp) carries the lifted game code and this DLL carries the runtime, so a pair from two builds
+// crashes inside the guest with a break and no explanation (issue #71: a v0.2.7-10-g8105737-dirty exe beside a newer
+// xc2_rt.dll). Both are compiled with the same XC2_BUILD_STAMP, so the stub can compare them exactly and refuse.
+extern "C" __declspec(dllexport) const char* xc2_rt_build_stamp() { return XC2_BUILD_STAMP; }
+
 extern "C" __declspec(dllexport) int xc2_rt_main(int argc, char **argv) {
 #else
 int main(int argc, char **argv) {
@@ -2967,11 +3007,13 @@ int main(int argc, char **argv) {
         nxrt::play::start(po);
         if (!headless) {
             xc2::nav::init(kMainBase);
+            xc2::prompts::set_main_base(kMainBase);
             xc2::voice::init(kMainBase);
             nxrt::play::set_hud_callback([](const nxrt::gfx::HudCanvas& c) {
                 xc2::nav::draw(c);
                 xc2::voice::draw(c);
                 xc2::party::draw_overlay(c);
+                xc2::prompts::tick();
             });
             nxrt::play::set_picker(xc2::nav::make_picker_callbacks());
         }
@@ -3537,6 +3579,7 @@ int main(int argc, char **argv) {
     NXLOG_I("boot", "entering guest at 0x%llx (x1 = main thread handle 0x%x)", static_cast<unsigned long long>(entry), h);    nxrt::dispatch_call(ctx, entry);
     NXLOG_I("boot", "the entry function returned (x0 = 0x%llx)", static_cast<unsigned long long>(ctx->x[0]));
     nxrt::kernel::main_thread_release();
+    xc2::prompts::shutdown();
     nxrt::shutdown();
     return static_cast<int>(ctx->x[0] & 0xff);
 }

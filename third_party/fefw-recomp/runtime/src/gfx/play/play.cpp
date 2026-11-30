@@ -277,6 +277,7 @@ struct G {
 
     // external input source bridge (xc2_boot's LiveInput): lock-free pad config & pad state -> F1 menu/monitor
     std::atomic<bool> pad_cfg_label_abxy{false};
+    std::atomic<int> pad_cfg_prompt_style{static_cast<int>(PromptStyle::Auto)};
     std::atomic<float> pad_cfg_ls_dz{0.10f};
     std::atomic<float> pad_cfg_rs_dz{0.10f};
     std::atomic<float> pad_cfg_stick_max{1.0f};
@@ -929,6 +930,7 @@ void apply_pending_settings(uint64_t now) {
     lk.unlock();
     if (st.engine) st.engine->set_settings(s, now);
     publish_live_pad_config(s.pad);
+    st.pad_cfg_prompt_style.store(static_cast<int>(s.prompts.style), std::memory_order_relaxed);
     publish_live_mouse_config(s.mouse);
     apply_frame_cap(s);
     display_tuning(s.display);
@@ -1471,6 +1473,7 @@ bool load() {
     st.settings.extras = merge_env(st.settings.extras);
     st.settings.game3d = hydrate_game3d_from_config();
     publish_live_pad_config(st.settings.pad);
+    st.pad_cfg_prompt_style.store(static_cast<int>(st.settings.prompts.style), std::memory_order_relaxed);
     publish_live_mouse_config(st.settings.mouse);
     extras::set_settings(st.settings.extras);
     // S38 GPU paths: the file's choice becomes [nvn] pool_mirror / pass_barriers unless mpr.ini or the environment set them. The replay
@@ -1709,6 +1712,7 @@ LivePadConfig live_pad_config() {
     const G& st = g();
     LivePadConfig c;
     c.label_abxy = st.pad_cfg_label_abxy.load(std::memory_order_relaxed);
+    c.prompt_style = st.pad_cfg_prompt_style.load(std::memory_order_relaxed);
     c.stick_deadzone = st.pad_cfg_ls_dz.load(std::memory_order_relaxed);
     c.right_deadzone = st.pad_cfg_rs_dz.load(std::memory_order_relaxed);
     c.stick_max = st.pad_cfg_stick_max.load(std::memory_order_relaxed);

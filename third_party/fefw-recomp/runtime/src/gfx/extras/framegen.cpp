@@ -146,23 +146,38 @@ bool base_init() {
     s.f.feature_fn = reinterpret_cast<PFun_slGetFeatureFunction*>(streamline_proc("slGetFeatureFunction"));
     s.f.supported = reinterpret_cast<PFun_slIsFeatureSupported*>(streamline_proc("slIsFeatureSupported"));
     s.base = s.f.token && s.f.constants && s.f.tag && s.f.feature_fn && s.f.supported;
-    if (!s.base || !dlss_fg() || !streamline_framegen_available()) return s.base;
+    if (!s.base) return s.base;
+    // The PCL markers tell Streamline that a present happened. They are NOT a frame-generation feature: without them
+    // slEvaluateFeature refuses with "presentCommon() was not observed" and the upscaler silently falls back to TAAU,
+    // which is why DLSS never turned on with frame generation off (issue #121). They used to load only on the
+    // frame-generation path below.
+    s.markers = feature_fn(s, sl::kFeaturePCL, "slPCLSetMarker", s.f.marker);
+    if (!s.markers) NXLOG_W(kTag, "slPCLSetMarker not available: DLSS will refuse with 'presentCommon was not observed'");
+    if (!dlss_fg() || !streamline_framegen_available()) return s.base;
     if (feature_fn(s, sl::kFeatureReflex, "slReflexSetOptions", s.f.reflex_set) && feature_fn(s, sl::kFeatureReflex, "slReflexSleep", s.f.reflex_sleep) &&
-        feature_fn(s, sl::kFeatureReflex, "slReflexGetState", s.f.reflex_get) && feature_fn(s, sl::kFeaturePCL, "slPCLSetMarker", s.f.marker)) {
+        feature_fn(s, sl::kFeatureReflex, "slReflexGetState", s.f.reflex_get)) {
         sl::ReflexOptions ro;
         ro.mode = sl::ReflexMode::eLowLatency;
         ro.frameLimitUs = 0;   // the runtime's limiter paces the game
         const sl::Result r = s.f.reflex_set(ro);
-        s.markers = r == sl::Result::eOk;
-        if (!s.markers) NXLOG_W(kTag, "slReflexSetOptions failed (%d): frame generation off", static_cast<int>(r));
+        if (r != sl::Result::eOk) NXLOG_W(kTag, "slReflexSetOptions failed (%d): frame generation off", static_cast<int>(r));
         else NXLOG_I(kTag, "Reflex on (low latency), PCL markers from the render thread");
     }
     return s.base;
 }
 
+// The frame token for this frame. With frame generation on the runtime owns the frame index; with DLSS alone the
+// token is the one Streamline hands out for the current frame - the same call temporal_dlss.cpp makes, so the markers
+// and the evaluation describe the same frame.
+bool current_token(State& s, sl::FrameToken*& t) {
+    t = nullptr;
+    const sl::Result r = dlss_fg() ? s.f.token(t, &s.index) : s.f.token(t, nullptr);
+    return r == sl::Result::eOk && t != nullptr;
+}
+
 void marker(State& s, sl::PCLMarker m) {
     sl::FrameToken* t = nullptr;
-    if (s.f.token(t, &s.index) == sl::Result::eOk && t) s.f.marker(m, *t);
+    if (current_token(s, t)) s.f.marker(m, *t);
 }
 
 void open_frame(State& s) {
@@ -170,8 +185,8 @@ void open_frame(State& s) {
     s.open = true;
     if (!s.markers) return;
     sl::FrameToken* t = nullptr;
-    if (s.f.token(t, &s.index) != sl::Result::eOk || !t) return;
-    s.f.reflex_sleep(*t);
+    if (!current_token(s, t)) return;
+    if (s.f.reflex_sleep) s.f.reflex_sleep(*t);   // Reflex is optional; the markers are not
     s.f.marker(sl::PCLMarker::eSimulationStart, *t);
     s.f.marker(sl::PCLMarker::eSimulationEnd, *t);
     s.f.marker(sl::PCLMarker::eRenderSubmitStart, *t);
@@ -520,9 +535,9 @@ void framegen_present_begin(VkCommandBuffer cb, VkExtent2D backbuffer, VkExtent2
         ffx_present_begin(st(), cb, backbuffer, rect, again);
         return;
     }
-    if (!dlss_fg() || !temporal_dlss_started() || !base_init()) return;
+    if (!temporal_dlss_started() || !base_init()) return;
     State& s = st();
-    open_frame(s);
+    open_frame(s);   // the PCL markers below are what Streamline needs to accept the DLSS evaluation
     if (s.fg) {
         int32_t rect[4];
         picture_rect(backbuffer, src, crop, keep_aspect, rect);

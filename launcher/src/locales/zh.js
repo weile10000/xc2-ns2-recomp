@@ -218,7 +218,7 @@ export const zh = {
     'setup.toolsMissingOne': '缺 1 项：安装后回来。',
     'setup.toolsMissingMany': '缺 {count} 项：安装后回来。',
     'setup.toolsAllFound': '全部已找到。',
-    'setup.checkAgain': '重新检查',
+    'setup.checkAgain': '重新构建',
     'setup.continueSetup': '继续构建',
     'setup.finishUpgrade': '完成升级',
     'setup.setUp': '开始构建',

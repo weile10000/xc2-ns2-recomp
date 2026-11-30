@@ -55,13 +55,20 @@ Write-Host ("zig: {0} ({1})" -f $Zig, (& $Zig version))
 
 $modules = @('main', 'sdk', 'subsdk0', 'subsdk1', 'subsdk2', 'subsdk3', 'rtld')
 New-Item -ItemType Directory -Force -Path $OutDir | Out-Null
+# One stamp for both halves: the DLL reports it (xc2_rt_build_stamp) and the stub compares it with its own, so a mixed
+# pair is refused at start-up instead of crashing inside the guest (issue #71).
+$stamp = ''
+try { $stamp = (& git -C $repo describe --tags --always --dirty 2>$null | Select-Object -First 1) } catch { }
+if (-not $stamp) { $stamp = 'unknown' }
+$stamp = $stamp.Trim()
+Write-Host ("stamp: {0}" -f $stamp)
 
 # ---- 1. xc2_rt.dll --------------------------------------------------------------------------------------
 $dll = Join-Path $DllBuildDir 'xc2_rt.dll'
 if (-not $SkipDll) {
     $t = [Diagnostics.Stopwatch]::StartNew()
     $cfg = @('-S', (Join-Path $root 'release'), '-B', $DllBuildDir, '-G', 'Ninja', '-DCMAKE_BUILD_TYPE=Release',
-             '-DCMAKE_C_COMPILER=clang-cl', '-DCMAKE_CXX_COMPILER=clang-cl')
+             '-DCMAKE_C_COMPILER=clang-cl', '-DCMAKE_CXX_COMPILER=clang-cl', "-DXC2_BUILD_STAMP=$stamp")
     # Reuse the runtime's fetched third-party sources instead of downloading them again.
     $deps = Join-Path $rt 'build\runtime-gfx\_deps'
     if (Test-Path $deps) { $cfg += "-DFETCHCONTENT_BASE_DIR=$deps" }
@@ -234,7 +241,8 @@ $exe = Join-Path $OutDir 'xc2_boot.exe'
 $rsp = Join-Path $objRoot 'objects.rsp'
 Set-Content -LiteralPath $rsp -Value ($objs | ForEach-Object { '"' + $_ + '"' }) -Encoding ascii
 $t = [Diagnostics.Stopwatch]::StartNew()
-$o = & $Zig c++ -target x86_64-windows-gnu -O1 -w -fno-exceptions -fno-rtti -DXC2_MODULES_7 "@$rsp" `
+$stubStamp = '-DXC2_BUILD_STAMP=' + [char]34 + $stamp + [char]34
+$o = & $Zig c++ -target x86_64-windows-gnu -O1 -w -fno-exceptions -fno-rtti -DXC2_MODULES_7 $stubStamp "@$rsp" `
         (Join-Path $root 'src\xc2_stub.cpp') "-I$inc" "-I$(Join-Path $root 'src')" `
         (Join-Path $DllBuildDir 'xc2_rt.lib') -o $exe 2>&1 | Out-String
 if ($LASTEXITCODE -ne 0) {

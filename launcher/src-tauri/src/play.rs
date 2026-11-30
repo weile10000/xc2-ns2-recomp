@@ -233,15 +233,23 @@ fn read_launch_env(dir: &Path) -> Vec<(String, String)> {
         .collect()
 }
 
-/// Start the package's own xc2_boot.exe: no script, no file outside the install, every path under it.
-fn package_command(dir: &Path, exe: &Path) -> Command {
+/// Start the package's own xc2_boot.exe: no script, no file outside the install, every path under it. `app` is the payload
+/// root (<install>/app): the game itself reads nothing from there - its exe, its DLLs and every file it opens stay in `dir`,
+/// the install root - but the runtime DLL it loads is synced out of `app/runtime` first. `NXRT_LAUNCHER_DIR` is set in
+/// `start()` and stays the install root, where upscalers/ and fonts/ are.
+fn package_command(app: &Path, dir: &Path, exe: &Path) -> Command {
+    refresh_runtime_dll(app, dir);
     let logs = dir.join("work").join("logs");
     let _ = std::fs::create_dir_all(&logs);
     let stamp = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
     let log = logs.join(format!("play-{stamp}.log"));
     // The preload pack is read before the loose .spv files, so a pack older than a replaced shader hides the
-    // replacement: the project deletes it on every launch for that reason (tools/run/play-301.cmd does the same).
-    let _ = std::fs::remove_file(dir.join("shader_cache").join("spirv.preload.pack"));
+    // replacement: the project deletes it on every launch for that reason (tools/run/play-301.cmd does the same). The .new
+    // file is a prefill that was killed before it finished (0.3.1 installs carry a 48.8 MB one): it is never read, and the
+    // engine deletes it too, but a player who only presses Play would keep it forever.
+    for pack in ["spirv.preload.pack", "spirv.preload.pack.new"] {
+        let _ = std::fs::remove_file(dir.join("shader_cache").join(pack));
+    }
     let patched_exefs = dir.join("build").join("exefs-patched");
     let exefs = if patched_exefs.join("m3_state.json").is_file() && patched_exefs.join("main").is_file() {
         patched_exefs
@@ -258,6 +266,12 @@ fn package_command(dir: &Path, exe: &Path) -> Command {
         .arg("window")
         .arg("--log")
         .arg(&log);
+    // The argument alone is not enough: log.cpp resolves the path as NXRT_LOG > [log] path > --log, and an install
+    // set up while the template still pinned [log] path = nxrt.log outranks it - every session then overwrote one
+    // nxrt.log and work/logs stayed empty (fixed for new installs in 9d1df2b, the ini is never rewritten for old
+    // ones). The environment value wins over the file, so the per-session log works on both. --log stays for a
+    // runtime that only knows the argument.
+    c.env("NXRT_LOG", &log);
     for (k, v) in read_launch_env(dir) {
         c.env(k, v);
     }
@@ -282,6 +296,12 @@ fn package_command(dir: &Path, exe: &Path) -> Command {
     if dlc.is_dir() {
         c.env("NXRT_AOC_DIR", dlc);
     }
+    // The runtime writes its own log file; stderr carries what cannot reach it, and a guest nn::diag::Abort prints its
+    // reason there. Discarding it turned a start-up abort into a bare "Stopped abnormally, code 4" with nothing to act
+    // on (issue #106) - the same shape the setup's prefill had (issue #122).
+    if let Ok(f) = std::fs::File::create(logs.join(format!("play-{stamp}.err.txt"))) {
+        c.stderr(f);
+    }
     c
 }
 
@@ -302,9 +322,7 @@ pub fn start(app: &AppHandle, p: &crate::setup::Paths, launcher_dir: &Path, mini
     // made Play fail in a package. A checkout keeps its developer script, reached through the checkout the launcher
     // already knows instead of by searching the ancestors of the exe.
     let dir = p.game_dir.clone();
-    if package {
-        refresh_runtime_dll(&dir);
-    }
+    let payload = p.app.clone();
     let script = (!package).then(|| repo.join("tools").join("run").join("play-301.cmd"));
     let launcher_dir = launcher_dir.to_path_buf();
     set_status(app, Status { state: "running".into(), message: "Starting xc2_boot.exe...".into(), ..Default::default() });
@@ -319,7 +337,7 @@ pub fn start(app: &AppHandle, p: &crate::setup::Paths, launcher_dir: &Path, mini
                 c.args(["/d", "/c"]).arg(script).arg(fps_flag);
                 c
             }
-            None => package_command(&dir, &exe),
+            None => package_command(&payload, &dir, &exe),
         };
         crate::setup::host_env(&mut cmd);
         if safe_mode {
@@ -375,7 +393,7 @@ pub fn start(app: &AppHandle, p: &crate::setup::Paths, launcher_dir: &Path, mini
         // this is the only way a player's cache grows past the archive scan, because those variants are built by the
         // game and exist in no file (measured: the maintainer's cache holds 21,171, the archive yields 12,149).
         if package {
-            fill_missing_shaders(&dir);
+            fill_missing_shaders(&payload, &dir);
         }
         let files = report_files(&dir, started);
         let crash_file = files.iter().any(|f| f.fresh && f.name != "fefw.log");
@@ -445,8 +463,10 @@ fn fps_env_for_dir(dir: &Path) -> (String, String) {
 /// newer package unzipped over it keeps its old `xc2_rt.dll`, and Set up only writes that copy at the end of its link
 /// step, which an already-built install skips - so a fixed runtime could sit unused while every setting it added
 /// looked broken (measured 2026-11-18, issue #4: the NVIDIA default never took effect).
-fn refresh_runtime_dll(dir: &Path) {
-    let shipped = dir.join("runtime").join("xc2_rt.dll");
+fn refresh_runtime_dll(app: &Path, dir: &Path) {
+    // the source is the payload's copy (app/runtime in a migrated install); the target stays next to xc2_boot.exe, which
+    // is the install root: a DLL is only found beside the exe
+    let shipped = app.join("runtime").join("xc2_rt.dll");
     let live = dir.join("xc2_rt.dll");
     let (Ok(a), Ok(b)) = (std::fs::metadata(&shipped), std::fs::metadata(&live)) else {
         return;
@@ -460,7 +480,7 @@ fn refresh_runtime_dll(dir: &Path) {
     }
 }
 
-fn fill_missing_shaders(dir: &Path) {
+fn fill_missing_shaders(app: &Path, dir: &Path) {
     let missing = dir.join("work").join("missing");
     let some = std::fs::read_dir(&missing)
         .map(|rd| {
@@ -473,9 +493,10 @@ fn fill_missing_shaders(dir: &Path) {
     if !some {
         return;
     }
-    let py = dir.join("tools").join("python").join("python.exe");
-    let tool = dir.join("tools").join("shader-cache").join("build_cache.py");
-    let harness = dir.join("tools").join("spirv_harness").join("spirv_harness.exe");
+    // the tools ship in the payload root (app/tools); the cache they fill stays in the install root (dir/shader_cache)
+    let py = app.join("tools").join("python").join("python.exe");
+    let tool = app.join("tools").join("shader-cache").join("build_cache.py");
+    let harness = app.join("tools").join("spirv_harness").join("spirv_harness.exe");
     if !(py.is_file() && tool.is_file() && harness.is_file()) {
         return;
     }
@@ -606,6 +627,66 @@ mod tests {
             assert_eq!(vdf_values(vdf, "path"), ["/mnt/a b"]);
             assert_eq!(vdf_values(vdf, "require_tool_appid"), ["1628350"]);
         }
+    }
+
+    #[test]
+    fn refresh_runtime_dll_takes_the_payload_copy() {
+        let root = std::env::temp_dir().join(format!("xc2-play-dll-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let app = root.join("app");
+        std::fs::create_dir_all(app.join("runtime")).unwrap();
+        // the copy beside the exe is the old one; the payload's is newer
+        std::fs::write(root.join("xc2_rt.dll"), b"old").unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        std::fs::write(app.join("runtime/xc2_rt.dll"), b"new!").unwrap();
+        refresh_runtime_dll(&app, &root);
+        assert_eq!(std::fs::read(root.join("xc2_rt.dll")).unwrap(), b"new!", "app/runtime is the source");
+
+        // a runtime/ folder at the root is not the source any more: a newer copy there must not be picked up
+        std::fs::create_dir_all(root.join("runtime")).unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        std::fs::write(root.join("runtime/xc2_rt.dll"), b"residue").unwrap();
+        refresh_runtime_dll(&app, &root);
+        assert_eq!(std::fs::read(root.join("xc2_rt.dll")).unwrap(), b"new!", "the root runtime/ is ignored");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn package_command_drops_a_stale_preload_pack() {
+        let root = std::env::temp_dir().join(format!("xc2-play-pack-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("shader_cache")).unwrap();
+        std::fs::write(root.join("shader_cache/spirv.preload.pack"), b"pack").unwrap();
+        std::fs::write(root.join("shader_cache/spirv.preload.pack.new"), b"a killed prefill").unwrap();
+        let app = root.join("app");
+        let _ = package_command(&app, &root, &root.join("xc2_boot.exe"));
+        assert!(!root.join("shader_cache/spirv.preload.pack").exists(), "a pack older than a replaced shader hides it");
+        assert!(!root.join("shader_cache/spirv.preload.pack.new").exists(), "a killed prefill leaves a 48 MB half file");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+    #[test]
+    fn package_command_hands_the_log_path_over_as_an_environment_value() {
+        // NXRT_LOG outranks [log] path in log.cpp, and an install set up before 9d1df2b still has that key pinned in
+        // its nxrt.ini: without the environment value every session of an old install overwrites one nxrt.log.
+        let root = std::env::temp_dir().join(format!("xc2-play-log-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let app = root.join("app");
+        let cmd = package_command(&app, &root, &root.join("xc2_boot.exe"));
+        let mut env_log = None;
+        for (k, v) in cmd.get_envs() {
+            if k.to_string_lossy() == "NXRT_LOG" {
+                env_log = v.map(|v| v.to_string_lossy().into_owned());
+            }
+        }
+        let log = env_log.expect("NXRT_LOG must be set beside --log");
+        let want = root.join("work").join("logs");
+        assert!(log.starts_with(&want.to_string_lossy().to_string()), "the session log goes under work/logs: {log}");
+        assert!(log.ends_with(".log"), "one file per session: {log}");
+        let args: Vec<String> = cmd.get_args().map(|a| a.to_string_lossy().into_owned()).collect();
+        let i = args.iter().position(|a| a == "--log").expect("--log stays for a runtime that only knows the argument");
+        assert_eq!(args[i + 1], log, "both name the same file");
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]

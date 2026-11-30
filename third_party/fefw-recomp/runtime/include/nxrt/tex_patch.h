@@ -62,5 +62,11 @@ std::vector<uint32_t> texture_find_by_content(const TexContentMatch& m, const st
 // the texture written by the CPU, so it is uploaded again before its next use. False: no such texture or a bad rectangle.
 bool texture_read_blocks(uint32_t id, uint32_t layer, uint32_t x, uint32_t y, uint32_t w, uint32_t h, std::vector<uint8_t>* blocks);
 bool texture_write_blocks(uint32_t id, uint32_t layer, uint32_t x, uint32_t y, uint32_t w, uint32_t h, const uint8_t* blocks, size_t size);
+// Encodes straight-alpha RGBA8 (w * h, multiples of 4, storage row order) into row-major 16-byte BC3 (DXT5) blocks.
+// Returns false if rgba or out is null, or w/h is zero or not a multiple of 4.
+bool encode_bc3_rgba(uint32_t w, uint32_t h, const uint8_t* rgba, std::vector<uint8_t>* out);
+// Encodes straight-alpha RGBA8 (w * h, storage row order) to the live texture's native block format (BC7 or BC3/DXT5)
+// and writes it into level 0, layer `layer` at (x, y, w, h) (multiples of 4), marking the texture for GPU re-upload.
+bool texture_patch_rgba(uint32_t id, uint32_t layer, uint32_t x, uint32_t y, uint32_t w, uint32_t h, const uint8_t* rgba);
 
 }  // namespace nxrt::gfx

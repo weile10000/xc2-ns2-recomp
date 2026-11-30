@@ -34,7 +34,7 @@ Ryzen 7 5800X + Radeon RX 6800 XT, Adrenalin 26.10.1, 1440p window:
 ## What works
 
 - boots to the title screen, loads a 2022 clear save, plays in the field
-- 60 fps recommended (`tools\run\play-301.cmd -60`, launcher default); the game's logic, timers and animations follow it cleanly. Experimental 90 / 120 fps dual-clock modes are selectable in the launcher (cutscenes and movies stay capped at 60 fps; frame-time swings under VSync/VRR may cause minor flicker)
+- 60 fps recommended (`app\tools\run\play-301.cmd -60`, launcher default); the game's logic, timers and animations follow it cleanly. Experimental 90 / 120 fps dual-clock modes are selectable in the launcher (cutscenes and movies stay capped at 60 fps; frame-time swings under VSync/VRR may cause minor flicker)
 - the upscaler slot is served by the built-in **TAAU** by default; **FSR 4.1.2** and **FSR 3.1.6** are selectable
   at run time (`[dlss] upscaler = fsr3` + `[upscale] fsr_version`), and FSR 4.1.2 measured no slower than TAAU here
 - dynamic resolution is handled: one FidelityFX context per input size (6 in a long session, 0 crashes)

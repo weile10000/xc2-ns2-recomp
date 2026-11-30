@@ -104,6 +104,14 @@ The second one also runs as a git hook (`pwsh -File tools/ci/install-git-hooks.p
 If you change a file under `third_party/fefw-recomp/`, add the change to that directory's `MODIFICATIONS.md`
 — GPL-3.0 requires a modification notice.
 
+**The prose is public too, and the checks above never see it.** Commit messages and the PR body are read by
+people who do not have this machine: no `docs/internal/`, no `work/` paths, no absolute paths, and no
+"prerequisite that lives outside the repository" — if the build needs a file that is not in the tree, script it
+or say plainly that it is a known limitation.
+
+A PR body is not a file you can edit: change it through the API, then **read it back and scan it**. A local copy
+that looks right proves nothing.
+
 ## If you have the maintainer's local tree (`docs/internal/`)
 
 This repository is developed alongside git-ignored local notes: `docs/internal/` holds the working state, the

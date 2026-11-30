@@ -219,7 +219,7 @@ export const en = {
     'setup.toolsMissingOne': '1 missing: install it, then come back.',
     'setup.toolsMissingMany': '{count} missing: install them, then come back.',
     'setup.toolsAllFound': 'Everything was found.',
-    'setup.checkAgain': 'Check again',
+    'setup.checkAgain': 'Run setup again',
     'setup.continueSetup': 'Continue setup',
     'setup.finishUpgrade': 'Finish upgrade',
     'setup.setUp': 'Set up',

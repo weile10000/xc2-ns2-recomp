@@ -200,7 +200,7 @@ std::vector<uint32_t> texture_find_by_content(const TexContentMatch& m, const st
     struct Want { const TexContentMatch* m; const std::vector<uint32_t>* skip; } want{&m, skip};
     auto pred = [](const Texture& t, void* u) {
         const Want& wt = *static_cast<const Want*>(u);
-        if (!block4(t) || t.fmt->nvn != wt.m->nvn_format || static_cast<uint32_t>(t.b.width) != wt.m->width ||
+        if (!block4(t) || (wt.m->nvn_format != 0 && t.fmt->nvn != wt.m->nvn_format) || static_cast<uint32_t>(t.b.width) != wt.m->width ||
             static_cast<uint32_t>(t.b.height) != wt.m->height || std::max(t.layers, 1u) != std::max(wt.m->layers, 1u))
             return false;
         return !wt.skip || std::find(wt.skip->begin(), wt.skip->end(), t.id) == wt.skip->end();
@@ -212,6 +212,176 @@ std::vector<uint32_t> texture_find_by_content(const TexContentMatch& m, const st
         if (t->storage_size >= m.size && std::memcmp(t->mem, m.data, m.size) == 0) out.push_back(t->id);
     }
     return out;
+}
+
+namespace {
+
+// Compact high-quality RGBA8 -> BC3 (DXT5) 4x4 block encoder for crisp UI glyph atlases.
+uint16_t pack_rgb565(int r, int g, int b) {
+    const uint16_t r5 = static_cast<uint16_t>((std::clamp(r, 0, 255) * 31 + 127) / 255);
+    const uint16_t g6 = static_cast<uint16_t>((std::clamp(g, 0, 255) * 63 + 127) / 255);
+    const uint16_t b5 = static_cast<uint16_t>((std::clamp(b, 0, 255) * 31 + 127) / 255);
+    return static_cast<uint16_t>((r5 << 11) | (g6 << 5) | b5);
+}
+
+void unpack_rgb565(uint16_t c, int out[3]) {
+    const int r5 = (c >> 11) & 31, g6 = (c >> 5) & 63, b5 = c & 31;
+    out[0] = (r5 << 3) | (r5 >> 2);
+    out[1] = (g6 << 2) | (g6 >> 4);
+    out[2] = (b5 << 3) | (b5 >> 2);
+}
+
+void encode_bc3_block(const uint8_t* rgba, uint32_t stride_px, uint8_t out[16]) {
+    uint8_t a_min = 255, a_max = 0;
+    uint8_t mid_min = 255, mid_max = 0;
+    bool has_mid = false;
+    int vis_idx[16];
+    int n_vis = 0;
+    uint8_t px[16][4];
+    for (uint32_t y = 0; y < 4; ++y) {
+        for (uint32_t x = 0; x < 4; ++x) {
+            const uint8_t* p = rgba + (static_cast<size_t>(y) * stride_px + x) * 4;
+            const int i = static_cast<int>(y * 4 + x);
+            px[i][0] = p[0]; px[i][1] = p[1]; px[i][2] = p[2]; px[i][3] = p[3];
+            if (p[3] < a_min) a_min = p[3];
+            if (p[3] > a_max) a_max = p[3];
+            if (p[3] > 0 && p[3] < 255) {
+                has_mid = true;
+                if (p[3] < mid_min) mid_min = p[3];
+                if (p[3] > mid_max) mid_max = p[3];
+            }
+            if (p[3] > 8) vis_idx[n_vis++] = i;
+        }
+    }
+    // Alpha block: choose the lower-error of 8-value ramp (a0 > a1) and 6-value ramp with exact 0/255 (a0 <= a1).
+    if (a_max == a_min) {
+        out[0] = a_max; out[1] = a_min;
+        std::memset(out + 2, 0, 6);
+    } else {
+        auto eval_alpha = [&](uint8_t e0, uint8_t e1, uint64_t& bits) -> int {
+            uint8_t pal[8];
+            pal[0] = e0;
+            pal[1] = e1;
+            if (e0 > e1) {
+                for (int k = 1; k <= 6; ++k) pal[k + 1] = static_cast<uint8_t>(((7 - k) * e0 + k * e1) / 7);
+            } else {
+                for (int k = 1; k <= 4; ++k) pal[k + 1] = static_cast<uint8_t>(((5 - k) * e0 + k * e1) / 5);
+                pal[6] = 0;
+                pal[7] = 255;
+            }
+            bits = 0;
+            int err = 0;
+            for (int i = 0; i < 16; ++i) {
+                int best = 0, best_d = 9999;
+                for (int k = 0; k < 8; ++k) {
+                    const int d = std::abs(int(px[i][3]) - int(pal[k]));
+                    if (d < best_d) { best_d = d; best = k; }
+                }
+                err += best_d * best_d;
+                bits |= static_cast<uint64_t>(best) << (3 * i);
+            }
+            return err;
+        };
+        uint8_t best_a0 = a_max, best_a1 = a_min;
+        uint64_t best_abits = 0;
+        int best_err = eval_alpha(a_max, a_min, best_abits);
+        if (has_mid && (a_min == 0 || a_max == 255)) {
+            uint64_t bits6 = 0;
+            const int err6 = eval_alpha(mid_min, mid_max, bits6);
+            if (err6 < best_err) {
+                best_a0 = mid_min;
+                best_a1 = mid_max;
+                best_abits = bits6;
+            }
+        }
+        out[0] = best_a0; out[1] = best_a1;
+        for (int b = 0; b < 6; ++b) out[2 + b] = static_cast<uint8_t>((best_abits >> (8 * b)) & 0xFFu);
+    }
+    // Color block (4-color opaque mode: c0 >= c1). Pick the farthest pair among visible pixels so opposing hues
+    // (e.g. red vs blue) get exact endpoints instead of RGB bounding-box corners.
+    if (n_vis == 0) {
+        std::memset(out + 8, 0, 8);
+        return;
+    }
+    int best_i = vis_idx[0], best_j = vis_idx[0], best_dist = -1;
+    for (int a = 0; a < n_vis; ++a) {
+        for (int b = a + 1; b < n_vis; ++b) {
+            const int ia = vis_idx[a], ib = vis_idx[b];
+            const int dr = int(px[ia][0]) - int(px[ib][0]);
+            const int dg = int(px[ia][1]) - int(px[ib][1]);
+            const int db = int(px[ia][2]) - int(px[ib][2]);
+            const int d = dr * dr + dg * dg + db * db;
+            if (d > best_dist) { best_dist = d; best_i = ia; best_j = ib; }
+        }
+    }
+    uint16_t c0 = pack_rgb565(px[best_i][0], px[best_i][1], px[best_i][2]);
+    uint16_t c1 = pack_rgb565(px[best_j][0], px[best_j][1], px[best_j][2]);
+    if (c0 < c1) std::swap(c0, c1);
+    int pal[4][3];
+    unpack_rgb565(c0, pal[0]);
+    unpack_rgb565(c1, pal[1]);
+    for (int ch = 0; ch < 3; ++ch) {
+        pal[2][ch] = (2 * pal[0][ch] + pal[1][ch]) / 3;
+        pal[3][ch] = (pal[0][ch] + 2 * pal[1][ch]) / 3;
+    }
+    uint32_t cbits = 0;
+    if (c0 != c1) {
+        for (int i = 0; i < 16; ++i) {
+            int best = 0, best_d = 0x7fffffff;
+            for (int k = 0; k < 4; ++k) {
+                const int dr = int(px[i][0]) - pal[k][0];
+                const int dg = int(px[i][1]) - pal[k][1];
+                const int db = int(px[i][2]) - pal[k][2];
+                const int d = dr * dr + dg * dg + db * db;
+                if (d < best_d) { best_d = d; best = k; }
+            }
+            cbits |= static_cast<uint32_t>(best) << (2 * i);
+        }
+    }
+    out[8]  = static_cast<uint8_t>(c0 & 0xFFu);
+    out[9]  = static_cast<uint8_t>((c0 >> 8) & 0xFFu);
+    out[10] = static_cast<uint8_t>(c1 & 0xFFu);
+    out[11] = static_cast<uint8_t>((c1 >> 8) & 0xFFu);
+    out[12] = static_cast<uint8_t>(cbits & 0xFFu);
+    out[13] = static_cast<uint8_t>((cbits >> 8) & 0xFFu);
+    out[14] = static_cast<uint8_t>((cbits >> 16) & 0xFFu);
+    out[15] = static_cast<uint8_t>((cbits >> 24) & 0xFFu);
+}
+
+}  // namespace
+
+bool encode_bc3_rgba(uint32_t w, uint32_t h, const uint8_t* rgba, std::vector<uint8_t>* out) {
+    if (!rgba || !out || w == 0 || h == 0 || ((w | h) & 3u)) return false;
+    const uint32_t bw = w / 4, bh = h / 4;
+    out->resize(static_cast<size_t>(bw) * bh * 16);
+    for (uint32_t by = 0; by < bh; ++by) {
+        for (uint32_t bx = 0; bx < bw; ++bx) {
+            const uint8_t* src = rgba + (static_cast<size_t>(by * 4) * w + bx * 4) * 4;
+            encode_bc3_block(src, w, out->data() + (static_cast<size_t>(by) * bw + bx) * 16);
+        }
+    }
+    return true;
+}
+
+bool texture_patch_rgba(uint32_t id, uint32_t layer, uint32_t x, uint32_t y, uint32_t w, uint32_t h, const uint8_t* rgba) {
+    if (!rgba || ((x | y | w | h) & 3u) || w == 0 || h == 0) return false;
+    Ref<Texture> r = texture_by_id(id);
+    if (!r) return false;
+    const int fmt = r->fmt->nvn;
+    std::vector<uint8_t> enc;
+    if (fmt == NVN_FORMAT_BPTC_UNORM || fmt == NVN_FORMAT_BPTC_UNORM_SRGB) {
+        enc.resize(static_cast<size_t>(w / 4) * (h / 4) * 16);
+        a2b_options opt{};
+        opt.quality = A2B_DEFAULT_QUALITY;
+        opt.threads = 1;
+        opt.allow_opaque_mode6 = 0;
+        if (a2b_encode_bc7(w, h, rgba, &opt, enc.data(), enc.size(), nullptr) != A2B_OK) return false;
+    } else if (fmt == NVN_FORMAT_RGBA_DXT5 || fmt == NVN_FORMAT_RGBA_DXT5_SRGB) {
+        if (!encode_bc3_rgba(w, h, rgba, &enc)) return false;
+    } else {
+        return false;
+    }
+    return texture_write_blocks(id, layer, x, y, w, h, enc.data(), enc.size());
 }
 
 bool texture_read_blocks(uint32_t id, uint32_t layer, uint32_t x, uint32_t y, uint32_t w, uint32_t h, std::vector<uint8_t>* blocks) {

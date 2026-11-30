@@ -99,7 +99,10 @@ void svc_get_thread_priority(::Ctx* c) {       // w1 handle -> w1 priority
             return svc_ret(c, kOk);
         }
     }
-    if (!t) { NXLOG_I("svc", "GetThreadPriority(handle 0x%x): invalid; g_OsBootParamter[0]=0x%x", static_cast<uint32_t>(X(c, 1)), *reinterpret_cast<uint32_t*>(static_cast<uintptr_t>(0x750092ccf0ull))); return svc_ret(c, kInvalidHandle); }
+    // The value this line used to add was read from a hard-coded absolute address in the retail sdk module's image
+    // (0x750092ccf0, g_OsBootParamter[0]). That address only exists once the game's own sdk is mapped at kSdkBase, so every
+    // run without it - the unit tests, and a build whose modules land at another base - faulted here instead of returning.
+    if (!t) { NXLOG_I("svc", "GetThreadPriority(handle 0x%x): invalid", static_cast<uint32_t>(X(c, 1))); return svc_ret(c, kInvalidHandle); }
     X(c, 1) = static_cast<uint32_t>(t->prio);
     svc_ret(c, kOk);
 }

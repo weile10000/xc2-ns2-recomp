@@ -125,6 +125,15 @@ enum class MarkerKind : uint8_t {
     Pin       = 4,
 };
 
+// What the navigation follows first: the quest the player is tracking (cat 1 - the game's own tracker), then the
+// main story, then anything else. Used by both the ribbon's marker order and the cross-map hint, so they cannot
+// disagree with each other (issue #119).
+int marker_rank(uint32_t cat, MarkerKind kind) {
+    if (cat == 1) return 0;
+    if (kind == MarkerKind::MainStory) return 1;
+    return 2;
+}
+
 struct NavMarker {
     Vec3 pos;
     MarkerKind kind = MarkerKind::Quest;
@@ -270,7 +279,9 @@ void collect_locators(uint64_t mb, uint32_t current_map_id, std::vector<NavMarke
 
             const bool is_offmap = (current_map_id != 0 && map_id != 0 && map_id != current_map_id);
             if (is_offmap) {
-                if (!out_offmap.valid || (cat == 0 && out_offmap.cat != 0)) {
+                const int rank_new = marker_rank(cat, cat == 0 ? MarkerKind::MainStory : MarkerKind::Quest);
+                const int rank_old = marker_rank(out_offmap.cat, out_offmap.cat == 0 ? MarkerKind::MainStory : MarkerKind::Quest);
+                if (!out_offmap.valid || rank_new < rank_old) {
                     out_offmap.valid = true;
                     out_offmap.map_id = map_id;
                     out_offmap.cat = cat;
@@ -1472,11 +1483,13 @@ void draw(const nxrt::gfx::HudCanvas& c) {
         m.dy = dy;
     }
 
-    // Sort: MainStory first, then closest distance.
+    // Sort by what the player is following, then by distance. The order is the point: cat 1 is the quest the
+    // game's own tracker shows (GfQuestManager::getProgressCurrentQuest(QTYPE=3/2)), so a tracked side or blade
+    // quest has to win over the main story - the ribbon used to take the main one regardless, and then disagreed
+    // with the minimap whenever a side quest was tracked (issue #119).
     std::sort(markers.begin(), markers.end(), [](const NavMarker& a, const NavMarker& b) {
-        if ((a.kind == MarkerKind::MainStory) != (b.kind == MarkerKind::MainStory)) {
-            return a.kind == MarkerKind::MainStory;
-        }
+        const int ra = marker_rank(a.cat, a.kind), rb = marker_rank(b.cat, b.kind);
+        if (ra != rb) return ra < rb;
         return a.dist < b.dist;
     });
 

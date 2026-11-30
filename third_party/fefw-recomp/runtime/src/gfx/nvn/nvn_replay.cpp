@@ -1752,23 +1752,50 @@ void feedback_prepare(const ProgLayout& pl) {
         }
         if (!matches_rt || !tex_gpu(r.tex) || r.tex->b.samples > 1 || g_fb_use.count(r.tex)) continue;
         any = true;
-        // Hardware zero-copy feedback loop (VK_EXT_attachment_feedback_loop_layout): sample the colour attachment
-        // directly in ATTACHMENT_FEEDBACK_LOOP_OPTIMAL_EXT instead of breaking the pass and copying full-screen images.
-        // Matches Switch NVN barrier(0x14) (ORDER_FRAGMENTS_TILED | INVALIDATE_TEXTURE) semantics with zero copies.
+        // Hardware zero-copy feedback loop (VK_EXT_attachment_feedback_loop_layout): matches Switch NVN's
+        // ORDER_FRAGMENTS_TILED | INVALIDATE_TEXTURE (0x14) semantics for opaque G-Buffer self-sampling (e.g. Torna's
+        // ~420 per-frame terrain/prop G-Buffer draws with explicit 0x14 barriers between draws, which must stay
+        // zero-copy rather than copying full-screen targets 420 times/frame). When a draw BOTH writes to the
+        // self-sampled colour attachment AND has hardware colour blending enabled on that attachment (e.g. XC2's
+        // cloud sea composite fs f55686deaf0d98a0 sampling linear depth t437 while writing t437.rgb with blend=255
+        // across subdivided quads), AMD RDNA 2 exhibits 128-row CB-tile read-after-write stripes; fall through to
+        // FbClone + g_fb_valid snapshot reuse for blended self-writes while keeping zero-copy for opaque draws.
         static const bool fb_reuse = nxrt::config_get_bool("nvn", "fb_reuse", true);
         if (fb_reuse && device().features().attachment_feedback_loop_layout && tex_has_feedback_loop(r.tex)) {
-            for (uint32_t i = 0; i < S.ncolor; ++i) {
-                if (shares_image(r.tex, S.color_tex[i].get())) g_color_feedback |= (1u << i);
+            bool blended_self_write = false;
+            if (!S.rasterizer_discard && S.stage[kFragment] && S.color.blend_enable_mask != 0) {
+                uint32_t fs_out_mask = 0;
+                for (const ShaderIo& o : S.stage[kFragment]->refl.outputs) {
+                    const uint32_t count = o.array ? o.array : 1;
+                    for (uint32_t e = 0; e < count; ++e) {
+                        const uint32_t loc = o.location + e;
+                        if (loc < 8) fs_out_mask |= (1u << loc);
+                    }
+                }
+                for (uint32_t i = 0; i < S.ncolor && i < 8; ++i) {
+                    if (!shares_image(r.tex, S.color_tex[i].get())) continue;
+                    if (((S.color.blend_enable_mask >> i) & 1u) != 0 &&
+                        ((S.chmask.mask[i] & 0xfu) != 0) &&
+                        ((fs_out_mask >> i) & 1u)) {
+                        blended_self_write = true;
+                        break;
+                    }
+                }
             }
-            g_fb_use[r.tex] = r.tex;
-            {
-                static std::set<std::string> told_hw;
-                const char* fsh = S.stage[kFragment] ? S.stage[kFragment]->hash.c_str() : "-";
-                if (told_hw.insert(fsh).second)
-                    NXLOG_I(kTag, "feedback loop (hw): fs %s samples its own colour attachment %u (%s %dx%d) in-place (zero copy)", fsh, r.tex->id,
-                            r.tex->fmt ? r.tex->fmt->name : "?", r.tex->b.width, r.tex->b.height);
+            if (!blended_self_write) {
+                for (uint32_t i = 0; i < S.ncolor; ++i) {
+                    if (shares_image(r.tex, S.color_tex[i].get())) g_color_feedback |= (1u << i);
+                }
+                g_fb_use[r.tex] = r.tex;
+                {
+                    static std::set<std::string> told_hw;
+                    const char* fsh = S.stage[kFragment] ? S.stage[kFragment]->hash.c_str() : "-";
+                    if (told_hw.insert(fsh).second)
+                        NXLOG_I(kTag, "feedback loop (hw): fs %s samples its own colour attachment %u (%s %dx%d) in-place (zero copy)", fsh, r.tex->id,
+                                r.tex->fmt ? r.tex->fmt->name : "?", r.tex->b.width, r.tex->b.height);
+                }
+                continue;
             }
-            continue;
         }
         Texture* c = feedback_clone(r.tex);
         if (!c) continue;

@@ -5,10 +5,18 @@
 //
 // The module table lives here because the lifted symbols do: xc2_rt.dll must not reference any of them.
 #include <cstdint>
+#include <cstdio>
+#include <cstring>
 
 #include "xc2_modules.h"
 
 extern "C" int xc2_rt_main(int argc, char **argv);
+// Both halves are compiled with the same XC2_BUILD_STAMP; the DLL returns its own so a mixed pair is caught here.
+extern "C" const char* xc2_rt_build_stamp();
+
+#ifndef XC2_BUILD_STAMP
+#define XC2_BUILD_STAMP "unknown"
+#endif
 
 extern "C" {
 extern const NxModule nxmod_main, nxmod_sdk, nxmod_subsdk0, nxmod_rtld;
@@ -39,7 +47,24 @@ static const ModEntry kModules[] = {
 };
 #endif
 
+// A mixed pair (an exe from one build beside a runtime DLL from another) used to crash inside the guest with a break
+// and nothing to act on - issue #71 arrived exactly that way, a v0.2.7-10-g8105737-dirty exe next to a newer DLL. Say
+// it here instead, where the message can name both stamps and the fix (run Set up so the exe is relinked).
+static int check_build_pair() {
+    const char* rt = xc2_rt_build_stamp();
+    if (!rt || !*rt) return 0;                                        // an older DLL with no stamp to compare
+    if (std::strcmp(XC2_BUILD_STAMP, "unknown") == 0) return 0;       // this exe was built without one
+    if (std::strcmp(rt, XC2_BUILD_STAMP) == 0) return 0;
+    std::fprintf(stderr,
+                 "xc2_boot.exe is %s but xc2_rt.dll is %s: they come from different builds.\n"
+                 "That pair crashes inside the game rather than here, so it is stopped now.\n"
+                 "Run Set up again so xc2_boot.exe is relinked against this runtime, or reinstall the package.\n",
+                 XC2_BUILD_STAMP, rt);
+    return 3;
+}
+
 int main(int argc, char **argv) {
+    if (const int rc = check_build_pair()) return rc;
     xc2_rt_set_modules(kModules, static_cast<int>(sizeof(kModules) / sizeof(kModules[0])));
     return xc2_rt_main(argc, argv);
 }

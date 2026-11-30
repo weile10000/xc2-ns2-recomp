@@ -249,6 +249,12 @@ bool commit_pages_locked(uint64_t p0, uint64_t p1) {
 bool heap_touch_locked(uint64_t start, uint64_t end) {
     if (!g_heap_size || start >= end || start < kHeapBase || start >= kHeapBase + g_heap_size) return false;
     end = std::min<uint64_t>(end, kHeapBase + g_heap_size);
+    // Commit only what the guest was granted. Past g_guest_hi the pages belong to the section but not to the guest, and
+    // committing them charges the host for memory nobody asked for: is_mapped() on an address the guest never received
+    // used to MEM_COMMIT it and then answer false about a page it had just created. heap_fault has always bounded its
+    // own commits by the same value.
+    end = std::min<uint64_t>(end, kHeapBase + g_guest_hi.load(std::memory_order_acquire));
+    if (end <= start) return true;                    // nothing in this range was granted: nothing to commit
     const uint64_t p0 = (start - kHeapBase) / kPage;
     const uint64_t p1 = align_up(end - kHeapBase, kPage) / kPage;
     return p0 >= p1 ? true : commit_pages_locked(p0, p1);
@@ -759,6 +765,30 @@ bool heap_commit(uint64_t offset, uint64_t size) {
     const uint64_t end = align_up(offset + size, kPage);
     // The guest's grant is recorded first: from here on a first touch commits the page (heap_fault), and the paths that need real
     // pages commit them themselves (heap_touch_locked). The guest view (g_heap_cls = 3, bit set) is the granted range either way.
+    // A page that was decommitted keeps its host pages charged - a section view cannot give them back - so it is still
+    // real_test() and commit_pages_locked() skips it. That left it PAGE_NOACCESS for ever: the guest re-granted the
+    // range, heap_committed()/is_mapped() said it was fine, and the first write faulted. Restore the protection first,
+    // while g_heap_cls still says 1 (decommitted). g_real_bytes is untouched: the host was never charged twice.
+    {
+        const ww::OsWriteScope wws(reinterpret_cast<void*>(kHeapBase + start), end - start);
+        for (uint64_t p = start / kPage; p < end / kPage;) {
+            if (g_heap_cls[p] != 1) {
+                ++p;
+                continue;
+            }
+            uint64_t q = p;
+            while (q < end / kPage && g_heap_cls[q] == 1) ++q;
+            DWORD old = 0;
+            if (!VirtualProtect(reinterpret_cast<void*>(kHeapBase + p * kPage), static_cast<SIZE_T>((q - p) * kPage),
+                                PAGE_READWRITE, &old)) {
+                NXLOG_E(kTag, "heap_commit: cannot restore [%llx, +%llx), error %lu",
+                        static_cast<unsigned long long>(p * kPage), static_cast<unsigned long long>((q - p) * kPage),
+                        static_cast<unsigned long>(GetLastError()));
+                return false;
+            }
+            p = q;
+        }
+    }
     for (uint64_t p = start / kPage; p < end / kPage; p++) {
         if (!bit_test(p)) {
             bit_set(p);

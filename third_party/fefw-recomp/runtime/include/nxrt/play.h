@@ -75,6 +75,7 @@ void set_external_mouse_capture(bool on);
 // Live gamepad tuning read by external input sources (e.g. xc2_boot's LiveInput). Lock-free snapshot.
 struct LivePadConfig {
     bool label_abxy = false;
+    int prompt_style = 4;                   // 0=Switch, 1=Xbox, 2=PlayStation, 3=Keyboard, 4=Auto (matches PromptStyle enum)
     float stick_deadzone = 0.10f;
     float right_deadzone = 0.10f;
     float stick_max = 1.0f;                 // left stick outer-range scale (0.5..1.0; issue #76)

@@ -63,6 +63,9 @@ NXTEST(common_profile_defaults) {
     // the registered game's title defaults (game::Info::title_defaults), not one game's numbers
     services::TitleProfile want;
     if (game::info().title_defaults) game::info().title_defaults(want);
+    // This test links no game module, so title_defaults is empty and the profile's own fallback applies: a title that
+    // declares no languages still answers en-US rather than nothing (common.cpp, profile_reload).
+    if (want.supported_languages == 0) want.supported_languages = 1u << static_cast<uint32_t>(services::Language::AmericanEnglish);
     CHECK_EQ(p.program_id, game::info().program_id);
     CHECK_EQ(p.account_save_size, want.account_save_size);
     CHECK_EQ(p.account_save_journal, want.account_save_journal);
@@ -75,6 +78,9 @@ NXTEST(common_profile_defaults) {
 NXTEST(common_profile_overrides) {
     nxsvc::Env env;
     config_clear();
+    // The language is gated on what the title supports (common.cpp, supported_or_sibling): with no game module the
+    // mask would be en-US only and Japanese would fall back, so the test states the title's languages itself.
+    config_set("title", "supported_languages", "Japanese,AmericanEnglish");
     config_set("system", "language", "Japanese");
     config_set("system", "region", "Europe");
     config_set("am", "operation_mode", "handheld");

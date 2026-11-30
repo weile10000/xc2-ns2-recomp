@@ -52,6 +52,7 @@ struct State {
     uint64_t max_frames = 0;
     double wall_timeout_s = 0;
     bool freeze_exit = false, require_shots = false, replay_exit = false;
+    bool watchdog_started = false;           // tt started the freeze watchdog, so tt has to stop it (see shutdown)
     std::string shot_dir;
 
     std::atomic<uint64_t> frames{0};
@@ -444,6 +445,7 @@ bool init() {
             WatchdogOptions wo;
             wo.on_fire = on_freeze;
             watchdog_start(wo);
+            s.watchdog_started = true;       // fires once and stays quiet, so it outlives the run unless we stop it
         }
     }
     diag_set_frame_listener(tick_listener);
@@ -467,6 +469,13 @@ void shutdown() {
         s.verdict = s.script_mode ? "error" : "pass";
         write_result(s, s.script_mode ? 6 : 0, s.verdict.c_str(), s.script_mode ? "the process ended before the script finished" : "");
         s.exit_code = s.script_mode ? 6 : 0;
+    }
+    // A watchdog this module started keeps its thread after it fires. Left running it makes the NEXT watchdog_start
+    // (any later test, or a second run in the same process) a no-op, because a start while one is running is ignored -
+    // which is exactly how watchdog.fires_once_on_freeze failed once the whole suite ran in order.
+    if (s.watchdog_started) {
+        watchdog_stop();
+        s.watchdog_started = false;
     }
     flush_files(s);
     if (s.trace) { std::fclose(s.trace); s.trace = nullptr; }

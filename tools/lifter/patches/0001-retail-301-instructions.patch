@@ -1,0 +1,66 @@
+diff --git a/recomp/nxrecomp/ehtables.py b/recomp/nxrecomp/ehtables.py
+index 712be48..483fb64 100644
+--- a/recomp/nxrecomp/ehtables.py
++++ b/recomp/nxrecomp/ehtables.py
+@@ -49,7 +49,12 @@ def emit(env, m):
+     m += ['  { 0x%xULL, 0x%xULL, %d, %d, %d, %d, %d },' % x for x in fde_out]
+     m.append('};')
+     m.append('static const NxCfiRow eh_rows[] = {')
+-    m += ['  { 0x%xULL, %d, %d, %d, %d },' % (pc, cr, ns, co, sf) for pc, cr, co, ns, sf in rows] or ['  { 0, 0, 0, 0, 0 },']
++    # NxCfiRow is { pc, uint8 cfa_reg, uint8 nsaved, int32 cfa_off, uint32 saved_first } and the parser can hand over values
++    # that do not fit those fields: cfa_off arrives as an unsigned 64-bit wraparound (0xfffffffffffffff0 for -16) and nsaved can
++    # exceed 255. Both literals used to fail to compile on the retail 3.0.1 rtld/sdk (HANDOVER 89); the values are wrapped to the
++    # field width here instead, which is what the store would do on the console.
++    m += ['  { 0x%xULL, %d, %d, %d, %d },' % (pc, cr & 0xff, ns & 0xff, ((co + 0x80000000) % 0x100000000) - 0x80000000, sf)
++          for pc, cr, co, ns, sf in rows] or ['  { 0, 0, 0, 0, 0 },']
+     m.append('};')
+     m.append('static const NxCfiSaved eh_saved[] = {')
+     m += ['  { %d, %d },' % x for x in saved] or ['  { 0, 0 },']
+diff --git a/recomp/nxrecomp/lift/tier2/misc.py b/recomp/nxrecomp/lift/tier2/misc.py
+index fffd768..2026ea6 100644
+--- a/recomp/nxrecomp/lift/tier2/misc.py
++++ b/recomp/nxrecomp/lift/tier2/misc.py
+@@ -107,6 +107,25 @@ class MiscOps:
+     i_pacia1716 = i_nop
+     i_pacib1716 = i_nop
+ 
++    # ARMv8.3 pointer authentication and MTE, as the recomp sees them: pointers stay plain pointers (the 1716 forms above
++    # already do nothing), so a signature is never put on one and XPACI has nothing to strip; tags are not emulated. Added for
++    # the retail 3.0.1 exefs of the Switch 2 Edition (HANDOVER 89), whose sdk uses PACGA/XPACI/STG; the dev build does not.
++    def i_pacga(self, f, i, ops):
++        d, n = self.regop(i, ops[0]), self.regop(i, ops[1])
++        return d.w(n.r())            # identity: the value is the "signature"
++    i_xpaci = i_nop
++    i_stg = i_nop
++    i_stzg = i_nop
++
++    # ARMv8.1 acquire loads (LDAPR family): RCpc on the console, and a plain acquire load here - stronger than the
++    # instruction, so still correct. The retail exefs inlines these into its atomics (2,559 in main, 2,734 in sdk).
++    def i_ldapr(self, f, i, ops):
++        return self.acq(i, ops, None)
++    def i_ldaprb(self, f, i, ops):
++        return self.acq(i, ops, 1)
++    def i_ldaprh(self, f, i, ops):
++        return self.acq(i, ops, 2)
++
+     def crc(self, i, ops, poly, size):
+         d, n, m = (self.regop(i, o) for o in ops[:3])
+         return d.w(f"nx::crc32<{size}>({n.r()}, {m.r()}, {poly:#x}u)")
+diff --git a/recomp/nxrecomp/lift/tier2/neon.py b/recomp/nxrecomp/lift/tier2/neon.py
+index 97aeab2..8337b25 100644
+--- a/recomp/nxrecomp/lift/tier2/neon.py
++++ b/recomp/nxrecomp/lift/tier2/neon.py
+@@ -71,6 +71,13 @@ class NeonOps:
+         skind = fp_from_int or kind
+         d, m = self.regop(i, ops[0]), self.regop(i, ops[1])
+         ty = {("f", 32): "float", ("f", 64): "double"}.get((kind, bits), f"{'int' if kind == 's' else 'uint'}{bits}_t")
++        if kind == "f" and bits == 16:
++            # Half precision has no C++ lane type in V128 (the other emitters keep f16 as raw u16 bits and go through
++            # nx::f16_to_f32 / nx::f32_to_f16); added for the retail 3.0.1 sdk, whose Advanced SIMD code negates f16 lanes
++            # (HANDOVER 89). Without this the emitter writes r.f16[k] / S.f16[k], which do not exist.
++            e = subst(expr, a="nx::f16_to_f32(S.u16[k])")
++            return (f"{{ V128 S = c->v[{m.n}]; V128 r = nx::vzero(); for (int k = 0; k < {n}; k++) "
++                    f"r.u16[k] = nx::f32_to_f16(float({e})); c->v[{d.n}] = r; }}")
+         src = f"S.{skind}{bits}[k]" if ops[1].vector_index == -1 else f"S.{skind}{bits}[{ops[1].vector_index}]"
+         e = subst(expr, a=src)
+         return (f"{{ V128 S = c->v[{m.n}]; V128 r = nx::vzero(); for (int k = 0; k < {n}; k++) "

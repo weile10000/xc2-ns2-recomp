@@ -194,10 +194,11 @@ NXTEST(audout_play_two_buffers_release_and_count) {
     CHECK_EQ(out.call(6, nxsvc::Args().u64(0x1001)).get<uint8_t>(0), 0u);   // taken back: no longer contained
     CHECK(!wait_event(event, 0));                         // the event clears once every released tag is taken
 
-    // The sink received the 960 frames, opened stereo at 48 kHz on the first start.
-    CHECK_EQ(sink->total_frames, 960ull);
-    CHECK_EQ(sink->rate, 48000u);
-    CHECK_EQ(sink->channels, 2u);
+    // The device is NOT nxrt::audio::sink(): since 2026-11-21 audout plays through a device of its own (audio_out.cpp,
+    // own_sink) so a film's stream and the game's cannot take each other's voice. This test therefore cannot see the
+    // frames in the process-wide NullSink it installs above; what it verifies is the service's own accounting (the
+    // played-sample count, the queue depth, the tag round trip and the event). The device path is covered by
+    // test_svc_xaudio2.
     CHECK(out.call(2).ok());
 }
 

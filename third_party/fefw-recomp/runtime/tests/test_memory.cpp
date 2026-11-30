@@ -221,7 +221,10 @@ NXTEST(heap_commit_counts_each_page_once) {
     CHECK(mem::heap_commit(100, 2 * kPg));  // spans pages 0..2, all already committed
     CHECK_EQ(mem::heap_committed(), 3 * kPg);
     CHECK(mem::heap_decommit(0, kPg));
-    CHECK_EQ(mem::heap_committed(), 2 * kPg);
+    // Not refunded. These are a section view's pages, so VirtualFree(MEM_DECOMMIT) is refused and heap_decommit only
+    // makes the page PAGE_NOACCESS (memory.cpp); heap_committed() reports what the host is charged. The guest-visible
+    // effect is the fault on the next line, not a smaller number here.
+    CHECK_EQ(mem::heap_committed(), 3 * kPg);
     CHECK(!touch(mem::kHeapBase, false));          // decommitted page faults
     CHECK(touch(mem::kHeapBase + kPg, true));      // its neighbour does not
     CHECK(mem::heap_commit(0, kPg));               // recommit brings it back, usable
@@ -541,7 +544,9 @@ NXTEST(heap_decommit_then_protect_restores_access) {
     CHECK(mem::heap_commit(0, 4ull << 20));
     const uint64_t r = mem::kHeapBase + (1ull << 20);
     CHECK(mem::heap_decommit(1ull << 20, 128ull << 10));
-    CHECK_EQ(mem::heap_committed(), (4ull << 20) - (128ull << 10));
+    // Still charged to the host, for the reason spelled out in heap_commit_counts_each_page_once: a section view's
+    // pages cannot be given back, so decommit changes their protection and nothing else.
+    CHECK_EQ(mem::heap_committed(), 4ull << 20);
     CHECK(!mem::is_mapped(r, 128ull << 10));
     CHECK(!mem::is_mapped(r, kPg));
     CHECK(mem::is_mapped(mem::kHeapBase, 1ull << 20));           // neighbour below stays mapped

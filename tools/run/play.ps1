@@ -25,6 +25,9 @@ $ErrorActionPreference = 'Stop'
 $repo = Split-Path -Parent (Split-Path -Parent $PSScriptRoot)   # tools\run -> the checkout
 if (-not $ProfileFile) { $ProfileFile = Join-Path $repo ("config\\profiles\\" + $Profile + ".ini") }
 if (-not (Test-Path -LiteralPath $ProfileFile)) { throw "no profile at $ProfileFile" }
+# The name actually applied: -ProfileFile wins over -Profile, and a run that passes a file must not be recorded under the
+# default name (a benchmark profile used to show up as "dev" in the banner and in work\logs\launch-attempts.tsv).
+$profileName = [System.IO.Path]::GetFileNameWithoutExtension($ProfileFile)
 
 # A small ini reader: [section], key = value, # and ; comments. Paths resolve against the checkout.
 $cfg = @{}
@@ -122,7 +125,7 @@ if (-not $exefs -or -not (Test-Path -LiteralPath $exefs)) { throw "no exefs at $
 if (-not (Test-Path -LiteralPath $romfs)) { throw "no romfs at $romfs" }
 
 & pwsh -NoProfile -File (Join-Path $repo 'tools\\run\\build-stamp.ps1') -Exe $exe
-Write-Host ("profile {0}: {1} at {2} fps" -f $Profile, $exe, $fps)
+Write-Host ("profile {0}: {1} at {2} fps" -f $profileName, $exe, $fps)
 # A launch sometimes dies before the first frame, in the address allocator's second 60 GiB pass: MapPhysicalMemory
 # answers 0xD401 ("range holds other memory") and svcBreak ends the process (HANDOVER 171). It is a collision between
 # the two setup passes, not a broken build: the same exe starts on the next attempt. Retrying here is what the operator
@@ -142,7 +145,7 @@ function Add-LaunchRecord([int]$n, $run, [bool]$collision, [string]$logFile) {
     if (-not (Test-Path -LiteralPath $file)) {
         Set-Content -LiteralPath $file -Value (@('stamp', 'profile', 'exe', 'attempt', 'exit', 'vamm_d401', 'log') -join [char]9) -Encoding ascii
     }
-    $row = @((Get-Date -Format 'yyyy-MM-ddTHH:mm:ss'), $Profile, (Split-Path -Leaf $exe), $n, $run.ExitCode,
+    $row = @((Get-Date -Format 'yyyy-MM-ddTHH:mm:ss'), $profileName, (Split-Path -Leaf $exe), $n, $run.ExitCode,
              $(if ($collision) { 1 } else { 0 }), (Split-Path -Leaf $logFile))
     Add-Content -LiteralPath $file -Value ($row -join [char]9) -Encoding ascii
 }

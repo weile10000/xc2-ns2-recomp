@@ -12,7 +12,9 @@
 // Every command in a table has a handler: accepted-and-ignored (logged at Debug), an error result, or a real answer. No table command
 // falls through to kStubService. Two services have no table in the sources read, so their commands do fall through: pcm, and the IUser
 // that nfc:mf:u hands out. "banana" is a StubService by design.
+#include <array>
 #include <atomic>
+#include <chrono>
 #include <cstdio>
 #include <filesystem>
 #include <fstream>
@@ -23,12 +25,14 @@
 #include <memory>
 #include <mutex>
 #include <string>
+#include <thread>
 #include <utility>
 #include <vector>
 
 #include "nxrt/config.h"
 #include "nxrt/log.h"
 #include "nxrt/tt.h"
+#include "amiibo.h"
 #include "services_internal.h"
 
 #include <windows.h>
@@ -91,12 +95,11 @@ Handler refuse(uint32_t rc, const char* tag, const char* what) {
     };
 }
 
-// Events held for the process (signalled never: none of these services has an event to raise).
+// Events shared by the process for the stub services.
 struct MiscEvents {
     ServiceEvent aoc_list_changed;
     ServiceEvent aoc_purchased;
     ServiceEvent nfc_available, nfc_activate, nfc_deactivate;
-    ServiceEvent nfp_available, nfp_activate, nfp_deactivate;
 };
 MiscEvents& events() {
     static MiscEvents e;
@@ -797,63 +800,231 @@ std::shared_ptr<Service> make_nfc_user() {
     });
 }
 
-std::shared_ptr<Service> make_nfp_user() {
-    return make_iface("nn::nfp::detail::IUser", [](Service& s) {
-        // The object's State (Ryujinx IUser: NonInitialized 0, Initialized 1): GetState reports it, so a caller that checks it
-        // before nn::nfp::Initialize does not initialise twice (the SDK aborts on a second Initialize).
-        auto state = std::make_shared<std::atomic<uint32_t>>(0);
-        s.add_cmd(0, "Initialize", [state](Request&, Response&) -> uint32_t {
-            state->store(1);
-            NXLOG_D("nfp", "Initialize: state Initialized");
+constexpr uint64_t kNfpPlayerOne = 1;
+constexpr uint32_t kNfpInvalidArgument = res(115, 65);
+constexpr uint32_t kNfpWrongDeviceState = res(115, 73);
+constexpr uint32_t kNfpRegistrationUnavailable = res(115, 120);
+constexpr uint32_t kNfpApplicationAreaUnavailable = res(115, 128);
+
+enum class NfpDeviceState : uint32_t { Initialized, Searching, Found, Removed, Mounted, Unavailable };
+
+struct NfpSession {
+    NfpSession(amiibo::FindController find, amiibo::ScanTag scan)
+        : find(std::move(find)), scan(std::move(scan)) {}
+
+    const amiibo::FindController find;
+    const amiibo::ScanTag scan;
+    std::mutex probe_mutex;
+    std::chrono::steady_clock::time_point probe_expires{};
+    std::wstring controller;
+    // Serialize Scan/Stop/Finalize while allowing the worker to publish a tag.
+    std::mutex commands;
+    std::mutex mutex;
+    bool initialized = false;
+    NfpDeviceState device = NfpDeviceState::Initialized;
+    std::optional<amiibo::Tag> tag;
+    ServiceEvent activate, deactivate, available;
+    std::jthread worker; // Joins before the state and events are destroyed.
+
+    std::wstring controller_path() {
+        using Clock = std::chrono::steady_clock;
+        std::lock_guard lock(probe_mutex);
+        if (Clock::now() >= probe_expires) {
+            // Cache both a match and an empty result. The guest may poll even
+            // without a controller, and StartDetection shares ListDevices' probe.
+            controller = find();
+            probe_expires = Clock::now() + std::chrono::seconds(1);
+        }
+        return controller;
+    }
+
+    void stop(bool finalize = false) {
+        worker.request_stop();
+        if (worker.joinable()) worker.join();
+        std::lock_guard lock(mutex);
+        if (tag && !finalize) deactivate.signal();
+        if (finalize) {
+            deactivate.clear();
+            available.clear();
+            initialized = false;
+        }
+        tag.reset();
+        device = NfpDeviceState::Initialized;
+        activate.clear();
+    }
+
+    uint32_t start() {
+        std::lock_guard command_lock(commands);
+        {
+            std::lock_guard lock(mutex);
+            if (!initialized || (device != NfpDeviceState::Initialized
+                && device != NfpDeviceState::Removed && device != NfpDeviceState::Unavailable)) {
+                return kNfpWrongDeviceState;
+            }
+        }
+        const auto path = controller_path();
+        if (path.empty()) return kNfpNoDevice;
+        stop();
+        std::lock_guard lock(mutex);
+        deactivate.clear();
+        device = NfpDeviceState::Searching;
+        worker = std::jthread([this, path](std::stop_token stop) {
+            auto scanned = scan(path, stop);
+            std::lock_guard lock(mutex);
+            if (stop.stop_requested()) return;
+            if (!scanned) {
+                device = NfpDeviceState::Removed;
+                deactivate.signal();
+                NXLOG_D("nfp", "NFC scan ended without a readable amiibo");
+                return;
+            }
+            // Keep the result available for a single tap after the controller
+            // has returned to its normal input mode.
+            tag = std::move(scanned);
+            device = NfpDeviceState::Found;
+            activate.signal();
+            NXLOG_I("nfp", "Scanned an amiibo from the Bluetooth Pro Controller");
+        });
+        return 0;
+    }
+};
+
+template <size_t Size>
+uint32_t nfp_write_info(Request& req, const std::array<uint8_t, Size>& info) {
+    const auto buffer = req.out_buf(0);
+    if (!buffer.addr || buffer.size < Size) return kNfpInvalidArgument;
+    std::memcpy(buf_mut(buffer), info.data(), Size);
+    return 0;
+}
+
+} // namespace
+
+std::shared_ptr<Service> amiibo::make_nfp_user(FindController find, ScanTag scan) {
+    auto session = std::make_shared<NfpSession>(std::move(find), std::move(scan));
+    return make_iface("nn::nfp::detail::IUser", [session](Service& s) {
+        s.add_cmd(0, "Initialize", [session](Request&, Response&) -> uint32_t {
+            std::lock_guard lock(session->mutex);
+            session->initialized = true;
             return 0;
         });
-        s.add_cmd(1, "Finalize", [state](Request&, Response&) -> uint32_t {
-            state->store(0);
-            NXLOG_D("nfp", "Finalize: state NonInitialized");
+        s.add_cmd(1, "Finalize", [session](Request&, Response&) -> uint32_t {
+            std::lock_guard lock(session->commands);
+            session->stop(true);
             return 0;
         });
-        s.add_cmd(2, "ListDevices", [](Request& req, Response& rsp) -> uint32_t {
-            zero_buffer(req.out_buf(0));
-            rsp.push<int32_t>(0);
+        s.add_cmd(2, "ListDevices", [session](Request& req, Response& rsp) -> uint32_t {
+            const auto buffer = req.out_buf(0);
+            zero_buffer(buffer);
+            bool initialized;
+            {
+                std::lock_guard lock(session->mutex);
+                initialized = session->initialized;
+            }
+            const bool found = initialized && buffer.addr && buffer.size >= sizeof(kNfpPlayerOne)
+                && !session->controller_path().empty();
+            if (found) std::memcpy(buf_mut(buffer), &kNfpPlayerOne, sizeof(kNfpPlayerOne));
+            rsp.push<int32_t>(found ? 1 : 0);
             return 0;
         });
-        s.add_cmd(3, "StartDetection", nfp_no_device("nfp", "StartDetection"));
-        s.add_cmd(4, "StopDetection", nfp_no_device("nfp", "StopDetection"));
-        s.add_cmd(5, "Mount", nfp_no_device("nfp", "Mount"));
-        s.add_cmd(6, "Unmount", nfp_no_device("nfp", "Unmount"));
-        s.add_cmd(7, "OpenApplicationArea", nfp_no_device("nfp", "OpenApplicationArea"));
+
+        Handler start = [session](Request& req, Response&) -> uint32_t {
+            if (req.arg<uint64_t>(0) != kNfpPlayerOne) return kNfpNoDevice;
+            return session->start();
+        };
+        s.add_cmd(3, "StartDetection", start);
+        s.add_cmd(4, "StopDetection", [session](Request& req, Response&) -> uint32_t {
+            if (req.arg<uint64_t>(0) != kNfpPlayerOne) return kNfpNoDevice;
+            std::lock_guard lock(session->commands);
+            session->stop();
+            return 0;
+        });
+        s.add_cmd(5, "Mount", [session](Request& req, Response&) -> uint32_t {
+            if (req.arg<uint64_t>(0) != kNfpPlayerOne) return kNfpNoDevice;
+            std::lock_guard lock(session->mutex);
+            if (session->device != NfpDeviceState::Found) return kNfpWrongDeviceState;
+            const auto target = req.arg<uint32_t>(12);
+            NXLOG_I("nfp", "Mount target=%u", target);
+            if (req.arg<uint32_t>(8) != 0 || target < 1 || target > 3) return kNfpInvalidArgument;
+            if (target == 2) return kNfpWrongDeviceState;  // A RAM-only mount needs decrypted data.
+            session->device = NfpDeviceState::Mounted;
+            return 0;
+        });
+        s.add_cmd(6, "Unmount", [session](Request& req, Response&) -> uint32_t {
+            if (req.arg<uint64_t>(0) != kNfpPlayerOne) return kNfpNoDevice;
+            std::lock_guard lock(session->mutex);
+            if (session->device != NfpDeviceState::Mounted) return kNfpWrongDeviceState;
+            session->device = NfpDeviceState::Found;
+            return 0;
+        });
+        s.add_cmd(7, "OpenApplicationArea", [](Request&, Response&) { return kNfpApplicationAreaUnavailable; });
         s.add_cmd(8, "GetApplicationArea", nfp_no_device("nfp", "GetApplicationArea"));
         s.add_cmd(9, "SetApplicationArea", nfp_no_device("nfp", "SetApplicationArea"));
         s.add_cmd(10, "Flush", nfp_no_device("nfp", "Flush"));
         s.add_cmd(11, "Restore", nfp_no_device("nfp", "Restore"));
         s.add_cmd(12, "CreateApplicationArea", nfp_no_device("nfp", "CreateApplicationArea"));
-        s.add_cmd(13, "GetTagInfo", nfp_no_device("nfp", "GetTagInfo"));
-        s.add_cmd(14, "GetRegisterInfo", nfp_no_device("nfp", "GetRegisterInfo"));
+        s.add_cmd(13, "GetTagInfo", [session](Request& req, Response&) -> uint32_t {
+            if (req.arg<uint64_t>(0) != kNfpPlayerOne) return kNfpNoDevice;
+            std::lock_guard lock(session->mutex);
+            if (!session->tag) return kNfpWrongDeviceState;
+            std::array<uint8_t, 0x58> info{};
+            const auto& tag = *session->tag;
+            std::copy_n(tag.begin(), 3, info.begin());
+            std::copy_n(tag.begin() + 4, 4, info.begin() + 3);
+            info[0xa] = 7; // UID length
+            info[0x20] = 1; // ISO14443A
+            info[0x24] = 2; // NFC Forum Type 2
+            return nfp_write_info(req, info);
+        });
+        s.add_cmd(14, "GetRegisterInfo", [](Request&, Response&) { return kNfpRegistrationUnavailable; });
         s.add_cmd(15, "GetCommonInfo", nfp_no_device("nfp", "GetCommonInfo"));
-        s.add_cmd(16, "GetModelInfo", nfp_no_device("nfp", "GetModelInfo"));
-        s.add_cmd(17, "AttachActivateEvent", [](Request&, Response& rsp) -> uint32_t {
-            rsp.out_copy.push_back(events().nfp_activate.new_handle());
+        s.add_cmd(16, "GetModelInfo", [session](Request& req, Response&) -> uint32_t {
+            if (req.arg<uint64_t>(0) != kNfpPlayerOne) return kNfpNoDevice;
+            std::lock_guard lock(session->mutex);
+            if (session->device != NfpDeviceState::Mounted) return kNfpWrongDeviceState;
+            const auto& tag = *session->tag;
+            // Public model fields in NTAG215 order: character, variant, form, model, series.
+            std::array<uint8_t, 0x40> info{};
+            std::copy_n(tag.begin() + 0x54, 4, info.begin());
+            info[4] = tag[0x59]; // The model number is big-endian on the tag.
+            info[5] = tag[0x58];
+            info[6] = tag[0x5a];
+            return nfp_write_info(req, info);
+        });
+        s.add_cmd(17, "AttachActivateEvent", [session](Request&, Response& rsp) -> uint32_t {
+            rsp.out_copy.push_back(session->activate.new_handle());
             return 0;
         });
-        s.add_cmd(18, "AttachDeactivateEvent", [](Request&, Response& rsp) -> uint32_t {
-            rsp.out_copy.push_back(events().nfp_deactivate.new_handle());
+        s.add_cmd(18, "AttachDeactivateEvent", [session](Request&, Response& rsp) -> uint32_t {
+            rsp.out_copy.push_back(session->deactivate.new_handle());
             return 0;
         });
-        s.add_cmd(19, "GetState", [state](Request&, Response& rsp) -> uint32_t {
-            rsp.push<uint32_t>(state->load());
+        s.add_cmd(19, "GetState", [session](Request&, Response& rsp) -> uint32_t {
+            std::lock_guard lock(session->mutex);
+            rsp.push<uint32_t>(session->initialized ? 1 : 0);
             return 0;
         });
-        s.add_cmd(20, "GetDeviceState", nfp_no_device("nfp", "GetDeviceState"));
-        s.add_cmd(21, "GetNpadId", nfp_no_device("nfp", "GetNpadId"));
+        s.add_cmd(20, "GetDeviceState", [session](Request& req, Response& rsp) -> uint32_t {
+            if (req.arg<uint64_t>(0) != kNfpPlayerOne) return kNfpNoDevice;
+            std::lock_guard lock(session->mutex);
+            rsp.push(session->device);
+            return 0;
+        });
+        s.add_cmd(21, "GetNpadId", [](Request& req, Response& rsp) -> uint32_t {
+            if (req.arg<uint64_t>(0) != kNfpPlayerOne) return kNfpNoDevice;
+            rsp.push<uint32_t>(0); // Player 1
+            return 0;
+        });
         s.add_cmd(22, "GetApplicationAreaSize", nfp_no_device("nfp", "GetApplicationAreaSize"));
-        s.add_cmd(23, "GetAvailabilityChangeEventHandle", [](Request&, Response& rsp) -> uint32_t {
-            rsp.out_copy.push_back(events().nfp_available.new_handle());
+        s.add_cmd(23, "GetAvailabilityChangeEventHandle", [session](Request&, Response& rsp) -> uint32_t {
+            rsp.out_copy.push_back(session->available.new_handle());
             return 0;
         });
         s.add_cmd(24, "RecreateApplicationArea", nfp_no_device("nfp", "RecreateApplicationArea"));
-        s.add_cmd(25, "StartDetectionWithFilter", nfp_no_device("nfp", "StartDetectionWithFilter"));
+        s.add_cmd(25, "StartDetectionWithFilter", start);
     });
 }
+
+namespace {
 
 // IUserManager of nfc:user, nfc:mf:u and nfp:user: CreateUserInterface returns the user object for that service. The nfc:mf:u
 // IUser has no command table here (its ids are not in the sources read), so its commands answer kStubService.
@@ -1123,7 +1294,11 @@ void register_misc() {
     add("irs", [] { return make_irs(); });
     add("nfc:user", [] { return make_user_manager("nn::nfc::detail::IUserManager", &make_nfc_user); });
     add("nfc:mf:u", [] { return make_user_manager("nn::nfc::mifare::detail::IUserManager", &make_mifare_user); });
-    add("nfp:user", [] { return make_user_manager("nn::nfp::detail::IUserManager", &make_nfp_user); });
+    add("nfp:user", [] {
+        return make_user_manager("nn::nfp::detail::IUserManager", [] {
+            return amiibo::make_nfp_user(amiibo::find_controller, amiibo::scan);
+        });
+    });
     add("ectx:aw", [] { return make_ectx(); });
     add("pcm", [] { return make_iface("pcm", [](Service&) {}); });
     add("banana", [] { return std::make_shared<BananaService>(); });
@@ -1147,9 +1322,6 @@ void misc_reset() {
     e.nfc_available.clear();
     e.nfc_activate.clear();
     e.nfc_deactivate.clear();
-    e.nfp_available.clear();
-    e.nfp_activate.clear();
-    e.nfp_deactivate.clear();
 }
 
 }  // namespace nxrt::services

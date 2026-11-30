@@ -19,6 +19,7 @@
 #include "nxrt/gauge.h"
 #include "nxrt/log.h"
 #include "nxrt/module.h"
+#include "nxrt/tl_counts.h"
 
 namespace nxrt {
 namespace {
@@ -38,7 +39,11 @@ std::unique_ptr<Entry> g_owned[kMaxListed];           // owns the entries, regis
 std::atomic<Entry*> g_list[kMaxListed];               // the same, for lock-free readers: entries [0, g_count) are valid
 std::atomic<size_t> g_count{0};
 std::atomic<Entry*> g_by_index[kMaxModules];
-std::atomic<uint64_t> g_import_calls{0};
+// Imports through the registry, counted per thread (tl_counts.h): every guest thread calls imports at a high rate, and one shared
+// counter made each call a cache-line transfer between cores (host_import was 8.3 % of the game thread's busy samples in the plains
+// flame graph, and _Atomic_integral a further 5.2 %).
+struct ImportCountTag {};
+TlCounts<1, ImportCountTag> g_import_counts;
 std::mutex g_type_lock;                               // resolved imported typeinfo slots (ABI 3 NxEh.type_syms), keyed by slot address
 std::unordered_map<const uint64_t*, uint64_t> g_type_cache;
 
@@ -50,7 +55,7 @@ struct GaugeHook {
     ~GaugeHook() { nxrt::gauge_unregister(name); }
 };
 GaugeHook gauge_nx_modules("core.nx_modules", [] { return static_cast<int64_t>(g_count.load(std::memory_order_acquire)); });
-GaugeHook gauge_import_calls("core.import_calls", [] { return static_cast<int64_t>(g_import_calls.load(std::memory_order_relaxed)); });
+GaugeHook gauge_import_calls("core.import_calls", [] { return static_cast<int64_t>(g_import_counts.total()); });
 GaugeHook gauge_type_cache("core.type_cache", [] {   // resolved typeinfo slots (only grows)
     std::lock_guard<std::mutex> lk(g_type_lock);
     return static_cast<int64_t>(g_type_cache.size());
@@ -192,7 +197,7 @@ void nxmodules_clear() {
         g_list[k].store(nullptr);
         g_owned[k].reset();
     }
-    g_import_calls = 0;
+    g_import_counts.clear();
     std::lock_guard<std::mutex> tk(g_type_lock);
     g_type_cache.clear();
 }
@@ -256,10 +261,10 @@ void import_cache_invalidate() {
     invalidate_caches_locked();
 }
 
-uint64_t import_calls() { return g_import_calls.load(std::memory_order_relaxed); }
+uint64_t import_calls() { return g_import_counts.total(); }
 
 namespace detail {
-void count_import() { g_import_calls.fetch_add(1, std::memory_order_relaxed); }
+void count_import() { g_import_counts.add(0); }
 }  // namespace detail
 
 }  // namespace nxrt

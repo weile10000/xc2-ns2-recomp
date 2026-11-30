@@ -77,7 +77,7 @@ not help, because the driver really did fault.
 
 ## The frame rate is wrong
 
-**30 fps instead of 60.** The game paces itself at 30 Hz unless told otherwise: `tools\run\play-301.cmd -60`.
+**30 fps instead of 60.** The game paces itself at 30 Hz unless told otherwise: `app\tools\run\play-301.cmd -60`.
 
 **Well under 60 everywhere.** Check the internal resolution first: the game runs dynamic resolution between 360p
 and 720p and the upscaler works from that. `[gfx] log_fps = 1` shows the frame time; `[nvn] replay_stats = 60`

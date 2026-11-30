@@ -868,6 +868,61 @@ bool copyable(const Mirror& m, uint64_t i, uint32_t now) {
     return bit_get(m.want, i) && !page_valid(m, i) && !new_get(m, i) && m.hot_until[static_cast<size_t>(i)] <= now && !mem::ww::page_banned(m.ww, i);
 }
 
+// [nvn] mirror_valid_s (default 60; 0 = off): how long a page may stay valid without being copied again.
+//
+// A valid page is armed, so every write-watch poll walks it. Nothing ever released one: the pages the game uploads once (textures,
+// meshes, static buffers) stay armed for the whole session, and in a long one the poll grew from 0.7 ms to 11-15 ms a frame while the
+// frame rate fell from 60 to 36 (issue #115, measured over 113 minutes: "valid" went 201 MiB -> 1068 MiB with the mirror count flat at
+// 15, so it was not a leak). Releasing a page costs nothing but one copy the next time a draw binds it, so the armed set follows the
+// working set instead of everything ever touched. The sweep is bounded per submission so a big pool cannot stall one frame.
+constexpr int64_t kSweepBudgetNs = 1000000;    // 1 ms of releases per sweep: each is a VirtualProtect, and this runs at a submit
+
+uint32_t valid_age_presents() {
+    static const uint32_t v = [] {
+        const int64_t s = config_get_int("nvn", "mirror_valid_s", 60);
+        const int64_t presents = s > 0 ? s * 60 : 0;   // the counter is presents; 60 fps is the target this pool code already assumes
+        return static_cast<uint32_t>(presents > 0x7fffffff ? 0x7fffffff : presents);
+    }();
+    return v;
+}
+
+void sweep_stale_pages(uint32_t now) {
+    const uint32_t age = valid_age_presents();
+    if (!age) return;
+    static uint32_t last = 0;
+    if (now - last < 60) return;                   // once a second at 60 fps: a millisecond at a time drains a big pool in minutes
+    last = now;
+    const auto t0 = std::chrono::steady_clock::now();
+    uint64_t released = 0, scanned = 0, old = 0, valid = 0, used = 0;
+    std::lock_guard<std::mutex> lk(g_cap_mu);      // a game-thread capture holds this while it names pages
+    for (Mirror* mp : g_mirrors) {
+        Mirror& m = *mp;
+        if (!m.ww || m.npages == 0) continue;
+        for (uint64_t p = 0; p < m.npages; ++p) {
+            ++scanned;
+            const uint32_t c = m.copied_at[static_cast<size_t>(p)];
+            if (!c || now - c <= age) continue;
+            ++old;
+            if (!page_valid(m, p)) continue;        // the CPU wrote it: already not valid
+            ++valid;
+            if (!bit_get(m.used, p)) continue;      // never read from the copy: the normal path already handles it
+            ++used;
+            mem::ww::release_written(m.ww, p);      // not armed, not valid, written: the next bind copies it once more
+            m.copied_at[static_cast<size_t>(p)] = 0;
+            bit_put(m.used, p, false);
+            ++released;
+            if (std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - t0).count() >= kSweepBudgetNs) break;
+        }
+        if (std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - t0).count() >= kSweepBudgetNs) break;
+    }
+    if (released || std::getenv("NXRT_MIRROR_SWEEP_DIAG")) {
+        NXLOG_I(kTag, "pool sweep: mirrors %zu, scanned %llu, older %llu, valid %llu, used %llu, released %llu (age %u presents)",
+                g_mirrors.size(), static_cast<unsigned long long>(scanned), static_cast<unsigned long long>(old),
+                static_cast<unsigned long long>(valid), static_cast<unsigned long long>(used),
+                static_cast<unsigned long long>(released), age);
+    }
+}
+
 void log_summary(uint32_t now) {
     static uint32_t last = 0;
     if (now - last < 1200) return;
@@ -1907,6 +1962,7 @@ void mirror_begin_submit(Frame& f, bool on) {
     }
     const uint32_t now = presents_now();
     log_summary(now);
+    sweep_stale_pages(now);
     g_cur_frame = &f;
     g_snap_used = 0;
     g_snap_cache.clear();

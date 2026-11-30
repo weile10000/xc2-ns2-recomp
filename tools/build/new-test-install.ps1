@@ -57,6 +57,28 @@ if ($Nup) {
     Write-Host 'check   the install'
     & pwsh -NoProfile -File $verify -Path $target -ExpectedSpirv $ExpectedSpirv
     if ($LASTEXITCODE -ne 0) { throw "the install failed verify-package.ps1: $target" }
+    # The engine moved the package payload into app/ on that first run (it was called with --repo $target, which is a
+    # flat package): the program files live under app/, the player's data stays at the root, and an update only swaps
+    # app/. Assert both halves, or the layout is only ever checked by hand.
+    Write-Host 'check   the app/ layout'
+    foreach ($rel in @('app\tools\python\python.exe', 'app\engine\xc2_setup.py', 'app\runtime\xc2_rt.dll')) {
+        if (-not (Test-Path -LiteralPath (Join-Path $target $rel) -PathType Leaf)) {
+            throw ("the install has no {0}: the setup did not move the package payload into app\ (see setup.log)" -f $rel)
+        }
+    }
+    foreach ($d in @('runtime', 'tools', 'engine', 'xc2', 'third_party')) {
+        $stale = Join-Path $target $d
+        if (Test-Path -LiteralPath $stale) {
+            throw ("the payload directory {0} is still at the root beside app\: the launcher and the engine could each pick a different copy" -f $stale)
+        }
+    }
+    # The other half of the same promise: what is not the payload stays at the root.
+    foreach ($d in @('fonts', 'licenses')) {
+        if (-not (Test-Path -LiteralPath (Join-Path $target $d) -PathType Container)) {
+            throw ("the setup moved {0}\ into app\: it is not payload and must stay at the root" -f $d)
+        }
+    }
+    Write-Host '        ok: payload under app\, player data and fonts/licenses at the root'
 }
 
 Write-Host ''

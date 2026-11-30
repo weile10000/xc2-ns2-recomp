@@ -1410,12 +1410,29 @@ void tab_controls(UiHost& host, const LiveStatus& live, Page& p, float bottom_h)
 
     pane_begin("tab_controls", bottom_h);
 
-    card_group("手柄参数设置 (应用后实时生效)", "Gamepad Tuning (Live)");
-    if (card_toggle("abxy_lbl", "按键按标识映射 (Xbox A = Switch A)", "Buttons by label (A=A)",
-                    "开启：Xbox 手柄下键 A 对应 Switch A（确认）、右键 B 对应取消。关闭：按任天堂物理位置，右键对应 A（确认）、下键对应 B（取消）。",
-                    "On: Xbox bottom A acts as Switch A. Off: Nintendo positional layout (east button = Switch A).",
-                    &pad.label_abxy, false, true)) {
-        mark(p);
+    card_group("手柄参数设置 (实时生效)", "Gamepad Tuning (Live)");
+    {
+        static const char* const kPromptZh[] = {"自动识别 (推荐)", "任天堂 Switch", "微软 Xbox", "索尼 PlayStation"};
+        static const char* const kPromptEn[] = {"Auto (recommended)", "Nintendo Switch", "Xbox", "PlayStation"};
+        int ps_idx = 0;
+        switch (p.edit.prompts.style) {
+            case PromptStyle::Switch:      ps_idx = 1; break;
+            case PromptStyle::Xbox:        ps_idx = 2; break;
+            case PromptStyle::PlayStation: ps_idx = 3; break;
+            default:                       ps_idx = 0; break;
+        }
+        if (card_choice("prompt_style", "手柄类型", "Controller",
+                        "只需选择你正在使用的手柄（或保持自动识别）。微软/索尼手柄在菜单与大地图自动采用 A/× 确定、B/○ 取消，进入战斗后自动切换为与手柄位置对齐的菱形战技盘与 QTE 提示，切换立即生效。",
+                        "Pick your controller (or leave on Auto). Xbox/PlayStation use A/Cross to confirm and B/Circle to cancel outside battle, and automatically align battle arts diamond & QTE prompts in combat.",
+                        &ps_idx, kPromptZh, kPromptEn, 4, false, true)) {
+            static const PromptStyle kMap[] = {PromptStyle::Auto, PromptStyle::Switch, PromptStyle::Xbox, PromptStyle::PlayStation};
+            p.edit.prompts.style = kMap[ps_idx];
+            p.edit.pad.label_abxy = false;
+            Settings cur = host.settings();
+            cur.prompts.style = p.edit.prompts.style;
+            cur.pad.label_abxy = false;
+            host.apply(cur);
+        }
     }
     if (card_slider_f("ls_dz", "左摇杆死区", "Left stick dead zone",
                       "过滤左摇杆（移动）中心轻微漂移，数值越大需要推得越远才开始响应。",

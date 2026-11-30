@@ -27,16 +27,31 @@ function Absent([string]$rel) {
 if (-not (Test-Path -LiteralPath $Path)) { throw "no such tree: $Path" }
 $Path = (Resolve-Path -LiteralPath $Path).Path
 if ($Mode -eq 'auto') {
-    $Mode = if ((Test-Path -LiteralPath (Join-Path $Path 'setup_state.tsv')) -or (Test-Path -LiteralPath (Join-Path $Path 'xc2_boot.exe'))) { 'installed' } else { 'package' }
+    # An install is one that was set up, or one the launcher has already migrated to app/ (the payload moves before
+    # the first Set up, so the two markers are independent). Everything else is a package tree, which stays flat.
+    $isInstall = (Test-Path -LiteralPath (Join-Path $Path 'setup_state.tsv')) -or
+                 (Test-Path -LiteralPath (Join-Path $Path 'xc2_boot.exe')) -or
+                 (Test-Path -LiteralPath (Join-Path $Path 'app\tools\python\python.exe'))
+    $Mode = if ($isInstall) { 'installed' } else { 'package' }
 }
 Write-Host ("verify " + $Mode + ": " + $Path)
+
+# ---- where the package payload lives -------------------------------------------------------------------------------
+# A release zip is flat, because an older launcher refuses any other shape (update.rs checks runtime/xc2_rt.dll,
+# engine/xc2_setup.py and tools/python/python.exe at the zip root). The launcher moves those five shipped trees into
+# app/ on first start, so an installed tree is checked in app/ and a package tree is checked flat. A legacy install
+# that has not been migrated yet is still legitimate and is checked flat too.
+$Payload = ''
+if ($Mode -eq 'installed' -and (Test-Path -LiteralPath (Join-Path $Path 'app\tools\python\python.exe'))) { $Payload = 'app' }
+function P([string]$rel) { if ($Payload) { Join-Path $Payload $rel } else { $rel } }
+if ($Payload) { Write-Host '  note  payload in app\ (installed layout)' }
 
 # ---- what every tree carries ---------------------------------------------------------------------------------------
 Need 'README.txt'
 Need 'RELEASE-NOTES.md'
 Need 'licenses'
 Need 'xc2-launcher.exe'
-Need (Join-Path 'runtime' 'xc2_rt.dll')
+Need (P (Join-Path 'runtime' 'xc2_rt.dll'))
 # The film's hardware decoders. The runtime loads them from its own directory and the setup copies every runtime DLL
 # beside the exe; a package that lost them still runs, but every 4K opening drops to the CPU decoders (§237, issue #2).
 $ffDlls = @('avcodec-63.dll', 'avformat-63.dll', 'avutil-61.dll', 'swresample-7.dll', 'swscale-10.dll')
@@ -44,16 +59,21 @@ function MaybeNeed([string]$rel) {
     if ($AllowNoFFmpeg) { Write-Host ("  skip  " + $rel + " (no FFmpeg, on purpose)") } else { Need $rel }
 }
 if ($Mode -eq 'package') {
-    foreach ($n in $ffDlls) { MaybeNeed (Join-Path 'runtime' $n) }
+    foreach ($n in $ffDlls) { MaybeNeed (P (Join-Path 'runtime' $n)) }
     # The bundled overlay face: without it a machine with no Chinese or Korean system font draws '?' for every HUD
     # string taken from the game's message tables (overlay.cpp).
     Need (Join-Path 'fonts' 'SourceHanSansSC-Regular.otf')
-} elseif (Test-Path -LiteralPath (Join-Path $Path 'runtime\avcodec-63.dll')) {
+    # The version of this payload (#92 phase 2). The launcher compares it with the marker inside app/, which is how a
+    # package unpacked by hand over an existing install replaces app/ instead of being silently ignored.
+    Need 'PAYLOAD-VERSION'
+    $pv = (Get-Content -LiteralPath (Join-Path $Path 'PAYLOAD-VERSION') -Raw).Trim()
+    if ($pv) { Ok ('payload version ' + $pv) } else { Fail 'PAYLOAD-VERSION is empty' }
+} elseif (Test-Path -LiteralPath (Join-Path $Path (P 'runtime\avcodec-63.dll'))) {
     # An install made from a package that carries them must have them beside the exe: that is where Windows looks,
     # and an in-place upgrade used to leave them behind (0xC0000135, issue #2).
     foreach ($n in $ffDlls) { MaybeNeed $n }
 }
-Need (Join-Path 'engine' 'xc2_setup.py')
+Need (P (Join-Path 'engine' 'xc2_setup.py'))
 
 # ---- what must never be in either ----------------------------------------------------------------------------------
 # Our own binaries never ship with symbols. The bundled tools may keep theirs: a .pdb under tools\ is the
@@ -63,7 +83,7 @@ Need (Join-Path 'engine' 'xc2_setup.py')
 $logAllowed = ($Mode -eq 'installed')
 $forbidden = Get-ChildItem -LiteralPath $Path -Recurse -File -Force -ErrorAction SilentlyContinue | Where-Object {
     $rel = $_.FullName.Substring($Path.Length + 1)
-    ($_.Name -like '*.pdb' -and $rel -notlike 'tools\*') -or ($_.Name -like 'nxrt.log*' -and -not $logAllowed) -or
+    ($_.Name -like '*.pdb' -and $rel -notlike 'tools\*' -and $rel -notlike 'app\tools\*') -or ($_.Name -like 'nxrt.log*' -and -not $logAllowed) -or
     $_.Name -like 'stall_*.txt' -or $_.Name -like '*.bak-*' -or $_.Name -like '*.ilk' -or $_.Name -like '*.dmp' -or $_.Name -eq 'core'
 }
 if ($forbidden) {
@@ -71,7 +91,7 @@ if ($forbidden) {
 } else { Ok 'no pdb, log, stall or backup files' }
 
 if ($Mode -eq 'package') {
-    foreach ($d in 'setup_state.tsv', 'xc2_boot.exe', 'shader_cache', 'nup_dump', 'exefs', 'romfs', 'save', 'work', 'setup.log', 'nxrt.ini') {
+    foreach ($d in 'setup_state.tsv', 'xc2_boot.exe', 'shader_cache', 'nup_dump', 'exefs', 'romfs', 'save', 'work', 'setup.log', 'nxrt.ini', 'app') {
         Absent $d
     }
     Ok 'package mode: no install artefacts'
@@ -79,6 +99,15 @@ if ($Mode -eq 'package') {
     Need 'xc2_boot.exe'
     Need 'setup_state.tsv'
     Need 'nxrt.ini'
+    # The payload lives in exactly one place. Half a migration is worse than none: the launcher would load tools from
+    # app/ while an older copy of runtime/ still sits at the root, and the next update would leave both behind.
+    if ($Payload) {
+        foreach ($d in 'runtime', 'tools', 'engine', 'xc2', 'third_party') {
+            if (Test-Path -LiteralPath (Join-Path $Path $d)) { Fail ("the payload is in two places: " + $d + "\ is still at the root beside app\") }
+        }
+    } else {
+        Write-Host '  note  flat install (no app\ yet: the launcher moves the payload on the next start)'
+    }
     $state = Get-Content -LiteralPath (Join-Path $Path 'setup_state.tsv') -Raw
     if ($state -match 'finished\s+1') { Ok 'setup finished' } else { Fail "setup_state.tsv does not say finished: $($state.Trim())" }
     # build.json is the only thing that ties an exe to a commit: check it when the caller names one.

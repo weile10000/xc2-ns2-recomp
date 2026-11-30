@@ -32,7 +32,10 @@ bool hle_is_thunk(uint64_t addr);
 const char* hle_name_at(uint64_t addr);                   // name behind a thunk address or nullptr
 size_t hle_count();
 size_t hle_stub_count();                                  // thunks that are logging stubs (no handler)
-uint64_t hle_calls(uint64_t addr);                        // times the thunk at addr has been called
+// Times the thunk at addr went through the REPORTING path: a logging stub, or any call while [hle] trace is on. The
+// hot path dispatches straight from a flat table and deliberately does not count (zero LOCK XADD, 2026-11-25), so a
+// plain handler reads 0 here unless it is traced. The only consumer is the stub report in runtime.cpp.
+uint64_t hle_calls(uint64_t addr);
 struct HleInfo { std::string name; uint64_t calls = 0; bool stub = false; };
 std::vector<HleInfo> hle_list();                          // every thunk, in creation order (end-of-run report)
 void hle_clear();                                         // tests only

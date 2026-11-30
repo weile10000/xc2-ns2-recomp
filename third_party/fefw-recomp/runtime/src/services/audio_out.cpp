@@ -7,7 +7,8 @@
 // OpenAudioOut and the Flush result.
 // Layouts and result codes: https://switchbrew.org/wiki/Audio_services and https://switchbrew.org/wiki/Error_codes (module 153).
 // Playback runs on one thread per started stream (Pro Audio priority, 1 ms timer, 1 ms poll), as the DSP does on hardware: every
-// appended buffer goes to nxrt::audio::sink() as soon as it is appended, and its tag is released when the sink's own device clock has
+// appended buffer goes to the stream's OWN device (own_sink below, not the process-wide nxrt::audio::sink()) as soon as it is
+// appended, and its tag is released when that device's clock has
 // played it, less [audio] out_latency_ms (default 30): the guest refills that much early, so the sink always holds the guest's queue
 // plus that margin and never starves between two guest buffers (XAudio2 pulls 10 ms at a time). A sink without a device clock (null),
 // a sink that was reopened under the stream, or a device that has not moved for 200 ms falls back to the host clock on an absolute
@@ -104,8 +105,9 @@ uint32_t pick_out_channels(uint32_t asked) { return asked == 6 ? 6 : 2; }
 uint32_t pick_in_channels(uint32_t asked) { return asked == 1 || asked == 4 || asked == 6 ? asked : 2; }
 
 // ---- host sink ------------------------------------------------------------------------------------------------------------
-// One sink for every stream: it is opened on the first start with the work's rate and channel count, and opened again when
-// a stream asks for another format or the active sink was replaced (nxrt::audio::set_sink).
+// One sink for every audout stream: opened on the first start with the work's rate and channel count, and opened again when
+// a stream asks for another format. It is audout's own device, not nxrt::audio::sink(), so a film's stream and the game's
+// cannot take each other's voice (2026-11-21).
 struct HostSink {
     std::mutex mu;                                   // guards the fields below and every call into the sink
     std::shared_ptr<nxrt::audio::AudioSink> sink;    // the sink opened last
