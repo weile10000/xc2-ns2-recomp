@@ -76,27 +76,37 @@ struct Sym {
     uint64_t addr;  // runtime address of the symbol in this exe
 };
 
-// One symbol row in the layout lld-link writes; the Rva+Base column is the address rebased to the preferred base.
-std::string entry_line(const Sym& s) {
+// One symbol row in the layout lld-link writes; the Rva+Base column is the address rebased to the base the map assumes.
+std::string entry_line(const Sym& s, uint64_t base, uint64_t preferred) {
     char rva[32];
-    std::snprintf(rva, sizeof rva, "%016llX", static_cast<unsigned long long>(s.addr - exe_base() + kPreferred));
+    std::snprintf(rva, sizeof rva, "%016llX", static_cast<unsigned long long>(s.addr - base + preferred));
     return " 0001:00000000 " + s.name + " " + rva + "     test.obj\r\n";
 }
 
-// Map text with a section table (so the CODE filter applies), a Publics table and a Static symbols table.
-std::string make_map(const std::vector<Sym>& publics, const std::vector<Sym>& statics = {}) {
+// Map text with a section table (so the CODE filter applies), a Publics table and a Static symbols table. `base` is where
+// the image is loaded now and `preferred` the address its map was written for: the same for this exe, different for a
+// module Windows placed somewhere else.
+std::string make_map_at(const std::vector<Sym>& publics, const std::vector<Sym>& statics, uint64_t base,
+                        uint64_t preferred) {
+    char pref[64];
+    std::snprintf(pref, sizeof pref, " Preferred load address is %016llX\r\n\r\n",
+                  static_cast<unsigned long long>(preferred));
     std::string t;
     t += " nxrt_tests\r\n\r\n";
     t += " Timestamp is 6ad920f5 (Wed Oct 21 15:30:45 2026)\r\n\r\n";
-    t += " Preferred load address is 0000000140000000\r\n\r\n";
+    t += pref;
     t += " Start         Length     Name                   Class\r\n";
     t += " 0001:00000000 00001968H .text                   CODE\r\n\r\n";
     t += "  Address         Publics by Value              Rva+Base               Lib:Object\r\n\r\n";
-    for (const auto& s : publics) t += entry_line(s);
+    for (const auto& s : publics) t += entry_line(s, base, preferred);
     t += "\r\n entry point at         0001:00000100\r\n\r\n";
     t += " Static symbols\r\n\r\n";
-    for (const auto& s : statics) t += entry_line(s);
+    for (const auto& s : statics) t += entry_line(s, base, preferred);
     return t;
+}
+
+std::string make_map(const std::vector<Sym>& publics, const std::vector<Sym>& statics = {}) {
+    return make_map_at(publics, statics, exe_base(), kPreferred);
 }
 
 }  // namespace
@@ -263,5 +273,91 @@ NXTEST(guest_names_rename_the_maps_lifted_entries) {
     CHECK_EQ(nxrt::symbols_load_guest_names_text(""), 0u);
     nxrt::symbols_load_map_text(make_map({{lifted, a}}));
     CHECK_EQ(nxrt::symbols_lookup(a).symbol, std::string(lifted));
+}
+
+// Maps of modules other than the exe. The release split keeps the runtime in xc2_rt.dll and Zig gives its exe no map at
+// all, so the DLL's map is the only table that can name the runtime frames of a freeze dump. kernel32 stands in for it:
+// a real module at a real address, with a map a test can fabricate.
+
+NXTEST(image_map_names_frames_in_another_module) {
+    HMODULE k = GetModuleHandleA("kernel32.dll");
+    REQUIRE(k != nullptr);
+    FARPROC p = GetProcAddress(k, "Sleep");
+    REQUIRE(p != nullptr);
+    const uint64_t base = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(k));
+    const uint64_t addr = fn_addr(p);
+    // The map assumes the base Windows actually used, which is what a DLL map written for its preferred base looks like
+    // once the loader has placed it somewhere else: only the Rva+Base column matters, and it is relative to that base.
+    CHECK_EQ(nxrt::symbols_load_image_map_text(k, make_map_at({{"sleep_marker", addr}}, {}, base, base)), 1u);
+    CHECK_EQ(nxrt::symbols_image_count(), 1u);
+
+    auto s = nxrt::symbols_lookup(addr);
+    CHECK_EQ(s.symbol, std::string("sleep_marker"));
+    CHECK(s.from_map);
+    CHECK_EQ(s.sym_offset, 0u);
+    CHECK_EQ(s.offset, addr - base);
+    CHECK(lower(s.module) == "kernel32.dll");
+    auto in = nxrt::symbols_lookup(addr + 4);
+    CHECK_EQ(in.symbol, std::string("sleep_marker"));
+    CHECK_EQ(in.sym_offset, 4u);
+    CHECK(nxrt::symbols_describe(addr + 4).find("(sleep_marker+0x4)") != std::string::npos);
+
+    // Unloading the map puts the module back to name+offset.
+    CHECK_EQ(nxrt::symbols_load_image_map_text(k, std::string()), 0u);
+    CHECK_EQ(nxrt::symbols_image_count(), 0u);
+    auto gone = nxrt::symbols_lookup(addr);
+    CHECK(gone.symbol.empty());
+    CHECK(!gone.from_map);
+}
+
+NXTEST(image_map_leaves_the_exe_table_alone) {
+    const uint64_t a = fn_addr(&nxrt_symtest_marker);
+    nxrt::symbols_load_map_text(make_map({{"nxrt_symtest_marker", a}}));
+    HMODULE k = GetModuleHandleA("kernel32.dll");
+    REQUIRE(k != nullptr);
+    FARPROC p = GetProcAddress(k, "Sleep");
+    REQUIRE(p != nullptr);
+    const uint64_t base = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(k));
+    CHECK_EQ(nxrt::symbols_load_image_map_text(k, make_map_at({{"sleep_marker", fn_addr(p)}}, {}, base, base)), 1u);
+
+    CHECK_EQ(nxrt::symbols_lookup(a).symbol, std::string("nxrt_symtest_marker"));
+    CHECK_EQ(nxrt::symbols_lookup(fn_addr(p)).symbol, std::string("sleep_marker"));
+    // The report names the maps, one entry per module: the start-up log line is built from it. The module name comes
+    // from GetModuleFileNameA, which reports the on-disk casing (KERNEL32.DLL), so the comparison is case-folded.
+    const std::string report = lower(nxrt::symbols_maps_report());
+    CHECK(report.find("kernel32.dll: 1 symbols from (map text)") != std::string::npos);
+    CHECK(report.find(lower(exe_name()) + ": 1 symbols from") != std::string::npos);
+
+    nxrt::symbols_load_image_map_text(k, std::string());
+    CHECK_EQ(nxrt::symbols_image_count(), 0u);
+}
+
+NXTEST(image_map_of_another_build_is_refused) {
+    HMODULE k = GetModuleHandleA("kernel32.dll");
+    REQUIRE(k != nullptr);
+    if (GetFileAttributesA(map_path().c_str()) == INVALID_FILE_ATTRIBUTES) {
+        nxtest::skip("no map");
+        return;
+    }
+    // A real map of this build - of this exe, not of kernel32. Its timestamp is the exe's, so it must be refused: a map
+    // that names the wrong image is worse than an offset (a five-day-old xc2_rt.map beside a fresh DLL, 2026-12-01).
+    CHECK_EQ(nxrt::symbols_load_image_map(k, map_path().c_str()), 0u);
+    CHECK_EQ(nxrt::symbols_image_count(), 0u);
+    FARPROC p = GetProcAddress(k, "Sleep");
+    REQUIRE(p != nullptr);
+    CHECK(nxrt::symbols_lookup(fn_addr(p)).symbol.empty());
+}
+
+NXTEST(image_map_missing_file_leaves_module_unnamed) {
+    HMODULE k = GetModuleHandleA("kernel32.dll");
+    REQUIRE(k != nullptr);
+    CHECK_EQ(nxrt::symbols_load_image_map(k, "Z:\\nxrt-no-such-dir\\nope.map"), 0u);
+    CHECK_EQ(nxrt::symbols_image_count(), 0u);
+}
+
+NXTEST(self_check_names_a_function_of_this_module) {
+    const uint64_t a = fn_addr(&nxrt::symbols_load_map);
+    nxrt::symbols_load_map_text(make_map({{"nxrt::symbols_load_map", a}}));
+    CHECK(nxrt::symbols_self_check().find("(nxrt::symbols_load_map+0x0)") != std::string::npos);
 }
 

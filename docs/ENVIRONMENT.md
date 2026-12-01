@@ -65,11 +65,12 @@ optional tools, so the build and the runtime keep working.
 | what | command | measured |
 |---|---|---|
 | the runtime | `cmake --build third_party/fefw-recomp/build/runtime-gfx --target nxrt nxrt_gfx` | a few seconds for one file |
-| lift + compile | `tools\build\build.ps1 -Exefs xc2\game\xc2ns301 -Run:$false -Modules 'main,sdk,subsdk0,subsdk1,subsdk2,subsdk3,rtld' -LiftDir xc2\build\301\lift -ObjDir xc2\build\301\obj -LibDir xc2\build\301\lib` | lift 13 s + compile 4 s for `main`; longer for the rest |
-| link | `tools\build\build-boot.ps1 -Exefs xc2\game\xc2ns301 -OutDir xc2\build\301\boot -LibDir xc2\build\301\lib -MainLib xc2\build\301\lib\main.lib -Defines XC2_MODULES_7` | ~50 s, 144.5 MB |
+| lift | `tools\build\build.ps1 -Exefs xc2\game\xc2ns301 -Run:$false -LiftOnly -Modules 'main,sdk,subsdk0,subsdk1,subsdk2,subsdk3,rtld' -LiftDir xc2\build\301\lift -ObjDir xc2\build\301\obj -LibDir xc2\build\301\lib` | lift 13 s for `main`; longer for the rest |
+| link | `tools\build\build-release.ps1` | `xc2_rt.dll` ~25 s, exe ~1 min, 135 MB |
 | play | `tools\run\play-301.cmd -60` | cold start 2–3 s to the title applet |
 
-The stub link at the end of `build.ps1` always fails; that is by design and does not affect `build-boot.ps1`.
+The install path links the release split, so a checkout and a package run the same program. `build-boot.ps1` (the
+monolithic exe) is still there for `build-census.ps1` and for a linker map that covers lifted code.
 
 ## 4. Data layout (read-only, never committed)
 
@@ -129,7 +130,7 @@ If a line there says a feature is 0 that you expect to be 1, that is the first t
 1. `xc2\build\*.txt` must stay **pure ASCII** (the lifter reads those tables as ANSI).
 2. After editing `sites-<module>.txt`, delete `xc2\build\lift\<module>\.base`, or the lift is not redone
    (freshness is judged by the ExeFS mtime only).
-3. The `link failed` at the end of `build.ps1` is expected; the real link is `build-boot.ps1`.
+3. `build.ps1 -LiftOnly` stops after the lift; the link is `build-release.ps1`.
 4. Wait about 25 s after the game exits before starting it again; a fast relaunch hits
    `MapViewOfFileEx error 487` and the game asserts.
 5. The game is single-instance: linking while it runs fails with `permission denied`.

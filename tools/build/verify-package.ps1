@@ -79,7 +79,7 @@ function Check-ReleaseSplit([string]$rel) {
     if ($dlls -contains 'xc2_rt.dll') { Ok ($rel + ' imports xc2_rt.dll (release split)') }
     else {
         $saw = if ($dlls.Count) { '; it imports: ' + ($dlls -join ', ') } else { '; it imports no DLLs at all' }
-        Fail ($rel + ' does not import xc2_rt.dll, so this is a monolithic development build (build-boot.ps1), not a release binary' + $saw)
+        Fail ($rel + ' does not import xc2_rt.dll, so this is a census or diagnostic build (build-boot.ps1), not a release binary' + $saw)
     }
 }
 
@@ -127,6 +127,10 @@ if ($Mode -eq 'package') {
     Need 'PAYLOAD-VERSION'
     $pv = (Get-Content -LiteralPath (Join-Path $Path 'PAYLOAD-VERSION') -Raw).Trim()
     if ($pv) { Ok ('payload version ' + $pv) } else { Fail 'PAYLOAD-VERSION is empty' }
+    # The demangler the setup runs over the lift's dynsym. Optional on purpose: without it the sidecar keeps mangled
+    # names, which is still readable enough to search, so a package without it is not broken.
+    if (Test-Path -LiteralPath (Join-Path $Path (P 'tools\cxxfilt\llvm-cxxfilt.exe'))) { Ok 'tools\cxxfilt\llvm-cxxfilt.exe' }
+    else { Write-Host '  note  no tools\cxxfilt\llvm-cxxfilt.exe: the setup will write mangled guest names' }
 } elseif (Test-Path -LiteralPath (Join-Path $Path (P 'runtime\avcodec-63.dll'))) {
     # An install made from a package that carries them must have them beside the exe: that is where Windows looks,
     # and an in-place upgrade used to leave them behind (0xC0000135, issue #2).
@@ -134,9 +138,44 @@ if ($Mode -eq 'package') {
 }
 Need (P (Join-Path 'engine' 'xc2_setup.py'))
 
+# ---- the runtime's linker map -------------------------------------------------------------------------------------
+# Nearly every frame of a freeze report is inside xc2_rt.dll, and the exe is Zig-linked with no map of its own: this is
+# the only table that can name those frames. Checked, not merely present - a map from another build names the wrong
+# function, and the runtime refuses one whose "Timestamp is" line is not the DLL's, so a package that shipped a stale map
+# would quietly show offsets instead.
+function Get-MapTimestamp([string]$file) {
+    foreach ($l in (Get-Content -LiteralPath $file -TotalCount 8 -Encoding UTF8)) {
+        $m = [regex]::Match($l, 'Timestamp is ([0-9A-Fa-f]{8})')
+        if ($m.Success) { return [Convert]::ToUInt32($m.Groups[1].Value, 16) }
+    }
+    return $null
+}
+function Get-PeTimestamp([string]$file) {
+    $b = [System.IO.File]::ReadAllBytes($file)
+    $pe = [BitConverter]::ToInt32($b, 0x3C)
+    return [BitConverter]::ToUInt32($b, $pe + 8)
+}
+function Check-RuntimeMap([string]$mapRel, [string]$dllRel) {
+    if (-not (Test-Path -LiteralPath (Join-Path $Path $mapRel))) { Fail ('missing: ' + $mapRel); return }
+    Ok $mapRel
+    $mt = Get-MapTimestamp (Join-Path $Path $mapRel)
+    $dt = Get-PeTimestamp (Join-Path $Path $dllRel)
+    if ($null -eq $mt) { Fail ($mapRel + ' has no "Timestamp is" line, so it cannot belong to ' + $dllRel); return }
+    if ($mt -eq $dt) { Ok ($mapRel + ' belongs to ' + $dllRel) }
+    else { Fail ($mapRel + ' is from another build: map 0x' + $mt.ToString('x8') + ', dll 0x' + $dt.ToString('x8')) }
+}
+if ($Mode -eq 'package') {
+    Check-RuntimeMap (P (Join-Path 'runtime' 'xc2_rt.map')) (P (Join-Path 'runtime' 'xc2_rt.dll'))
+} else {
+    # Beside the exe: that is where the runtime looks, and where the setup copies it.
+    Check-RuntimeMap 'xc2_rt.map' 'xc2_rt.dll'
+}
+
 # ---- what must never be in either ----------------------------------------------------------------------------------
-# Our own binaries never ship with symbols. The bundled tools may keep theirs: a .pdb under tools\ is the
-# publisher's, not a debugging leftover of this project (tools\spirv_harness ships one per assembly).
+# Our own binaries never ship with a PDB. The one symbol file that does ship is the runtime's linker map, on purpose and
+# checked above: it holds names, not debug info, and it is what names a crash report's DLL frames. The bundled tools may
+# keep their PDBs: a .pdb under tools\ is the publisher's, not a debugging leftover of this project (tools\spirv_harness
+# ships one per assembly).
 # A played install writes nxrt.log by itself; that is the runtime's log, not a leftover. It still must not be in a
 # package that has never been run.
 $logAllowed = ($Mode -eq 'installed')
@@ -157,6 +196,10 @@ if ($Mode -eq 'package') {
 } else {
     Need 'xc2_boot.exe'
     if (Test-Path -LiteralPath (Join-Path $Path 'xc2_boot.exe')) { Check-ReleaseSplit 'xc2_boot.exe' }
+    # Written by the setup from the player's own lift (the names are the game's, so they are never shipped). Without it a
+    # dump shows f_<VA> for every lifted frame; an install that predates it is old, not broken, hence a note.
+    if (Test-Path -LiteralPath (Join-Path $Path 'xc2_boot.names')) { Ok 'xc2_boot.names' }
+    else { Write-Host '  note  no xc2_boot.names: a dump will show f_<VA> for every lifted frame' }
     Need 'setup_state.tsv'
     Need 'nxrt.ini'
     # The payload lives in exactly one place. Half a migration is worse than none: the launcher would load tools from

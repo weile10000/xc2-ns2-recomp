@@ -414,7 +414,18 @@ Game3dSettings hydrate_game3d_from_config() {
     else fv = "3.1";
     r.fsr_version = fv;
     r.sharpness = std::clamp(config_get_double("dlss", "sharpness", 0.5), 0.0, 1.0);
-    r.out_height = render_output_height();
+    {
+        std::string ores = config_get_str("am", "resolution", "");
+        const auto first = ores.find_first_not_of(" \t\r\n");
+        if (first == std::string::npos) ores.clear();
+        else ores = ores.substr(first, ores.find_last_not_of(" \t\r\n") - first + 1);
+        r.out_res = ores;
+    }
+    {
+        std::string uw = config_get_str("xc2", "ultrawide", "auto");
+        for (char& c : uw) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+        r.ultrawide = (uw == "off" || uw == "0" || uw == "false") ? "off" : "auto";
+    }
     std::string cap = config_get_str("nvn", "mirror_capture", "auto");
     for (char& c : cap) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
     r.capture = cap == "auto" ? "auto" : (cap == "1" || cap == "on" || cap == "true" || cap == "yes") ? "on" : "off";
@@ -445,12 +456,25 @@ void apply_game3d_settings(const Game3dSettings& old_g, const Game3dSettings& g3
         if (!config_write("nvn", "mirror_capture", g3d.capture, &err)) NXLOG_W(kTag, "cannot persist [nvn] mirror_capture to nxrt.ini: %s", err.c_str());
         else NXLOG_I(kTag, "mirror_capture -> %s saved to nxrt.ini (takes effect on restart)", g3d.capture.c_str());
     }
-    if (g3d.out_height != old_g.out_height && g3d.out_height >= 720) {   // the output resolution: what the game is told its TV is
-        char res[32];
-        std::snprintf(res, sizeof res, "%dx%d", g3d.out_height * 16 / 9, g3d.out_height);
+    if (g3d.out_res != old_g.out_res) {   // the output resolution: what the game is told its TV is (and initial window size)
         std::string err;
-        if (!config_write("am", "resolution", res, &err)) NXLOG_W(kTag, "cannot persist [am] resolution to nxrt.ini: %s", err.c_str());
-        else NXLOG_I(kTag, "output resolution -> %s saved to nxrt.ini (takes effect on restart)", res);
+        const bool ok_am = config_write("am", "resolution", g3d.out_res, &err);
+        int ow = 0, oh = 0;
+        if (std::sscanf(g3d.out_res.c_str(), "%dx%d", &ow, &oh) == 2 && ow >= 320 && oh >= 240) {
+            config_write("gfx", "window_width", std::to_string(ow), &err);
+            config_write("gfx", "window_height", std::to_string(oh), &err);
+        } else if (g3d.out_res.empty()) {
+            config_write("gfx", "window_width", "0", &err);
+            config_write("gfx", "window_height", "0", &err);
+        }
+        if (!ok_am) NXLOG_W(kTag, "cannot persist [am] resolution to nxrt.ini: %s", err.c_str());
+        else NXLOG_I(kTag, "output resolution -> %s saved to nxrt.ini (takes effect on restart)",
+                     g3d.out_res.empty() ? "auto" : g3d.out_res.c_str());
+    }
+    if (g3d.ultrawide != old_g.ultrawide) {
+        std::string err;
+        if (!config_write("xc2", "ultrawide", g3d.ultrawide, &err)) NXLOG_W(kTag, "cannot persist [xc2] ultrawide to nxrt.ini: %s", err.c_str());
+        else NXLOG_I(kTag, "ultrawide -> %s saved to nxrt.ini (takes effect on restart)", g3d.ultrawide.c_str());
     }
     // The mode is stored as intent: the runtime derives the scales and the lock from it and [am] resolution at start-up
     // (nxrt/render_quality.h), so changing the output resolution here or in the launcher cannot leave the scales of another output.
@@ -1608,7 +1632,13 @@ bool start(const StartOptions& opt) {
     }
     // the frame boundary, then the game's input, camera, lock-on and menu hooks (hooks of one address run in registration order)
     if (gp && gp->frame_update) st.hook_update = hook_add_entry(st.base + gp->frame_update, &update_hook);
-    else NXLOG_W(kTag, "the game (%s) names no frame update: play mode is not pumped", game::info().id);
+    else if (!opt.external_frame_boundary) NXLOG_W(kTag, "the game (%s) names no frame update: play mode is not pumped", game::info().id);
+    // The effective pacing, now that it is known: the limiter only reaches the frame boundary through that hook, so a game without one
+    // is paced inside the present call no matter what the latency settings ask for (#129/#125).
+    NXLOG_I(kTag, "frame pacing: %s",
+            st.hook_update ? "limiter at the frame boundary"
+                           : (opt.external_frame_boundary ? "limiter at the frame boundary (external hook)"
+                                                          : "limiter in the present call (no frame update to hook)"));
     if (gp && gp->install) gp->install(st.base, &g_game_host, st.settings);
     nxrt::cheats::init_from_config(st.base);
     st.started = true;
@@ -1742,6 +1772,22 @@ uint64_t note_external_pad(uint64_t buttons, int lx, int ly, int rx, int ry) {
     st.ext_pad_ry.store(ry, std::memory_order_relaxed);
     st.ext_pad_active.store(true, std::memory_order_release);
     return st.ext_menu_mask.load(std::memory_order_relaxed);
+}
+
+void frame_boundary_tick() {
+    G& st = g();
+    if (!st.started) return;
+    if (!extras::pace_boundary_due()) return;
+    extras::LowLatency* ll = extras::lowlat();
+    if (extras::pace_in_main()) {
+        if (ll) ll->wait_in_flight();
+        if (!(ll && ll->paces_frames())) { NXFT("limiter.main"); st.limiter.begin_frame_nohook(); }
+        extras::pace_boundary_done();
+    }
+    if (ll) {
+        ll->sim_begin();
+        ll->input_sample();
+    }
 }
 
 Stats stats() {

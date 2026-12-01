@@ -50,9 +50,13 @@ struct StartOptions {
     gfx::Renderer* renderer = nullptr;      // needed for the overlay and for present-mode changes; null = no graphics (unit tests)
     bool window = false;                    // a platform window exists: pump its events, capture the pointer, fullscreen, quit on close
     bool overlay = true;                    // create the F1 overlay (needs device and renderer)
+    bool external_frame_boundary = false;   // caller drives frame pacing via frame_boundary_tick() instead of GamePlay::frame_update
 };
 bool start(const StartOptions& opt);        // after nxrt::init, the renderer and the NVN back end; installs the hid input source and the hooks
 void stop();                                // saves changed settings, removes the hooks and the input source
+// Run only the frame-boundary pacing and low-latency markers (no SDL event pump, settings, or input drain).
+// Used by games without GamePlay::frame_update (e.g. XC2 3.0.1 ml::DevGraphNx::renderSyncSys).
+void frame_boundary_tick();
 void set_hud_callback(std::function<void(const gfx::HudCanvas&)> fn);   // optional foreground HUD drawn over the game frame
 uint64_t create_hud_texture_bc3(uint32_t w, uint32_t h, const void* bc3_linear, size_t bytes);  // upload BC3 texture for HudCanvas::image
 uint64_t create_hud_texture_bc7(uint32_t w, uint32_t h, const void* bc7_linear, size_t bytes);  // upload BC7 texture (menu face atlas)

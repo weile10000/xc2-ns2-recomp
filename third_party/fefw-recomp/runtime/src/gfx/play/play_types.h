@@ -248,7 +248,8 @@ struct Game3dSettings {
     std::string fsr_version = "3.1";    // "3.1" | "4.1" | "2.3"
     double sharpness = 0.5;             // [dlss] sharpness (0.0..1.0)
     std::string dlss_preset = "default";   // [dlss] preset: "default" | "J" | "K" | "L" | "M" (live)
-    int out_height = 0;                    // the output resolution ([am] resolution, 16:9): 1080 / 1440 / 2160; 0 = as in the ini (restart)
+    std::string out_res;                   // [am] resolution ("", "1920x1080", "3440x1440", ...); empty = auto display/window (restart)
+    std::string ultrawide = "auto";        // [xc2] ultrawide: "auto" | "off" (restart)
     std::string capture = "auto";          // [nvn] mirror_capture: "auto" | "on" | "off" (restart)
 };
 

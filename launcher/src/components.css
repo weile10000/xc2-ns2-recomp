@@ -82,9 +82,55 @@ input[type="text"], input[type="number"], select {
 input[type="number"] { width: 110px; }
 input:disabled, select:disabled { opacity: 0.45; }
 input[type="range"] { flex: 1; accent-color: var(--color-accent); }
-input[type="checkbox"] { accent-color: var(--color-accent); width: 16px; height: 16px; }
+input[type="checkbox"] {
+  box-sizing: border-box;
+  appearance: none;
+  -webkit-appearance: none;
+  position: relative;
+  flex: none;
+  width: 40px;
+  height: 22px;
+  margin: 0;
+  border-radius: var(--radius-pill);
+  border: 1px solid var(--color-border-strong);
+  background: var(--color-surface-sunken);
+  cursor: pointer;
+  vertical-align: middle;
+  transition: background var(--transition), border-color var(--transition), opacity var(--transition);
+}
+input[type="checkbox"]::before {
+  content: "";
+  position: absolute;
+  top: 2px;
+  left: 2px;
+  width: 16px;
+  height: 16px;
+  border-radius: var(--radius-pill);
+  background: var(--color-surface-raised);
+  box-shadow: 0 1px 3px rgba(12, 43, 64, 0.25);
+  transition: transform var(--transition), background var(--transition);
+}
+input[type="checkbox"]:hover:not(:disabled) {
+  border-color: var(--color-accent);
+}
+input[type="checkbox"]:checked {
+  background: var(--color-accent);
+  border-color: var(--color-accent);
+}
+input[type="checkbox"]:checked:hover:not(:disabled) {
+  background: var(--color-accent-strong);
+  border-color: var(--color-accent-strong);
+}
+input[type="checkbox"]:checked::before {
+  transform: translateX(18px);
+  background: var(--color-on-accent);
+}
+input[type="checkbox"]:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
 
-.switch { display: inline-flex; align-items: center; gap: var(--space-2); cursor: pointer; color: var(--color-text-dim); }
+.switch { display: inline-flex; align-items: center; gap: var(--space-2); cursor: pointer; color: var(--color-text-dim); user-select: none; }
 .field label.name { font-weight: var(--font-weight-medium); }
 .field .hint { color: var(--color-text-faint); font-size: var(--font-size-sm); display: block; font-weight: var(--font-weight-normal); }
 .unit { color: var(--color-text-dim); }

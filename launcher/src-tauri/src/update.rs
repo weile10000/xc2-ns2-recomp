@@ -390,8 +390,10 @@ fn rename_retry(from: &Path, to: &Path) -> std::io::Result<()> {
     }
 }
 
-/// Top-level `*.dll` files in `dir`, sorted by file name.
-fn top_level_dlls(dir: &Path) -> Vec<(String, PathBuf)> {
+/// Top-level `*.dll` and `*.map` files in `dir`, sorted by file name. The runtime's linker map travels with its DLL:
+/// a new DLL beside an old map is a map the runtime refuses (the "Timestamp is" line belongs to the other build), so an
+/// updated install would quietly lose the names in its crash reports.
+fn top_level_runtime_files(dir: &Path) -> Vec<(String, PathBuf)> {
     let mut out = Vec::new();
     let Ok(rd) = fs::read_dir(dir) else { return out };
     for e in rd.flatten() {
@@ -399,7 +401,7 @@ fn top_level_dlls(dir: &Path) -> Vec<(String, PathBuf)> {
         if !p.is_file() {
             continue;
         }
-        if !p.extension().is_some_and(|x| x.eq_ignore_ascii_case("dll")) {
+        if !p.extension().is_some_and(|x| x.eq_ignore_ascii_case("dll") || x.eq_ignore_ascii_case("map")) {
             continue;
         }
         if let Some(name) = p.file_name().and_then(|n| n.to_str()) {
@@ -410,7 +412,7 @@ fn top_level_dlls(dir: &Path) -> Vec<(String, PathBuf)> {
     out
 }
 
-/// Syncs the payload's `app/runtime/*.dll` next to an existing `game_dir/xc2_boot.exe`, backing up previous copies inside
+/// Syncs the payload's `app/runtime/*.dll` (and the runtime's `*.map`) next to an existing `game_dir/xc2_boot.exe`, backing up previous copies inside
 /// `game_dir/.update-old-dlls` (same volume as `game_dir` so renames never fail across drives) and rolling back
 /// cleanly if any copy or rename fails. Player-added DLLs in `game_dir` are left untouched; only DLLs that previously
 /// shipped in `old_app/runtime/` (the payload the update replaced) and disappeared from `app/runtime/` are removed.
@@ -423,9 +425,9 @@ fn sync_runtime_dlls(app: &Path, game_dir: &Path, old_app: &Path) -> Result<(), 
     if !runtime_dir.is_dir() {
         return Ok(());
     }
-    let new_dlls = top_level_dlls(&runtime_dir);
+    let new_dlls = top_level_runtime_files(&runtime_dir);
     let new_names: std::collections::HashSet<String> = new_dlls.iter().map(|(n, _)| n.to_ascii_lowercase()).collect();
-    let stale_dlls: Vec<String> = top_level_dlls(&old_app.join("runtime"))
+    let stale_dlls: Vec<String> = top_level_runtime_files(&old_app.join("runtime"))
         .into_iter()
         .map(|(n, _)| n)
         .filter(|n| !new_names.contains(&n.to_ascii_lowercase()))
@@ -1120,11 +1122,15 @@ mod tests {
         put(game.join("avcodec-62.dll"), "ff-old");
         put(game.join("amd_fidelityfx_upscaler_vk.dll"), "player-fsr");
         put(top.join("runtime/xc2_rt.dll"), "rt-v2");
+        put(top.join("runtime/xc2_rt.map"), "map-v2");
         put(top.join("runtime/avcodec-63.dll"), "ff-new");
+        put(game.join("xc2_rt.map"), "map-v1");
 
         install_with_game_dir(&inst, &game, &top, &old).unwrap();
         assert_eq!(get(inst.join("app/runtime/xc2_rt.dll")), "rt-v2");
         assert_eq!(get(game.join("xc2_rt.dll")), "rt-v2");
+        // The map follows the DLL: an old map beside a new DLL is refused by the runtime, so it would show offsets.
+        assert_eq!(get(game.join("xc2_rt.map")), "map-v2", "the runtime map is synced with its DLL");
         assert_eq!(get(game.join("avcodec-63.dll")), "ff-new");
         assert!(!game.join("avcodec-62.dll").exists(), "obsolete shipped runtime DLL must be removed beside exe");
         assert_eq!(get(game.join("amd_fidelityfx_upscaler_vk.dll")), "player-fsr", "player DLL must stay untouched");

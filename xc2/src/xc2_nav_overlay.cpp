@@ -4,12 +4,14 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cfloat>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
 #include <mutex>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "nxrt/config.h"
@@ -43,6 +45,10 @@ constexpr uint32_t kBdatIdxFldNpcNameMsg  = 445u;      // [445] (0x1bd) fld_npcn
 constexpr uint32_t kFourCcLdmk            = 0x4b4d444cu; // 'LDMK' (TGmkList<GmkLandmark>)
 constexpr uint32_t kFourCcNpc             = 0x0043504eu; // 'NPC\0' (TGmkList<GmkNpc>, stride 0x70)
 constexpr uint32_t kFourCcRnpc            = 0x43504e52u; // 'RNPC'  (TGmkList<GmkRoutedNpc>, stride 0xA0)
+constexpr uint32_t kFourCcTbox            = 0x584f4254u; // 'TBOX'  (TGmkList<GmkTbox>, stride 0x60)
+constexpr uint64_t kSaveDataSingleton     = 0x0f2d2c0;   // ptr -> +0x20 save data base (f_7100272ca0)
+constexpr uint64_t kFlag2BitOffset        = 0xfdbc4;     // 65,536 2-bit flags (f_71002a5a10 type=2)
+constexpr uint32_t kTboxFlagBase          = 0x7c15u;     // GmkTbox opened flag base (f_7100682850/e90)
 
 // 3.0.1 AFieldLocator subclass vtables (relative to main_base).
 constexpr uint64_t kVtBatEnemyId         = 0xe28dd8;   // FixedVector<Vec3> arr=+0x830, cnt=+0x930
@@ -86,6 +92,8 @@ bool safe_read_bytes(uint64_t addr, void* dst, size_t n) {
 
 std::atomic<uint64_t> g_main_base{0};
 std::atomic<int> g_mode{2};   // 2 = Beacons + 3D Ground Ribbon, 1 = Beacons Only, 0 = Off
+std::atomic<int> g_color_scheme{0};  // 0 = crimson (XC3), 1 = auto, 2 = cyan
+std::atomic<bool> g_toast_is_color{false};
 std::atomic<bool> g_debug{false};
 std::atomic<int64_t> g_toast_until_ms{0};
 std::atomic<int64_t> g_reveal_start_ms{0};
@@ -435,6 +443,87 @@ bool bdat_row_addr(uint64_t tbl, uint32_t row_id, uint64_t& out_row) {
     return true;
 }
 
+struct BdatTableView {
+    uint64_t tbl = 0;
+    uint16_t row_sz = 0, row_off = 0, row_cnt = 0, id_top = 0;
+    uint64_t tbl_end = 0;
+    bool valid = false;
+};
+
+struct BdatCol {
+    uint16_t voff = 0;
+    uint8_t typ = 0;
+    bool valid = false;
+};
+
+BdatTableView bdat_open_view(uint64_t tbl) {
+    BdatTableView v;
+    if (!tbl) return v;
+    uint32_t magic = 0;
+    if (!safe_read(tbl, magic) || magic != 0x54414442u) return v;
+    if (!safe_read(tbl + 0x08, v.row_sz) || !safe_read(tbl + 0x0E, v.row_off) ||
+        !safe_read(tbl + 0x10, v.row_cnt) || !safe_read(tbl + 0x12, v.id_top)) return v;
+    uint32_t str_tbl_off = 0, str_tbl_sz = 0;
+    if (safe_read(tbl + 0x18, str_tbl_off) && safe_read(tbl + 0x1C, str_tbl_sz)) {
+        const uint64_t end = static_cast<uint64_t>(str_tbl_off) + static_cast<uint64_t>(str_tbl_sz);
+        if (end >= 0x20ull && end <= 64ull * 1024ull * 1024ull) v.tbl_end = end;
+    }
+    v.tbl = tbl;
+    v.valid = true;
+    return v;
+}
+
+BdatCol bdat_resolve_col(uint64_t tbl, const char* col_name) {
+    BdatCol c;
+    if (!tbl || !col_name) return c;
+    c.valid = bdat_find_column(tbl, col_name, c.voff, c.typ);
+    return c;
+}
+
+bool bdat_view_row(const BdatTableView& v, uint32_t row_id, uint64_t& out_row) {
+    if (!v.valid || row_id < v.id_top || row_id >= static_cast<uint32_t>(v.id_top) + v.row_cnt) return false;
+    out_row = v.tbl + v.row_off + static_cast<uint64_t>(row_id - v.id_top) * v.row_sz;
+    return true;
+}
+
+bool bdat_view_read_uint(const BdatTableView& v, const BdatCol& col, uint32_t row_id, uint32_t& out_val) {
+    if (!col.valid) return false;
+    uint64_t row = 0;
+    if (!bdat_view_row(v, row_id, row)) return false;
+    if (col.typ == 1 || col.typ == 4) {
+        uint8_t val = 0;
+        if (!safe_read(row + col.voff, val)) return false;
+        out_val = val;
+        return true;
+    }
+    if (col.typ == 2 || col.typ == 5) {
+        uint16_t val = 0;
+        if (!safe_read(row + col.voff, val)) return false;
+        out_val = val;
+        return true;
+    }
+    uint32_t val = 0;
+    if (!safe_read(row + col.voff, val)) return false;
+    out_val = val;
+    return true;
+}
+
+bool bdat_view_read_string(const BdatTableView& v, const BdatCol& col, uint32_t row_id, char* out, size_t out_n) {
+    if (!v.valid || !col.valid || v.tbl_end == 0 || !out || out_n < 2) return false;
+    out[0] = '\0';
+    uint64_t row = 0;
+    if (!bdat_view_row(v, row_id, row)) return false;
+    uint32_t str_off = 0;
+    if (!safe_read(row + col.voff, str_off) || str_off == 0 || str_off >= v.tbl_end) return false;
+    const size_t max_read = static_cast<size_t>(std::min<uint64_t>(out_n - 1, v.tbl_end - str_off));
+    if (max_read == 0 || !safe_read_bytes(v.tbl + str_off, out, max_read)) return false;
+    out[max_read] = '\0';
+    for (size_t i = 0; out[i]; ++i) {
+        if (out[i] == '\n' || out[i] == '\r') out[i] = ' ';
+    }
+    return out[0] != '\0';
+}
+
 bool bdat_read_uint(uint64_t tbl, uint32_t row_id, const char* col_name, uint32_t& out_val) {
     uint16_t voff = 0;
     uint8_t typ = 0;
@@ -735,8 +824,6 @@ struct NpcInfo {
     std::string name;
 };
 
-constexpr uint32_t kRibbonSkyBlue = 0x56C8FAFFu;  // launcher sky-blue unified 3D guide ribbon
-
 bool has_utf8_kana(const char* s) {
     if (!s) return false;
     const auto* p = reinterpret_cast<const unsigned char*>(s);
@@ -796,32 +883,22 @@ void collect_npcs(uint64_t mb, std::vector<NpcInfo>& out) {
         s_npc_list_tbl = bdat_find_table_by_name(mb, "RSC_NpcList");
         if (!s_npc_list_tbl) s_npc_list_tbl = bdat_find_table_by_name(mb, "FLD_NpcList");
     }
+    if (!s_npc_list_tbl) return;
+
+    // Hoist table headers and column descriptors out of per-NPC loops (each bdat_find_column
+    // walks up to 256 buckets via safe_read -> g_heap_mu).
+    const BdatTableView npc_list_view = bdat_open_view(s_npc_list_tbl);
+    const BdatCol npc_list_name_col = bdat_resolve_col(s_npc_list_tbl, "Name");
+    const BdatTableView npc_msg_view = bdat_open_view(npc_msg_tbl);
+    const BdatCol npc_msg_name_col = bdat_resolve_col(npc_msg_tbl, "name");
+    if (!npc_list_view.valid || !npc_list_name_col.valid || !npc_msg_view.valid || !npc_msg_name_col.valid) return;
+
     const bool ui_is_jp = detect_ui_is_japanese(mb);
 
     uint64_t set_begin = 0, set_end = 0;
     if (!safe_read(gmk_mgr + 0xF358ull, set_begin) || !safe_read(gmk_mgr + 0xF360ull, set_end)) return;
     if (!set_begin || set_end <= set_begin) return;
     const size_t set_n = std::min<size_t>(static_cast<size_t>((set_end - set_begin) / 8ull), 64u);
-
-    auto resolve_npc_name = [&](uint64_t pop_tbl, uint32_t bdat_id, char* buf, size_t n) -> bool {
-        buf[0] = '\0';
-        if (!pop_tbl || bdat_id == 0 || !s_npc_list_tbl) return false;
-        // Skip non-talkable background/dummy crowd NPCs if Talkable column is present and 0.
-        uint32_t talkable = 1;
-        if (bdat_read_uint(pop_tbl, bdat_id, "Talkable", talkable) && talkable == 0) return false;
-        // NpcID in map's FLD_NpcPop -> RSC_NpcList.Name -> fld_npcname[445]
-        // (Do NOT fall back to RSC_NpcList.MSGID here: MSGID indexes fld_npcjobname, not fld_npcname.)
-        uint32_t npc_id = 0;
-        const char* id_cols[] = {"NpcID", "NPCID", "npc_id", "NpcId", "ID"};
-        for (const char* col : id_cols) {
-            if (bdat_read_uint(pop_tbl, bdat_id, col, npc_id) && npc_id > 0) break;
-        }
-        if (npc_id == 0) return false;
-        uint32_t name_id = 0;
-        if (!bdat_read_uint(s_npc_list_tbl, npc_id, "Name", name_id) || name_id == 0) return false;
-        if (!bdat_read_string(npc_msg_tbl, name_id, "name", buf, n)) return false;
-        return !is_debug_or_placeholder_npc_name(buf, ui_is_jp);
-    };
 
     for (size_t si = 0; si < set_n; ++si) {
         uint64_t gmk_set = 0;
@@ -839,9 +916,21 @@ void collect_npcs(uint64_t mb, std::vector<NpcInfo>& out) {
 
             uint64_t pop_bdat_fp = 0, inst_begin = 0, inst_end = 0;
             safe_read(glist + 0x1B8ull, pop_bdat_fp);
+            if (!pop_bdat_fp) continue;
             if (!safe_read(glist + 0x1F0ull, inst_begin) || !safe_read(glist + 0x1F8ull, inst_end)) continue;
             if (!inst_begin || inst_end <= inst_begin) continue;
             const size_t inst_n = std::min<size_t>(static_cast<size_t>((inst_end - inst_begin) / stride), 512u);
+
+            const BdatTableView pop_view = bdat_open_view(pop_bdat_fp);
+            if (!pop_view.valid) continue;
+            const BdatCol talkable_col = bdat_resolve_col(pop_bdat_fp, "Talkable");
+            BdatCol npc_id_col;
+            const char* id_cols[] = {"NpcID", "NPCID", "npc_id", "NpcId", "ID"};
+            for (const char* col : id_cols) {
+                npc_id_col = bdat_resolve_col(pop_bdat_fp, col);
+                if (npc_id_col.valid) break;
+            }
+            if (!npc_id_col.valid) continue;
 
             for (size_t k = 0; k < inst_n; ++k) {
                 const uint64_t npc = inst_begin + k * stride;
@@ -852,8 +941,22 @@ void collect_npcs(uint64_t mb, std::vector<NpcInfo>& out) {
                     !safe_read(tf_ptr + 0x00ull, pos) || !is_finite3(pos)) continue;
                 if (std::fabs(pos.x) + std::fabs(pos.y) + std::fabs(pos.z) < 0.1f) continue;
                 safe_read(npc + 0x38ull, bdat_id);
+                if (bdat_id == 0) continue;
+
+                // Skip non-talkable background/dummy crowd NPCs if Talkable column is present and 0.
+                uint32_t talkable = 1;
+                if (talkable_col.valid && bdat_view_read_uint(pop_view, talkable_col, bdat_id, talkable) && talkable == 0) {
+                    continue;
+                }
+                // NpcID in map's FLD_NpcPop -> RSC_NpcList.Name -> fld_npcname[445]
+                uint32_t npc_id = 0;
+                if (!bdat_view_read_uint(pop_view, npc_id_col, bdat_id, npc_id) || npc_id == 0) continue;
+                uint32_t name_id = 0;
+                if (!bdat_view_read_uint(npc_list_view, npc_list_name_col, npc_id, name_id) || name_id == 0) continue;
                 char nm[96] = {};
-                if (!resolve_npc_name(pop_bdat_fp, bdat_id, nm, sizeof nm)) continue;
+                if (!bdat_view_read_string(npc_msg_view, npc_msg_name_col, name_id, nm, sizeof nm)) continue;
+                if (is_debug_or_placeholder_npc_name(nm, ui_is_jp)) continue;
+
                 // Deduplicate identical NPCs within 3m
                 bool dup = false;
                 for (const auto& ex : out) {
@@ -863,12 +966,139 @@ void collect_npcs(uint64_t mb, std::vector<NpcInfo>& out) {
                     }
                 }
                 if (!dup) out.push_back({pos, nm});
-                if (out.size() >= 192u) return;
+                if (out.size() >= 192u) break;
             }
+            if (out.size() >= 192u) break;
         }
+        if (out.size() >= 192u) break;
     }
-    NXLOG_I(kTag, "F4 collect_npcs: found %zu NPCs (rsc_npc=0x%llx)",
-            out.size(), static_cast<unsigned long long>(s_npc_list_tbl));
+    static size_t s_last_npc_count = SIZE_MAX;
+    static uint64_t s_last_npc_tbl = 0;
+    if (out.size() != s_last_npc_count || s_npc_list_tbl != s_last_npc_tbl) {
+        s_last_npc_count = out.size();
+        s_last_npc_tbl = s_npc_list_tbl;
+        NXLOG_I(kTag, "F4 collect_npcs: found %zu NPCs (rsc_npc=0x%llx)",
+                out.size(), static_cast<unsigned long long>(s_npc_list_tbl));
+    }
+}
+
+struct TboxInfo {
+    Vec3 pos;
+    uint32_t bdat_id = 0;
+    uint8_t status = 3;  // 1 = unopened, 2 = opened, 3 = unknown
+    std::string name;
+};
+
+// Strictly read-only opened-state lookup from save 2-bit flag table (type=2, id = bdat_id + 0x7c15).
+// In GmkTbox (f_7100682850 / f_7100682e90), flag value 1 means opened; 0 or 2 means unopened.
+uint8_t read_tbox_opened_state(uint64_t mb, uint32_t bdat_id) {
+    if (bdat_id == 0 || bdat_id == 0xFFFFFFFFu) return 3u;
+    const uint32_t flag_id = bdat_id + off301::kTboxFlagBase;
+    if (flag_id >= 0x10000u) return 3u;
+
+    uint64_t save_mgr = 0;
+    if (!safe_read(mb + off301::kSaveDataSingleton, save_mgr) || !save_mgr) return 3u;
+    const uint64_t flag_base = save_mgr + 0x20ull + off301::kFlag2BitOffset;
+    const uint64_t word_addr = flag_base + static_cast<uint64_t>(flag_id >> 4) * 4ull;
+    uint32_t word = 0;
+    if (!safe_read(word_addr, word)) return 3u;
+
+    const uint32_t val = (word >> ((flag_id & 0xFu) * 2u)) & 0x3u;
+    return (val == 1u) ? 2u : 1u;
+}
+
+void collect_tboxes(uint64_t mb, uint32_t map_id, const char* chest_label,
+                    const std::vector<std::pair<Vec3, std::string>>& resolved_lms,
+                    std::vector<TboxInfo>& out) {
+    uint64_t gmk_mgr = 0;
+    if (!safe_read(mb + off301::kGmkManagerSingleton, gmk_mgr) || !gmk_mgr) return;
+
+    uint64_t set_begin = 0, set_end = 0;
+    if (!safe_read(gmk_mgr + 0xF358ull, set_begin) || !safe_read(gmk_mgr + 0xF360ull, set_end)) return;
+    if (!set_begin || set_end <= set_begin) return;
+    const size_t set_n = std::min<size_t>(static_cast<size_t>((set_end - set_begin) / 8ull), 64u);
+
+    const char* lbl = (chest_label && chest_label[0]) ? chest_label : "Treasure Chest";
+    size_t n_opened = 0, n_unknown = 0;
+
+    for (size_t si = 0; si < set_n; ++si) {
+        uint64_t gmk_set = 0;
+        if (!safe_read(set_begin + si * 8ull, gmk_set) || !gmk_set) continue;
+        for (uint32_t li = 0; li < 64u; ++li) {
+            uint64_t glist = 0;
+            if (!safe_read(gmk_set + 0x1B8ull + static_cast<uint64_t>(li) * 8ull, glist) || !glist) continue;
+            uint64_t fcc_ptr = 0;
+            uint32_t fcc = 0;
+            if (!safe_read(glist + 0x1A0ull, fcc_ptr) || !fcc_ptr || !safe_read(fcc_ptr, fcc)) continue;
+            if (fcc != off301::kFourCcTbox) continue;
+
+            uint64_t inst_begin = 0, inst_end = 0;
+            if (!safe_read(glist + 0x1F0ull, inst_begin) || !safe_read(glist + 0x1F8ull, inst_end)) continue;
+            if (!inst_begin || inst_end <= inst_begin) continue;
+            const size_t inst_n = std::min<size_t>(static_cast<size_t>((inst_end - inst_begin) / 0x60ull), 512u);
+
+            for (size_t k = 0; k < inst_n; ++k) {
+                const uint64_t tbox = inst_begin + k * 0x60ull;
+                uint64_t tf_ptr = 0;
+                Vec3 pos{};
+                if (!safe_read(tbox + 0x10ull, tf_ptr) || !tf_ptr ||
+                    !safe_read(tf_ptr + 0x00ull, pos) || !is_finite3(pos)) continue;
+                if (std::fabs(pos.x) + std::fabs(pos.y) + std::fabs(pos.z) < 0.1f) continue;
+
+                bool dup = false;
+                for (const auto& ex : out) {
+                    const float dx = ex.pos.x - pos.x, dy = ex.pos.y - pos.y, dz = ex.pos.z - pos.z;
+                    if (dx * dx + dy * dy + dz * dz < 2.25f) { dup = true; break; }
+                }
+                if (dup) continue;
+
+                uint32_t bdat_id = 0;
+                safe_read(tbox + 0x38ull, bdat_id);
+                const uint8_t status = read_tbox_opened_state(mb, bdat_id);
+                if (status == 2u) ++n_opened;
+                else if (status == 3u) ++n_unknown;
+
+                const std::string* nearest_lm = nullptr;
+                float best_d2 = 1e30f;
+                for (const auto& lm : resolved_lms) {
+                    const float dx = lm.first.x - pos.x;
+                    const float dy = lm.first.y - pos.y;
+                    const float dz = lm.first.z - pos.z;
+                    const float d2 = dx * dx + dy * dy + dz * dz;
+                    if (d2 < best_d2) {
+                        best_d2 = d2;
+                        nearest_lm = &lm.second;
+                    }
+                }
+
+                const uint32_t display_id = (bdat_id > 0 && bdat_id != 0xFFFFFFFFu)
+                    ? bdat_id
+                    : static_cast<uint32_t>(out.size() + 1);
+                char nm[160] = {};
+                if (nearest_lm && !nearest_lm->empty()) {
+                    std::snprintf(nm, sizeof nm, "%s · %s (#%u)", lbl, nearest_lm->c_str(), display_id);
+                } else {
+                    std::snprintf(nm, sizeof nm, "%s #%u", lbl, display_id);
+                }
+
+                out.push_back({pos, bdat_id, status, nm});
+                if (out.size() >= 256u) break;
+            }
+            if (out.size() >= 256u) break;
+        }
+        if (out.size() >= 256u) break;
+    }
+
+    static uint32_t s_last_map = 0;
+    static size_t s_last_total = SIZE_MAX, s_last_opened = SIZE_MAX, s_last_unknown = SIZE_MAX;
+    if (map_id != s_last_map || out.size() != s_last_total || n_opened != s_last_opened || n_unknown != s_last_unknown) {
+        s_last_map = map_id;
+        s_last_total = out.size();
+        s_last_opened = n_opened;
+        s_last_unknown = n_unknown;
+        NXLOG_I(kTag, "F4 collect_tboxes: map=%u total=%zu opened=%zu unknown=%zu",
+                map_id, out.size(), n_opened, n_unknown);
+    }
 }
 
 struct Projected {
@@ -1081,6 +1311,26 @@ struct NavStrings {
     const char* toast_full;     // F3 toast, mode 2
     const char* toast_beacon;   // F3 toast, mode 1
     const char* toast_off;      // F3 toast, off
+    const char* toast_color_aegis;
+    const char* toast_color_crimson;
+    const char* toast_color_auto;
+    const char* toast_color_cyan;
+    const char* picker_title;
+    const char* picker_pin_prefix;
+    const char* picker_clear_pin;
+    const char* picker_search_hint;
+    const char* picker_tab_all;
+    const char* picker_tab_landmarks;
+    const char* picker_tab_npcs;
+    const char* picker_tab_chests;
+    const char* picker_tab_hint;
+    const char* picker_hide_opened;
+    const char* picker_status_unopened;
+    const char* picker_status_opened;
+    const char* picker_status_unknown;
+    const char* picker_empty;
+    const char* picker_footer;
+    const char* chest_label;
 };
 
 const NavStrings kNavEn = {
@@ -1090,6 +1340,20 @@ const NavStrings kNavEn = {
     "3D Navigation: Beacon + Ground Ribbon   [F3 / ZL+L3]",
     "3D Navigation: 3D Beacon Only   [F3 / ZL+L3]",
     "3D Navigation: OFF   [F3 / ZL+L3]",
+    "3D Ribbon Color: Aegis Resonance   [Shift+F3]",
+    "3D Ribbon Color: Crimson (XC3)   [Shift+F3]",
+    "3D Ribbon Color: Auto by Target   [Shift+F3]",
+    "3D Ribbon Color: Aegis Cyan   [Shift+F3]",
+    "3D Navigation Target  [F4 / ZL+R3]",
+    "Custom Pin:",
+    "[X] Resume Quest Tracking",
+    "Search landmarks, skip travel, NPCs, chests...",
+    "All", "Landmarks", "NPCs", "Chests", "  [L / R]",
+    "Hide opened chests",
+    "Unopened", "Opened", "Unknown",
+    "No matching targets on this map",
+    "[A/Enter] Go   [L/R] Tab   [X] Clear Pin   [B/Esc/ZL+R3] Close",
+    "Treasure Chest",
 };
 
 const NavStrings kNavJa = {
@@ -1099,6 +1363,20 @@ const NavStrings kNavJa = {
     "3D ナビ：ビーコン + 地面ガイド   [F3 / ZL+L3]",
     "3D ナビ：3D ビーコンのみ   [F3 / ZL+L3]",
     "3D ナビ：オフ   [F3 / ZL+L3]",
+    "ガイド色：天の聖杯レゾナンス   [Shift+F3]",
+    "ガイド色：クリムゾン (XC3)   [Shift+F3]",
+    "ガイド色：目標別オート   [Shift+F3]",
+    "ガイド色：蒼天シアン   [Shift+F3]",
+    "3D ナビ目的地選択  [F4 / ZL+R3]",
+    "カスタム案内：",
+    "[X] クエスト追跡に戻す",
+    "ランドマーク / スキップトラベル / NPC / 宝箱を検索...",
+    "すべて", "ランドマーク", "NPC", "宝箱", "  [L / R 切替]",
+    "開封済みの宝箱を隠す",
+    "未開封", "開封済み", "状態不明",
+    "現在のマップに一致する目標がありません",
+    "[A/Enter] 案内   [L/R] タブ切替   [X] 解除   [B/Esc/ZL+R3] 閉じる",
+    "宝箱",
 };
 
 const NavStrings kNavZhHans = {
@@ -1108,6 +1386,20 @@ const NavStrings kNavZhHans = {
     "3D 导航：信标 + 地面引导带   [F3 / ZL+L3]",
     "3D 导航：仅 3D 信标   [F3 / ZL+L3]",
     "3D 导航：已关闭   [F3 / ZL+L3]",
+    "导航光带配色：圣杯共鸣（焰→光→灵魂）   [Shift+F3]",
+    "导航光带配色：异度3绯红   [Shift+F3]",
+    "导航光带配色：按目标自动   [Shift+F3]",
+    "导航光带配色：天之圣杯苍蓝   [Shift+F3]",
+    "3D 导航目标选择  [F4 / ZL+R3]",
+    "当前自定义导航：",
+    "[X] 恢复自动追踪任务",
+    "输入关键词搜索地标 / 传送点 / NPC / 宝箱...",
+    "全部", "地标 / 传送点", "NPC", "宝箱", "  [L / R 切换]",
+    "隐藏已开启宝箱",
+    "未开启", "已开启", "状态未知",
+    "当前地图没有匹配的目标",
+    "[A/Enter] 导航   [L/R] 切换分类   [X] 清除自定义   [B/Esc/ZL+R3] 关闭",
+    "宝箱",
 };
 
 const NavStrings kNavZhHant = {
@@ -1117,6 +1409,20 @@ const NavStrings kNavZhHant = {
     "3D 導航：信標 + 地面引導帶   [F3 / ZL+L3]",
     "3D 導航：僅 3D 信標   [F3 / ZL+L3]",
     "3D 導航：已關閉   [F3 / ZL+L3]",
+    "導航光帶配色：聖杯共鳴（焰→光→靈魂）   [Shift+F3]",
+    "導航光帶配色：異度3緋紅   [Shift+F3]",
+    "導航光帶配色：依目標自動   [Shift+F3]",
+    "導航光帶配色：天之聖杯蒼藍   [Shift+F3]",
+    "3D 導航目標選擇  [F4 / ZL+R3]",
+    "目前自訂導航：",
+    "[X] 恢復自動追蹤任務",
+    "輸入關鍵字搜尋地標 / 傳送點 / NPC / 寶箱...",
+    "全部", "地標 / 傳送點", "NPC", "寶箱", "  [L / R 切換]",
+    "隱藏已開啟寶箱",
+    "未開啟", "已開啟", "狀態未知",
+    "目前地圖沒有符合的目標",
+    "[A/Enter] 導航   [L/R] 切換分類   [X] 清除自訂   [B/Esc/ZL+R3] 關閉",
+    "寶箱",
 };
 
 const NavStrings kNavKo = {
@@ -1126,6 +1432,20 @@ const NavStrings kNavKo = {
     "3D 내비: 비콘 + 지면 가이드   [F3 / ZL+L3]",
     "3D 내비: 3D 비콘만   [F3 / ZL+L3]",
     "3D 내비: 꺼짐   [F3 / ZL+L3]",
+    "가이드 색상: 성배 공명 (호무라→히카리→프네우마)   [Shift+F3]",
+    "가이드 색상: 크림슨 (XC3)   [Shift+F3]",
+    "가이드 색상: 목표별 자동   [Shift+F3]",
+    "가이드 색상: 스카이 시안   [Shift+F3]",
+    "3D 내비 목적지 선택  [F4 / ZL+R3]",
+    "사용자 지정 안내:",
+    "[X] 퀘스트 자동 추적 복원",
+    "랜드마크 / 스킵 트래블 / NPC / 보물상자 검색...",
+    "전체", "랜드마크", "NPC", "보물상자", "  [L / R 전환]",
+    "열린 보물상자 숨기기",
+    "미개봉", "개봉됨", "상태 불명",
+    "현재 맵에 일치하는 대상이 없습니다",
+    "[A/Enter] 안내   [L/R] 탭 전환   [X] 핀 해제   [B/Esc/ZL+R3] 닫기",
+    "보물상자",
 };
 
 const NavStrings kNavFr = {
@@ -1135,6 +1455,20 @@ const NavStrings kNavFr = {
     "Navigation 3D : balise + guide au sol   [F3 / ZL+L3]",
     "Navigation 3D : balise 3D seule   [F3 / ZL+L3]",
     "Navigation 3D : désactivée   [F3 / ZL+L3]",
+    "Couleur du guide : Résonance Aegis   [Shift+F3]",
+    "Couleur du guide : Cramoisi (XC3)   [Shift+F3]",
+    "Couleur du guide : Auto par cible   [Shift+F3]",
+    "Couleur du guide : Cyan Aegis   [Shift+F3]",
+    "Destination Navigation 3D  [F4 / ZL+R3]",
+    "Repère perso :",
+    "[X] Reprendre la quête",
+    "Rechercher repères, PNJ, coffres...",
+    "Tout", "Repères", "PNJ", "Coffres", "  [L / R]",
+    "Masquer les coffres ouverts",
+    "Fermé", "Ouvert", "Inconnu",
+    "Aucune cible correspondante sur cette carte",
+    "[A/Entrée] Aller   [L/R] Onglet   [X] Effacer   [B/Échap/ZL+R3] Fermer",
+    "Coffre",
 };
 
 const NavStrings kNavDe = {
@@ -1144,6 +1478,20 @@ const NavStrings kNavDe = {
     "3D-Navigation: Leuchtfeuer + Bodenführung   [F3 / ZL+L3]",
     "3D-Navigation: nur Leuchtfeuer   [F3 / ZL+L3]",
     "3D-Navigation: AUS   [F3 / ZL+L3]",
+    "Leitband-Farbe: Aegis-Resonanz   [Shift+F3]",
+    "Leitband-Farbe: Karmesin (XC3)   [Shift+F3]",
+    "Leitband-Farbe: Auto nach Ziel   [Shift+F3]",
+    "Leitband-Farbe: Aegis-Cyan   [Shift+F3]",
+    "3D-Navigationsziel  [F4 / ZL+R3]",
+    "Eigene Markierung:",
+    "[X] Questverfolgung fortsetzen",
+    "Reisepunkte, NPCs, Schatztruhen suchen...",
+    "Alle", "Reisepunkte", "NPCs", "Truhen", "  [L / R]",
+    "Geöffnete Truhen ausblenden",
+    "Ungeöffnet", "Geöffnet", "Unbekannt",
+    "Keine passenden Ziele auf dieser Karte",
+    "[A/Enter] Ziel   [L/R] Tab   [X] Löschen   [B/Esc/ZL+R3] Schließen",
+    "Schatztruhe",
 };
 
 const NavStrings kNavIt = {
@@ -1153,6 +1501,20 @@ const NavStrings kNavIt = {
     "Navigazione 3D: segnalatore + guida a terra   [F3 / ZL+L3]",
     "Navigazione 3D: solo segnalatore 3D   [F3 / ZL+L3]",
     "Navigazione 3D: disattivata   [F3 / ZL+L3]",
+    "Colore scia: Risonanza Aegis   [Shift+F3]",
+    "Colore scia: Cremisi (XC3)   [Shift+F3]",
+    "Colore scia: Auto per bersaglio   [Shift+F3]",
+    "Colore scia: Ciano Aegis   [Shift+F3]",
+    "Destinazione Navigazione 3D  [F4 / ZL+R3]",
+    "Segnaposto:",
+    "[X] Riprendi missione",
+    "Cerca punti di riferimento, PNG, forzieri...",
+    "Tutto", "Punti", "PNG", "Forzieri", "  [L / R]",
+    "Nascondi forzieri aperti",
+    "Chiuso", "Aperto", "Sconosciuto",
+    "Nessun bersaglio corrispondente su questa mappa",
+    "[A/Invio] Vai   [L/R] Scheda   [X] Rimuovi   [B/Esc/ZL+R3] Chiudi",
+    "Forziere",
 };
 
 const NavStrings kNavEs = {
@@ -1162,6 +1524,20 @@ const NavStrings kNavEs = {
     "Navegación 3D: baliza + guía en el suelo   [F3 / ZL+L3]",
     "Navegación 3D: solo baliza 3D   [F3 / ZL+L3]",
     "Navegación 3D: desactivada   [F3 / ZL+L3]",
+    "Color de estela: Resonancia Aegis   [Shift+F3]",
+    "Color de estela: Carmesí (XC3)   [Shift+F3]",
+    "Color de estela: Automático   [Shift+F3]",
+    "Color de estela: Cian Aegis   [Shift+F3]",
+    "Destino de Navegación 3D  [F4 / ZL+R3]",
+    "Marca propia:",
+    "[X] Reanudar misión",
+    "Buscar puntos, PNJ, cofres...",
+    "Todo", "Puntos", "PNJ", "Cofres", "  [L / R]",
+    "Ocultar cofres abiertos",
+    "Sin abrir", "Abierto", "Desconocido",
+    "No hay objetivos coincidentes en este mapa",
+    "[A/Enter] Ir   [L/R] Pestaña   [X] Quitar   [B/Esc/ZL+R3] Cerrar",
+    "Cofre",
 };
 
 // The language the game itself runs in, resolved the way the runtime resolves it: [system] language, else the player's
@@ -1191,12 +1567,39 @@ const NavStrings& nav_strings() {
     return s;
 }
 
+uint32_t resolve_ribbon_color(MarkerKind kind, bool is_custom_chest) {
+    const int scheme = g_color_scheme.load(std::memory_order_relaxed);
+    if (scheme == 0) return 0u;           // sentinel: Aegis Resonance shader gradient
+    if (scheme == 1) return 0xFF2E54FFu;  // XC3 crimson-red energy trail
+    if (scheme == 3) return 0x46C8FFFFu;  // Aegis sky-cyan
+    // auto (scheme == 2): color-coded by objective type
+    if (is_custom_chest) return 0x2EE6A6FFu;
+    switch (kind) {
+        case MarkerKind::MainStory: return 0xFF2E54FFu;  // XC3 crimson
+        case MarkerKind::Quest:     return 0x46C8FFFFu;  // sky-cyan
+        case MarkerKind::Battle:    return 0xFF5252FFu;  // coral red
+        case MarkerKind::Collect:   return 0x2EE6A6FFu;  // emerald
+        case MarkerKind::Pin:       return 0xB388FFFFu;  // soft violet
+    }
+    return 0xFF2E54FFu;
+}
+
 void draw_toast(const nxrt::gfx::HudCanvas& c, float scale) {
     const int64_t until = g_toast_until_ms.load(std::memory_order_relaxed);
     if (until <= 0 || now_ms() > until) return;
     const int mode = g_mode.load(std::memory_order_relaxed);
+    const int scheme = g_color_scheme.load(std::memory_order_relaxed);
+    const bool is_color = g_toast_is_color.load(std::memory_order_relaxed);
     const NavStrings& S = nav_strings();
-    const char* msg = (mode == 2) ? S.toast_full : (mode == 1) ? S.toast_beacon : S.toast_off;
+    const char* msg = nullptr;
+    if (is_color) {
+        msg = (scheme == 0) ? S.toast_color_aegis
+            : (scheme == 1) ? S.toast_color_crimson
+            : (scheme == 2) ? S.toast_color_auto
+                            : S.toast_color_cyan;
+    } else {
+        msg = (mode == 2) ? S.toast_full : (mode == 1) ? S.toast_beacon : S.toast_off;
+    }
     const float sz = 16.0f * scale;
     float tw = 0.f, th = 0.f;
     c.measure_text(sz, msg, &tw, &th);
@@ -1207,7 +1610,13 @@ void draw_toast(const nxrt::gfx::HudCanvas& c, float scale) {
     const float x0 = (static_cast<float>(c.width) - bw) * 0.5f;
     const float y0 = 50.f * scale;
     const float cut = 8.f * scale;
-    const uint32_t accent = mode > 0 ? 0x56C8FAEEu : 0x78909CAAu;
+    uint32_t accent = mode > 0 ? 0x56C8FAEEu : 0x78909CAAu;
+    if (is_color) {
+        accent = (scheme == 0) ? 0x28F0B8EEu
+               : (scheme == 1) ? 0xFF2E54EEu
+               : (scheme == 2) ? 0xFFD54FEEu
+                               : 0x46C8FFEEu;
+    }
     c.quad_filled(x0 + cut, y0, x0 + bw, y0, x0 + bw - cut, y0 + bh, x0, y0 + bh, 0x07121EE4u);
     c.line(x0 + cut, y0, x0 + bw, y0, accent, 1.8f * scale);
     c.line(x0, y0 + bh, x0 + bw - cut, y0 + bh, (accent & 0xFFFFFF00u) | 0x66u, 1.0f);
@@ -1218,37 +1627,110 @@ void draw_toast(const nxrt::gfx::HudCanvas& c, float scale) {
     c.quad_filled(dx, dy - r, dx + r, dy, dx, dy + r, dx - r, dy, accent);
     const float ir = r * 0.45f;
     c.quad_filled(dx, dy - ir, dx + ir, dy, dx, dy + ir, dx - ir, dy, 0xE6F7FFFFu);
-    c.text_outlined(x0 + pad_x + icon_w, y0 + pad_y, sz, mode > 0 ? 0xEBF7FFFFu : 0xB0BEC5FFu, 0x000000CCu, msg);
+    c.text_outlined(x0 + pad_x + icon_w, y0 + pad_y, sz, (is_color || mode > 0) ? 0xEBF7FFFFu : 0xB0BEC5FFu, 0x000000CCu, msg);
 }
 
-// Build a true 3D horizontal ground conveyor-belt ribbon (triangle strip) and submit it to the native Vulkan pass.
+// Build a sleek XC3-style floating 3D luminous energy ribbon (triangle strip) and submit it to the native Vulkan pass.
 void submit_ground_ribbon(const nxrt::gfx::HudCanvas& c, const float vp[16],
-                          const std::vector<NavVec3>& pts, uint32_t base_col, float vis_alpha) {
+                          const std::vector<NavVec3>& pts, const Vec3& player,
+                          uint32_t base_col, float vis_alpha) {
     if (pts.size() < 2 || vis_alpha <= 0.01f) return;
-    constexpr float kLift = 0.22f;       // 22 cm above NavMesh floor (hugs terrain cleanly)
-    constexpr float kHalfW = 0.78f;      // 1.56 m world width (XC3-style translucent conveyor belt)
-    constexpr float kNearZero = 2.0f;    // fully transparent under player's feet
-    constexpr float kNearFull = 5.2f;    // full opacity ahead of player
-    constexpr float kFarStart = 42.0f;   // begin soft distance dissipation
-    constexpr float kFarEnd = 68.0f;     // dissolve gently before horizon
+    constexpr float kLift = 0.72f;        // XC3 floating posture (~0.72 m above terrain, clears grass & stones)
+    constexpr float kHalfW = 0.34f;       // sleek ~0.68 m max width with tapered ends
+    constexpr float kNearOffset = 1.3f;   // fixed 1.3 m ahead of player along locked path
+    constexpr float kNearFadeLen = 1.5f;  // smooth fade-in over 1.3 m .. 2.8 m
+    constexpr float kFarStart = 44.0f;    // soft distance dissipation
+    constexpr float kFarEnd = 70.0f;
+    constexpr float kGoalStop = 0.8f;     // stop 0.8 m before destination model
+    constexpr float kGoalFadeLen = 1.6f;  // smooth taper into destination
+
+    static thread_local std::vector<float> cum_s;
+    cum_s.resize(pts.size());
+    cum_s[0] = 0.0f;
+    for (size_t i = 1; i < pts.size(); ++i) {
+        const float dx = pts[i].x - pts[i - 1].x;
+        const float dy = pts[i].y - pts[i - 1].y;
+        const float dz = pts[i].z - pts[i - 1].z;
+        cum_s[i] = cum_s[i - 1] + std::sqrt(dx * dx + dy * dy + dz * dz);
+    }
+    const float total_s = cum_s.back();
+    if (total_s < 0.5f) return;
+
+    // Project live per-frame player position onto the locked polyline
+    size_t best_i = 0;
+    float best_t = 0.0f;
+    float best_seg_len = 0.0f;
+    float best_d2 = FLT_MAX;
+    for (size_t i = 0; i + 1 < pts.size(); ++i) {
+        const float ax = pts[i].x, ay = pts[i].y, az = pts[i].z;
+        const float bx = pts[i + 1].x - ax;
+        const float by = pts[i + 1].y - ay;
+        const float bz = pts[i + 1].z - az;
+        const float len2 = bx * bx + by * by + bz * bz;
+        float t = 0.0f;
+        if (len2 > 1e-6f) {
+            t = ((player.x - ax) * bx + (player.y - ay) * by + (player.z - az) * bz) / len2;
+            t = std::clamp(t, 0.0f, 1.0f);
+        }
+        const float dx = (ax + t * bx) - player.x;
+        const float dy = (ay + t * by) - player.y;
+        const float dz = (az + t * bz) - player.z;
+        const float d2 = dx * dx + dy * dy + dz * dz;
+        if (d2 < best_d2) {
+            best_d2 = d2;
+            best_i = i;
+            best_t = t;
+            best_seg_len = cum_s[i + 1] - cum_s[i];
+        }
+    }
+    const float s_player = cum_s[best_i] + best_t * best_seg_len;
+
+    const float s_begin = s_player + kNearOffset;
+    const float s_goal_end = std::max(0.0f, total_s - kGoalStop);
+    const float s_end = std::min(s_player + kFarEnd, s_goal_end);
+    if (s_end <= s_begin + 0.4f) return;
+
+    auto sample_at_s = [&](float target_s) -> NavVec3 {
+        if (target_s <= cum_s.front()) return pts.front();
+        if (target_s >= cum_s.back()) return pts.back();
+        for (size_t i = 0; i + 1 < cum_s.size(); ++i) {
+            if (target_s <= cum_s[i + 1]) {
+                const float seg = cum_s[i + 1] - cum_s[i];
+                const float t = (seg > 1e-5f) ? std::clamp((target_s - cum_s[i]) / seg, 0.0f, 1.0f) : 0.0f;
+                return {
+                    pts[i].x + (pts[i + 1].x - pts[i].x) * t,
+                    pts[i].y + (pts[i + 1].y - pts[i].y) * t,
+                    pts[i].z + (pts[i + 1].z - pts[i].z) * t,
+                };
+            }
+        }
+        return pts.back();
+    };
+
+    static thread_local std::vector<std::pair<NavVec3, float>> sliced;
+    sliced.clear();
+    sliced.reserve(256);
+    sliced.emplace_back(sample_at_s(s_begin), s_begin);
+    for (size_t i = 0; i < pts.size(); ++i) {
+        if (cum_s[i] > s_begin + 0.05f && cum_s[i] < s_end - 0.05f) {
+            sliced.emplace_back(pts[i], cum_s[i]);
+        }
+    }
+    sliced.emplace_back(sample_at_s(s_end), s_end);
+    if (sliced.size() < 2) return;
 
     static thread_local std::vector<nxrt::gfx::Ribbon3DVertex> verts;
     verts.clear();
-    verts.reserve(256);
+    verts.reserve(sliced.size() * 2u);
 
-    float accum_d = 0.f;
-    for (size_t i = 0; i < pts.size(); ++i) {
-        if (i > 0) {
-            const float dx = pts[i].x - pts[i - 1].x;
-            const float dy = pts[i].y - pts[i - 1].y;
-            const float dz = pts[i].z - pts[i - 1].z;
-            accum_d += std::sqrt(dx * dx + dy * dy + dz * dz);
-        }
-        if (accum_d > kFarEnd + 3.f) break;
+    auto ss = [](float x) -> float {
+        const float t = std::clamp(x, 0.0f, 1.0f);
+        return t * t * (3.0f - 2.0f * t);
+    };
 
-        // Horizontal XZ tangent for a flat terrain-hugging belt
-        const NavVec3& p_prev = pts[i > 0 ? i - 1 : 0];
-        const NavVec3& p_next = pts[i + 1 < pts.size() ? i + 1 : pts.size() - 1];
+    for (size_t i = 0; i < sliced.size(); ++i) {
+        const NavVec3& p_prev = sliced[i > 0 ? i - 1 : 0].first;
+        const NavVec3& p_next = sliced[i + 1 < sliced.size() ? i + 1 : sliced.size() - 1].first;
         float tx = p_next.x - p_prev.x;
         float tz = p_next.z - p_prev.z;
         const float tlen = std::hypot(tx, tz);
@@ -1258,34 +1740,42 @@ void submit_ground_ribbon(const nxrt::gfx::HudCanvas& c, const float vp[16],
         const float rx = tz;
         const float rz = -tx;
 
-        float fade = 1.0f;
-        if (accum_d < kNearFull) {
-            fade = std::clamp((accum_d - kNearZero) / (kNearFull - kNearZero), 0.f, 1.f);
-            fade = fade * fade * (3.f - 2.f * fade);
-        } else if (accum_d > kFarStart) {
-            fade = std::clamp(1.0f - (accum_d - kFarStart) / (kFarEnd - kFarStart), 0.f, 1.f);
-            fade = fade * fade * (3.f - 2.f * fade);
-        }
+        const float world_s = sliced[i].second;
+        const float rel_d = world_s - s_player;
+        const float rem_goal = s_goal_end - world_s;
 
-        const float y = pts[i].y + kLift;
-        verts.push_back({pts[i].x - rx * kHalfW, y, pts[i].z - rz * kHalfW, -1.0f, accum_d, fade});
-        verts.push_back({pts[i].x + rx * kHalfW, y, pts[i].z + rz * kHalfW,  1.0f, accum_d, fade});
+        const float near_fade = ss((rel_d - kNearOffset) / kNearFadeLen);
+        const float far_fade = (rel_d > kFarStart) ? ss(1.0f - (rel_d - kFarStart) / (kFarEnd - kFarStart)) : 1.0f;
+        const float goal_fade = (rem_goal < kGoalFadeLen) ? ss(rem_goal / kGoalFadeLen) : 1.0f;
+        const float fade = near_fade * far_fade * goal_fade;
+
+        const NavVec3& pos = sliced[i].first;
+        const float hw = kHalfW * (0.35f + 0.65f * fade);
+        const float y = pos.y + kLift;
+        verts.push_back({pos.x - rx * hw, y, pos.z - rz * hw, -1.0f, world_s, fade});
+        verts.push_back({pos.x + rx * hw, y, pos.z + rz * hw,  1.0f, world_s, fade});
     }
 
     if (verts.size() < 4) return;
 
     nxrt::gfx::Ribbon3DParams prm;
     std::memcpy(prm.view_proj, vp, sizeof prm.view_proj);
-    prm.color[0] = static_cast<float>((base_col >> 24) & 0xFFu) / 255.f;
-    prm.color[1] = static_cast<float>((base_col >> 16) & 0xFFu) / 255.f;
-    prm.color[2] = static_cast<float>((base_col >> 8)  & 0xFFu) / 255.f;
-    prm.color[3] = 0.92f * std::clamp(vis_alpha, 0.f, 1.f);
+    if (base_col == 0u) {
+        prm.color[0] = -1.0f;  // sentinel: Aegis Resonance shader gradient
+        prm.color[1] = 0.0f;
+        prm.color[2] = 0.0f;
+    } else {
+        prm.color[0] = static_cast<float>((base_col >> 24) & 0xFFu) / 255.f;
+        prm.color[1] = static_cast<float>((base_col >> 16) & 0xFFu) / 255.f;
+        prm.color[2] = static_cast<float>((base_col >> 8)  & 0xFFu) / 255.f;
+    }
+    prm.color[3] = 0.94f * std::clamp(vis_alpha, 0.f, 1.f);
     const int64_t t_ms = now_ms();
     prm.time_sec = static_cast<float>(static_cast<double>(t_ms % 10000000LL) * 0.001);
     const int64_t rev_t0 = g_reveal_start_ms.load(std::memory_order_relaxed);
     const float rev_frac = (rev_t0 > 0) ? std::clamp(static_cast<float>(t_ms - rev_t0) / 450.f, 0.f, 1.f) : 1.f;
-    prm.reveal_dist = 4.f + rev_frac * (kFarEnd + 10.f);
-    prm.occluded_alpha = 0.14f;
+    prm.reveal_dist = s_player + 4.f + rev_frac * (kFarEnd + 10.f);
+    prm.occluded_alpha = 0.12f;
     c.set_ribbon_3d(verts.data(), static_cast<uint32_t>(verts.size()), prm);
 }
 
@@ -1368,12 +1858,20 @@ void init(uint64_t main_base) {
     g_main_base.store(main_base, std::memory_order_relaxed);
     const bool en = nxrt::config_get_bool("xc2", "nav_overlay", true);
     const bool dbg = nxrt::config_get_bool("xc2", "nav_debug", false);
+    const std::string col_cfg = nxrt::config_get_str("xc2", "nav_color", "aegis");
+    int scheme = 0;
+    if (col_cfg == "crimson" || col_cfg == "Crimson" || col_cfg == "CRIMSON") scheme = 1;
+    else if (col_cfg == "auto" || col_cfg == "Auto" || col_cfg == "AUTO") scheme = 2;
+    else if (col_cfg == "cyan" || col_cfg == "Cyan" || col_cfg == "CYAN") scheme = 3;
+    g_color_scheme.store(scheme, std::memory_order_relaxed);
     g_mode.store(en ? 2 : 0, std::memory_order_relaxed);
     g_debug.store(dbg, std::memory_order_relaxed);
     const std::string romfs = nxrt::config_get_str("fs", "romfs", "game/romfs");
     mesh_init(romfs);
-    NXLOG_I(kTag, "3D nav overlay ready (main=0x%llx, mode=%d, debug=%d, romfs=%s, toggle=F3)",
-            static_cast<unsigned long long>(main_base), en ? 2 : 0, dbg ? 1 : 0, romfs.c_str());
+    const char* col_name = (scheme == 1) ? "crimson" : (scheme == 2) ? "auto" : (scheme == 3) ? "cyan" : "aegis";
+    NXLOG_I(kTag, "3D nav overlay ready (main=0x%llx, mode=%d, color=%s, debug=%d, romfs=%s, toggle=F3, color=Shift+F3)",
+            static_cast<unsigned long long>(main_base), en ? 2 : 0,
+            col_name, dbg ? 1 : 0, romfs.c_str());
 }
 
 void shutdown() {
@@ -1384,9 +1882,20 @@ void toggle() {
     const int cur = g_mode.load(std::memory_order_relaxed);
     const int next = (cur == 2) ? 1 : (cur == 1) ? 0 : 2;
     g_mode.store(next, std::memory_order_relaxed);
+    g_toast_is_color.store(false, std::memory_order_relaxed);
     if (next == 2) g_reveal_start_ms.store(now_ms(), std::memory_order_relaxed);
     g_toast_until_ms.store(now_ms() + 2400, std::memory_order_relaxed);
     NXLOG_I(kTag, "3D nav overlay mode=%d (F3)", next);
+}
+
+void cycle_color() {
+    const int cur = g_color_scheme.load(std::memory_order_relaxed);
+    const int next = (cur + 1) % 4;
+    g_color_scheme.store(next, std::memory_order_relaxed);
+    g_toast_is_color.store(true, std::memory_order_relaxed);
+    g_toast_until_ms.store(now_ms() + 2400, std::memory_order_relaxed);
+    NXLOG_I(kTag, "3D nav ribbon color=%s (Shift+F3)",
+            next == 1 ? "crimson" : next == 2 ? "auto" : next == 3 ? "cyan" : "aegis");
 }
 
 bool enabled() {
@@ -1444,6 +1953,7 @@ void draw(const nxrt::gfx::HudCanvas& c) {
     markers.reserve(16);
     OffMapTarget offmap;
     bool using_custom_pin = false;
+    bool is_custom_chest = false;
     std::string custom_pin_name;
     {
         std::lock_guard<std::mutex> lk(custom_pin().mu);
@@ -1466,6 +1976,7 @@ void draw(const nxrt::gfx::HudCanvas& c) {
                     nm.dy = dy;
                     markers.push_back(nm);
                     using_custom_pin = true;
+                    is_custom_chest = (custom_pin().group == 2);
                     custom_pin_name = custom_pin().name;
                 }
             }
@@ -1538,7 +2049,8 @@ void draw(const nxrt::gfx::HudCanvas& c) {
                             {markers[0].pos.x, markers[0].pos.y, markers[0].pos.z},
                             nav_path);
         if (nav_path.reachable && nav_path.map_res == map_res && nav_path.points.size() >= 2) {
-            submit_ground_ribbon(c, vp, nav_path.points, kRibbonSkyBlue, s_vis_alpha);
+            const uint32_t col = resolve_ribbon_color(markers[0].kind, is_custom_chest);
+            submit_ground_ribbon(c, vp, nav_path.points, player, col, s_vis_alpha);
         }
     }
 
@@ -1644,6 +2156,23 @@ void draw(const nxrt::gfx::HudCanvas& c) {
 
 nxrt::gfx::PickerCallbacks make_picker_callbacks() {
     nxrt::gfx::PickerCallbacks cb;
+    const NavStrings& S = nav_strings();
+    cb.strings.title = S.picker_title;
+    cb.strings.active_pin_prefix = S.picker_pin_prefix;
+    cb.strings.clear_pin_btn = S.picker_clear_pin;
+    cb.strings.search_hint = S.picker_search_hint;
+    cb.strings.tab_all = S.picker_tab_all;
+    cb.strings.tab_landmarks = S.picker_tab_landmarks;
+    cb.strings.tab_npcs = S.picker_tab_npcs;
+    cb.strings.tab_chests = S.picker_tab_chests;
+    cb.strings.tab_switch_hint = S.picker_tab_hint;
+    cb.strings.hide_opened_chests = S.picker_hide_opened;
+    cb.strings.status_unopened = S.picker_status_unopened;
+    cb.strings.status_opened = S.picker_status_opened;
+    cb.strings.status_unknown = S.picker_status_unknown;
+    cb.strings.empty_list = S.picker_empty;
+    cb.strings.footer_hint = S.picker_footer;
+
     cb.query = [](std::vector<nxrt::gfx::PickerItem>& out_items, bool& out_has_pin, std::string& out_pin_name) {
         out_items.clear();
         const uint64_t mb = g_main_base.load(std::memory_order_relaxed);
@@ -1658,14 +2187,50 @@ nxrt::gfx::PickerCallbacks make_picker_callbacks() {
         lms.reserve(64);
         collect_landmarks(mb, lms);
 
+        std::vector<std::pair<Vec3, std::string>> resolved_lms;
+        resolved_lms.reserve(lms.size());
+        {
+            uint64_t bdat_mgr = 0, lm_msg_tbl = 0;
+            if (safe_read(mb + off301::kDataBdatSingleton, bdat_mgr) && bdat_mgr &&
+                safe_read(bdat_mgr + 0x10ull + static_cast<uint64_t>(off301::kBdatIdxFldLandmarkMsg) * 8ull, lm_msg_tbl) &&
+                lm_msg_tbl) {
+                const BdatTableView lm_msg_view = bdat_open_view(lm_msg_tbl);
+                const BdatCol lm_msg_name_col = bdat_resolve_col(lm_msg_tbl, "name");
+                uint64_t cached_pop_fp = 0;
+                BdatTableView cached_pop_view;
+                BdatCol cached_msgid_col;
+                if (lm_msg_view.valid && lm_msg_name_col.valid) {
+                    for (const auto& lm : lms) {
+                        if (!lm.pop_bdat_fp || lm.bdat_id == 0) continue;
+                        if (lm.pop_bdat_fp != cached_pop_fp) {
+                            cached_pop_fp = lm.pop_bdat_fp;
+                            cached_pop_view = bdat_open_view(cached_pop_fp);
+                            cached_msgid_col = bdat_resolve_col(cached_pop_fp, "MSGID");
+                        }
+                        uint32_t msg_id = 0;
+                        char nm[96] = {};
+                        if (bdat_view_read_uint(cached_pop_view, cached_msgid_col, lm.bdat_id, msg_id) &&
+                            msg_id > 0 &&
+                            bdat_view_read_string(lm_msg_view, lm_msg_name_col, msg_id, nm, sizeof nm)) {
+                            resolved_lms.emplace_back(lm.pos, nm);
+                        }
+                    }
+                }
+            }
+        }
+
         std::vector<NpcInfo> npcs;
         npcs.reserve(128);
         collect_npcs(mb, npcs);
 
-        std::vector<CustomPinState::Entry> new_entries;
-        new_entries.reserve(lms.size() + npcs.size());
+        std::vector<TboxInfo> tboxes;
+        tboxes.reserve(64);
+        collect_tboxes(mb, map_id, nav_strings().chest_label, resolved_lms, tboxes);
 
-        auto push_item = [&](const Vec3& pos, const std::string& name, uint8_t group) {
+        std::vector<CustomPinState::Entry> new_entries;
+        new_entries.reserve(resolved_lms.size() + npcs.size() + tboxes.size());
+
+        auto push_item = [&](const Vec3& pos, const std::string& name, uint8_t group, uint8_t status) {
             const float dx = pos.x - player.x, dy = pos.y - player.y, dz = pos.z - player.z;
             const float dist = std::sqrt(dx * dx + dy * dy + dz * dz);
             const int idy = static_cast<int>(std::lround(dy));
@@ -1680,20 +2245,21 @@ nxrt::gfx::PickerCallbacks make_picker_callbacks() {
             nxrt::gfx::PickerItem it;
             it.id = idx;
             it.group = group;
+            it.status = status;
             it.dist = dist;
             it.name = name;
             it.detail = det;
             out_items.push_back(std::move(it));
         };
 
-        for (const auto& lm : lms) {
-            char nm[96] = {};
-            if (read_landmark_localized_name(mb, lm, nm, sizeof nm)) {
-                push_item(lm.pos, nm, 0);
-            }
+        for (const auto& lm : resolved_lms) {
+            push_item(lm.first, lm.second, 0, 0);
         }
         for (const auto& npc : npcs) {
-            push_item(npc.pos, npc.name, 1);
+            push_item(npc.pos, npc.name, 1, 0);
+        }
+        for (const auto& tb : tboxes) {
+            push_item(tb.pos, tb.name, 2, tb.status);
         }
 
         std::sort(out_items.begin(), out_items.end(), [](const nxrt::gfx::PickerItem& a, const nxrt::gfx::PickerItem& b) {

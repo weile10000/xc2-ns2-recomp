@@ -3,6 +3,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cfloat>
 #include <chrono>
 #include <cmath>
 #include <condition_variable>
@@ -189,7 +190,10 @@ bool load_arh_index(const std::filesystem::path& romfs_dir, ArhIndex& out) {
         std::reverse(rev.begin(), rev.end());
         const std::string full = to_lower_ascii(rev + tail);
         const bool is_nav = (full.find(".winvhe") != std::string::npos || full.find(".winvda") != std::string::npos);
-        const bool is_lvb = (full.find("_landmark.lvb") != std::string::npos || full.find("_npc.lvb") != std::string::npos);
+        const bool is_lvb = (full.find("_landmark.lvb") != std::string::npos ||
+                             full.find("_npc.lvb") != std::string::npos ||
+                             full.find("_climbing.lvb") != std::string::npos ||
+                             full.find("_elv.lvb") != std::string::npos);
         const bool is_gmk = (full == "/bdat/common_gmk.bdat");
         // mnu_face.wilay is the BC7 menu face atlas: the Expansion Pass and Switch 2 Edition blades have no
         // portrait in face.wilay, so the voice cards need it too.
@@ -217,6 +221,9 @@ bool load_arh_index(const std::filesystem::path& romfs_dir, ArhIndex& out) {
 // ---- Walkable Polygon Graph + Spatial Grid + A* ----
 struct PolyNode {
     NavVec3 center;
+    uint32_t vert_start = 0;
+    uint8_t vert_count = 0;
+    bool is_boundary = false;
     uint32_t edge_start = 0;
     uint16_t edge_count = 0;
 };
@@ -224,7 +231,9 @@ struct PolyNode {
 struct PolyEdge {
     uint32_t to = 0;
     float weight = 0.f;
-    NavVec3 mid;  // midpoint of shared portal edge
+    NavVec3 p0;           // portal edge endpoint 0 (or off-mesh entry)
+    NavVec3 p1;           // portal edge endpoint 1 (or off-mesh exit)
+    bool is_offmesh = false;
 };
 
 struct QuantPt {
@@ -270,20 +279,64 @@ struct CellKeyHash {
 struct MapNavMesh {
     std::string map_res;
     std::vector<PolyNode> polys;
+    std::vector<NavVec3> poly_verts;
     std::vector<PolyEdge> edges;
     std::vector<uint32_t> comp_id;    // connected-component root id per polygon
     std::vector<uint32_t> comp_size;  // size of each polygon's connected component
     std::unordered_map<CellKey, std::vector<uint32_t>, CellKeyHash> grid;  // 8m x 8m XZ spatial hash
     static constexpr float kCellSize = 8.0f;
 
-    int32_t find_nearest(NavVec3 p, uint32_t min_comp_size = 16u, uint32_t prefer_comp = UINT32_MAX) const {
+    int32_t find_nearest(NavVec3 p, uint32_t min_comp_size = 16u, uint32_t prefer_comp = UINT32_MAX,
+                         float max_xz = 12.0f, float max_y = 5.0f) const {
         if (polys.empty()) return -1;
         const int32_t gx = static_cast<int32_t>(std::floor(p.x / kCellSize));
         const int32_t gz = static_cast<int32_t>(std::floor(p.z / kCellSize));
 
-        auto search_ring = [&](uint32_t req_comp, uint32_t req_min_sz, int max_rad, float max_d2) -> int32_t {
+        auto search_containing = [&](uint32_t req_comp, uint32_t req_min_sz, float lim_y) -> int32_t {
+            if (poly_verts.empty()) return -1;
             int32_t best = -1;
-            float best_d2 = max_d2;
+            float best_dy = lim_y + 1e-4f;
+            for (int dx = -1; dx <= 1; ++dx) {
+                for (int dz = -1; dz <= 1; ++dz) {
+                    auto it = grid.find({gx + dx, gz + dz});
+                    if (it == grid.end()) continue;
+                    for (uint32_t pid : it->second) {
+                        if (req_comp != UINT32_MAX && !comp_id.empty() && comp_id[pid] != req_comp) continue;
+                        if (req_min_sz > 0 && !comp_size.empty() && comp_size[pid] < req_min_sz) continue;
+                        const PolyNode& pn = polys[pid];
+                        if (pn.vert_count < 3 || std::fabs(pn.center.y - p.y) > lim_y + 2.5f) continue;
+                        const NavVec3& v0 = poly_verts[pn.vert_start];
+                        for (uint8_t k = 1; k + 1 < pn.vert_count; ++k) {
+                            const NavVec3& v1 = poly_verts[pn.vert_start + k];
+                            const NavVec3& v2 = poly_verts[pn.vert_start + k + 1];
+                            const float d0x = v1.x - v0.x, d0z = v1.z - v0.z;
+                            const float d1x = v2.x - v0.x, d1z = v2.z - v0.z;
+                            const float denom = d0x * d1z - d1x * d0z;
+                            if (std::fabs(denom) < 1e-6f) continue;
+                            const float inv = 1.0f / denom;
+                            const float px = p.x - v0.x, pz = p.z - v0.z;
+                            const float u = (px * d1z - d1x * pz) * inv;
+                            const float v = (d0x * pz - px * d0z) * inv;
+                            const float w = 1.0f - u - v;
+                            if (u >= -0.02f && v >= -0.02f && w >= -0.02f) {
+                                const float y = w * v0.y + u * v1.y + v * v2.y;
+                                const float dy = std::fabs(y - p.y);
+                                if (dy <= lim_y && dy < best_dy) {
+                                    best_dy = dy;
+                                    best = static_cast<int32_t>(pid);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            return best;
+        };
+
+        auto search_ring = [&](uint32_t req_comp, uint32_t req_min_sz, int max_rad, float lim_xz, float lim_y) -> int32_t {
+            int32_t best = -1;
+            float best_d2 = lim_xz * lim_xz + (lim_y * 4.0f) * (lim_y * 4.0f);
+            const float lim_xz2 = lim_xz * lim_xz;
             for (int rad = 0; rad <= max_rad; ++rad) {
                 for (int dx = -rad; dx <= rad; ++dx) {
                     for (int dz = -rad; dz <= rad; ++dz) {
@@ -294,10 +347,14 @@ struct MapNavMesh {
                             if (req_comp != UINT32_MAX && comp_id[pid] != req_comp) continue;
                             if (req_min_sz > 0 && comp_size[pid] < req_min_sz) continue;
                             const NavVec3& c = polys[pid].center;
+                            const float dy_abs = std::fabs(c.y - p.y);
+                            if (dy_abs > lim_y) continue;
                             const float ddx = c.x - p.x;
-                            const float ddy = (c.y - p.y) * 2.2f;  // bias toward matching floor elevation
                             const float ddz = c.z - p.z;
-                            const float d2 = ddx * ddx + ddy * ddy + ddz * ddz;
+                            const float xz2 = ddx * ddx + ddz * ddz;
+                            if (xz2 > lim_xz2) continue;
+                            const float ddy = (c.y - p.y) * 4.0f;  // strongly prefer matching floor elevation
+                            const float d2 = xz2 + ddy * ddy;
                             if (d2 < best_d2) {
                                 best_d2 = d2;
                                 best = static_cast<int32_t>(pid);
@@ -310,29 +367,175 @@ struct MapNavMesh {
             return best;
         };
 
-        // 1. If a preferred component is given (e.g. player's island), snap to it when within 24m.
+        // 0. Exact point-in-polygon first pass (prevents large ground polygons from losing to closer overhanging branch centers).
+        const float contain_y = std::min(max_y, 2.5f);
         if (prefer_comp != UINT32_MAX && !comp_id.empty()) {
-            const int32_t pref = search_ring(prefer_comp, 0u, 3, 24.0f * 24.0f);
+            const int32_t hit = search_containing(prefer_comp, 0u, contain_y);
+            if (hit >= 0) return hit;
+        }
+        if (min_comp_size > 1u && !comp_size.empty()) {
+            const int32_t hit = search_containing(UINT32_MAX, min_comp_size, contain_y);
+            if (hit >= 0) return hit;
+        }
+        {
+            const int32_t hit = search_containing(UINT32_MAX, 0u, contain_y);
+            if (hit >= 0) return hit;
+        }
+
+        const int max_rad = std::max(1, static_cast<int>(std::ceil(max_xz / kCellSize)) + 1);
+        // 1. If a preferred component is given (e.g. player's island), snap to it only within strict same-floor bounds.
+        if (prefer_comp != UINT32_MAX && !comp_id.empty()) {
+            const float pref_xz = std::min(max_xz, 6.0f);
+            const float pref_y  = std::min(max_y, 3.5f);
+            const int pref_rad = std::max(1, static_cast<int>(std::ceil(pref_xz / kCellSize)) + 1);
+            const int32_t pref = search_ring(prefer_comp, 0u, pref_rad, pref_xz, pref_y);
             if (pref >= 0) return pref;
         }
         // 2. Avoid snapping onto tiny isolated 1..15 poly rocks/ledges when walkable terrain is nearby.
         if (min_comp_size > 1u && !comp_size.empty()) {
-            const int32_t main_hit = search_ring(UINT32_MAX, min_comp_size, 6, 1e30f);
+            const int32_t main_hit = search_ring(UINT32_MAX, min_comp_size, max_rad, max_xz, max_y);
             if (main_hit >= 0) return main_hit;
         }
-        // 3. Standard unrestricted ring search.
-        int32_t best = search_ring(UINT32_MAX, 0u, 6, 1e30f);
-        if (best >= 0) return best;
+        // 3. Standard bounded ring search (never snap across walls/floors or unbounded distances).
+        return search_ring(UINT32_MAX, 0u, max_rad, max_xz, max_y);
+    }
 
-        // 4. Fallback linear scan if player/target is far outside NavMesh bounds.
-        float best_d2 = 1e30f;
-        for (size_t i = 0; i < polys.size(); ++i) {
-            const NavVec3& c = polys[i].center;
-            const float ddx = c.x - p.x, ddy = (c.y - p.y) * 2.2f, ddz = c.z - p.z;
-            const float d2 = ddx * ddx + ddy * ddy + ddz * ddz;
-            if (d2 < best_d2) { best_d2 = d2; best = static_cast<int32_t>(i); }
+    // Query exact NavMesh triangle surface elevation Y at (x, z) closest to ref_y.
+    bool sample_ground_y(float x, float z, float ref_y, float& out_y) const {
+        if (polys.empty() || poly_verts.empty()) return false;
+        const int32_t gx = static_cast<int32_t>(std::floor(x / kCellSize));
+        const int32_t gz = static_cast<int32_t>(std::floor(z / kCellSize));
+
+        bool hit = false;
+        float best_dy = 1e30f;
+        float best_y = ref_y;
+
+        for (int dx = -1; dx <= 1; ++dx) {
+            for (int dz = -1; dz <= 1; ++dz) {
+                auto it = grid.find({gx + dx, gz + dz});
+                if (it == grid.end()) continue;
+                for (uint32_t pid : it->second) {
+                    const PolyNode& pn = polys[pid];
+                    if (std::fabs(pn.center.y - ref_y) > 2.5f) continue;
+                    if (pn.vert_count < 3) continue;
+                    const NavVec3& v0 = poly_verts[pn.vert_start];
+                    for (uint8_t k = 1; k + 1 < pn.vert_count; ++k) {
+                        const NavVec3& v1 = poly_verts[pn.vert_start + k];
+                        const NavVec3& v2 = poly_verts[pn.vert_start + k + 1];
+                        const float d0x = v1.x - v0.x, d0z = v1.z - v0.z;
+                        const float d1x = v2.x - v0.x, d1z = v2.z - v0.z;
+                        const float denom = d0x * d1z - d1x * d0z;
+                        if (std::fabs(denom) < 1e-6f) continue;
+                        const float inv = 1.0f / denom;
+                        const float px = x - v0.x, pz = z - v0.z;
+                        const float u = (px * d1z - d1x * pz) * inv;
+                        const float v = (d0x * pz - px * d0z) * inv;
+                        const float w = 1.0f - u - v;
+                        if (u >= -0.02f && v >= -0.02f && w >= -0.02f) {
+                            const float y = w * v0.y + u * v1.y + v * v2.y;
+                            const float dy = std::fabs(y - ref_y);
+                            if (dy < best_dy) {
+                                best_dy = dy;
+                                best_y = y;
+                                hit = true;
+                            }
+                        }
+                    }
+                }
+            }
         }
-        return best;
+        if (hit) {
+            out_y = best_y;
+            return true;
+        }
+
+        // Thin seam fallback: closest polygon center within 4.0m XZ and 4.5m Y.
+        float best_d2 = 16.0f + (4.5f * 2.2f) * (4.5f * 2.2f);
+        for (int dx = -1; dx <= 1; ++dx) {
+            for (int dz = -1; dz <= 1; ++dz) {
+                auto it = grid.find({gx + dx, gz + dz});
+                if (it == grid.end()) continue;
+                for (uint32_t pid : it->second) {
+                    const NavVec3& c = polys[pid].center;
+                    const float dy_abs = std::fabs(c.y - ref_y);
+                    if (dy_abs > 2.5f) continue;
+                    const float ddx = c.x - x, ddz = c.z - z;
+                    const float xz2 = ddx * ddx + ddz * ddz;
+                    if (xz2 > 16.0f) continue;
+                    const float d2 = xz2 + (dy_abs * 2.2f) * (dy_abs * 2.2f);
+                    if (d2 < best_d2) {
+                        best_d2 = d2;
+                        best_y = c.y;
+                        hit = true;
+                    }
+                }
+            }
+        }
+        if (hit) out_y = best_y;
+        return hit;
+    }
+
+    // Query NavMesh surface elevation restricted to candidate corridor polygons (prevents snapping to upper floors/roofs).
+    bool sample_ground_y_in_polys(float x, float z, float ref_y, const std::vector<uint32_t>& cand_polys,
+                                  float max_dy, float& out_y) const {
+        if (cand_polys.empty() || polys.empty() || poly_verts.empty()) return false;
+        bool hit = false;
+        float best_dy = max_dy + 1e-4f;
+        float best_y = ref_y;
+
+        for (uint32_t pid : cand_polys) {
+            if (pid >= polys.size()) continue;
+            const PolyNode& pn = polys[pid];
+            if (std::fabs(pn.center.y - ref_y) > max_dy + 1.5f) continue;
+            if (pn.vert_count < 3) continue;
+            const NavVec3& v0 = poly_verts[pn.vert_start];
+            for (uint8_t k = 1; k + 1 < pn.vert_count; ++k) {
+                const NavVec3& v1 = poly_verts[pn.vert_start + k];
+                const NavVec3& v2 = poly_verts[pn.vert_start + k + 1];
+                const float d0x = v1.x - v0.x, d0z = v1.z - v0.z;
+                const float d1x = v2.x - v0.x, d1z = v2.z - v0.z;
+                const float denom = d0x * d1z - d1x * d0z;
+                if (std::fabs(denom) < 1e-6f) continue;
+                const float inv = 1.0f / denom;
+                const float px = x - v0.x, pz = z - v0.z;
+                const float u = (px * d1z - d1x * pz) * inv;
+                const float v = (d0x * pz - px * d0z) * inv;
+                const float w = 1.0f - u - v;
+                if (u >= -0.04f && v >= -0.04f && w >= -0.04f) {
+                    const float y = w * v0.y + u * v1.y + v * v2.y;
+                    const float dy = std::fabs(y - ref_y);
+                    if (dy <= max_dy && dy < best_dy) {
+                        best_dy = dy;
+                        best_y = y;
+                        hit = true;
+                    }
+                }
+            }
+        }
+        if (hit) {
+            out_y = best_y;
+            return true;
+        }
+
+        // Corridor seam fallback within 3.0 m XZ and max_dy Y.
+        float best_d2 = 9.0f + (max_dy * 2.2f) * (max_dy * 2.2f);
+        for (uint32_t pid : cand_polys) {
+            if (pid >= polys.size()) continue;
+            const NavVec3& c = polys[pid].center;
+            const float dy_abs = std::fabs(c.y - ref_y);
+            if (dy_abs > max_dy) continue;
+            const float ddx = c.x - x, ddz = c.z - z;
+            const float xz2 = ddx * ddx + ddz * ddz;
+            if (xz2 > 9.0f) continue;
+            const float d2 = xz2 + (dy_abs * 2.2f) * (dy_abs * 2.2f);
+            if (d2 < best_d2) {
+                best_d2 = d2;
+                best_y = c.y;
+                hit = true;
+            }
+        }
+        if (hit) out_y = best_y;
+        return hit;
     }
 };
 
@@ -385,6 +588,8 @@ bool build_map_navmesh(const ArhIndex& arh, const std::string& map_res, MapNavMe
     // 2. Decompress all NVPT tiles from .winvda and collect polygons + quantized shared edges
     struct EdgeRef {
         uint32_t poly_id;
+        NavVec3 p0;
+        NavVec3 p1;
         NavVec3 mid;
     };
     std::unordered_map<EdgeKey, std::vector<EdgeRef>, EdgeKeyHash> edge_map;
@@ -456,6 +661,9 @@ bool build_map_navmesh(const ArhIndex& arh, const std::string& map_res, MapNavMe
             const float inv = 1.0f / static_cast<float>(npts);
             PolyNode node;
             node.center = {sx * inv, sy * inv, sz * inv};
+            node.vert_start = static_cast<uint32_t>(out.poly_verts.size());
+            node.vert_count = static_cast<uint8_t>(npts);
+            for (uint32_t k = 0; k < npts; ++k) out.poly_verts.push_back(pts[k]);
             out.polys.push_back(node);
 
             const int32_t gx = static_cast<int32_t>(std::floor(node.center.x / MapNavMesh::kCellSize));
@@ -470,7 +678,7 @@ bool build_map_navmesh(const ArhIndex& arh, const std::string& map_res, MapNavMe
                 if (qa == qb) continue;
                 EdgeKey ek = (qa < qb) ? EdgeKey{qa, qb} : EdgeKey{qb, qa};
                 NavVec3 mid{(p0.x + p1.x) * 0.5f, (p0.y + p1.y) * 0.5f, (p0.z + p1.z) * 0.5f};
-                edge_map[ek].push_back({pid, mid});
+                edge_map[ek].push_back({pid, p0, p1, mid});
             }
         }
     }
@@ -493,17 +701,19 @@ bool build_map_navmesh(const ArhIndex& arh, const std::string& map_res, MapNavMe
     };
 
     std::vector<std::vector<PolyEdge>> adj(N);
+    std::vector<uint16_t> open_edge_cnt(N, 0);
     size_t shared_edges = 0;
     struct OpenEdge {
         uint32_t pid;
         NavVec3 mid;
     };
     std::unordered_map<CellKey, std::vector<OpenEdge>, CellKeyHash> open_grid;
-    constexpr float kStitchCell = 2.5f;
+    constexpr float kStitchCell = 1.5f;
 
     for (const auto& kv : edge_map) {
         const auto& refs = kv.second;
         if (refs.size() == 1) {
+            ++open_edge_cnt[refs[0].poly_id];
             const NavVec3& m = refs[0].mid;
             const int32_t gx = static_cast<int32_t>(std::floor(m.x / kStitchCell));
             const int32_t gz = static_cast<int32_t>(std::floor(m.z / kStitchCell));
@@ -522,17 +732,18 @@ bool build_map_navmesh(const ArhIndex& arh, const std::string& map_res, MapNavMe
                 const float w = std::sqrt((ca.x - cb.x) * (ca.x - cb.x) +
                                           (ca.y - cb.y) * (ca.y - cb.y) +
                                           (ca.z - cb.z) * (ca.z - cb.z));
-                adj[a].push_back({b, w, refs[i].mid});
-                adj[b].push_back({a, w, refs[i].mid});
+                adj[a].push_back({b, w, refs[i].p0, refs[i].p1, false});
+                adj[b].push_back({a, w, refs[i].p0, refs[i].p1, false});
                 uf_union(a, b);
             }
         }
     }
 
-    // Stitch open boundary edges from distinct components within 2.5m XZ and 2.8m Y (bridges, stairs, tile T-junctions).
+    // Stitch open boundary edges from distinct components within 1.1m XZ and 1.2m Y (tile seams / low steps only;
+    // tight thresholds prevent bridging across thin walls, closed doors, or ledges).
     size_t stitched_edges = 0;
-    constexpr float kMaxStitchXZ2 = 2.5f * 2.5f;
-    constexpr float kMaxStitchY   = 2.8f;
+    constexpr float kMaxStitchXZ2 = 1.1f * 1.1f;
+    constexpr float kMaxStitchY   = 1.2f;
     for (const auto& kv : open_grid) {
         const CellKey ck = kv.first;
         const auto& cell_edges = kv.second;
@@ -559,11 +770,123 @@ bool build_map_navmesh(const ArhIndex& arh, const std::string& map_res, MapNavMe
                         const NavVec3 portal{(ea.mid.x + eb.mid.x) * 0.5f,
                                              (ea.mid.y + eb.mid.y) * 0.5f,
                                              (ea.mid.z + eb.mid.z) * 0.5f};
-                        adj[ea.pid].push_back({eb.pid, w, portal});
-                        adj[eb.pid].push_back({ea.pid, w, portal});
+                        adj[ea.pid].push_back({eb.pid, w, portal, portal, false});
+                        adj[eb.pid].push_back({ea.pid, w, portal, portal, false});
+                        if (open_edge_cnt[ea.pid] > 0) --open_edge_cnt[ea.pid];
+                        if (open_edge_cnt[eb.pid] > 0) --open_edge_cnt[eb.pid];
                         uf_union(ea.pid, eb.pid);
                         ++stitched_edges;
                         break;  // one bridge per open edge is enough to merge components cleanly
+                    }
+                }
+            }
+        }
+    }
+    for (size_t i = 0; i < N; ++i) {
+        out.polys[i].is_boundary = (open_edge_cnt[i] > 0);
+    }
+
+    // 3b. Inject vertical Off-Mesh Links from _climbing.lvb (ladders/vines) and _elv.lvb (elevators).
+    size_t offmesh_links = 0;
+    {
+        auto read_lvb_raw = [&](const std::string& lvb_key, std::vector<uint8_t>& raw_out) -> bool {
+            raw_out.clear();
+            auto it = arh.by_path.find(lvb_key);
+            if (it == arh.by_path.end()) return false;
+            const ArhEntry& e = it->second;
+            const size_t read_sz = (e.flags == 2) ? (0x30u + e.comp) : (e.comp ? e.comp : e.unc);
+            if (read_sz == 0 || read_sz > 16u * 1024u * 1024u) return false;
+            std::vector<uint8_t> tmp(read_sz);
+            ard.clear();
+            ard.seekg(static_cast<std::streamoff>(e.offset), std::ios::beg);
+            if (!ard.read(reinterpret_cast<char*>(tmp.data()), static_cast<std::streamsize>(read_sz))) return false;
+            if (e.flags == 2 && tmp.size() >= 0x30 && std::memcmp(tmp.data(), "xbc1", 4) == 0) {
+                if (!xbc1_decompress(tmp.data(), tmp.size(), raw_out)) return false;
+            } else {
+                raw_out = std::move(tmp);
+            }
+            return raw_out.size() >= 0x40 && std::memcmp(raw_out.data(), "LVLB", 4) == 0;
+        };
+
+        auto add_offmesh_link = [&](const NavVec3& a, const NavVec3& b, float cost_scale, float base_cost, float snap_xz) {
+            const int32_t pa_i = out.find_nearest(a, 1u, UINT32_MAX, snap_xz, 4.5f);
+            const int32_t pb_i = out.find_nearest(b, 1u, UINT32_MAX, snap_xz, 4.5f);
+            if (pa_i < 0 || pb_i < 0 || pa_i == pb_i) return;
+            const uint32_t pa = static_cast<uint32_t>(pa_i);
+            const uint32_t pb = static_cast<uint32_t>(pb_i);
+            const float dx = b.x - a.x, dy = b.y - a.y, dz = b.z - a.z;
+            const float w = std::sqrt(dx * dx + dy * dy + dz * dz) * cost_scale + base_cost;
+            adj[pa].push_back({pb, w, a, b, true});
+            adj[pb].push_back({pa, w, b, a, true});
+            uf_union(pa, pb);
+            ++offmesh_links;
+        };
+
+        std::vector<uint8_t> lvb_raw;
+        if (read_lvb_raw("/gmk/" + res_lo + "_climbing.lvb", lvb_raw)) {
+            std::vector<NavVec3> xfrm;
+            size_t pos = 0x20;
+            while (pos + 0x20 <= lvb_raw.size()) {
+                const uint32_t csz = rd_u32(lvb_raw.data() + pos + 4);
+                const uint32_t cnt = rd_u32(lvb_raw.data() + pos + 12);
+                if (csz < 0x20 || pos + csz > lvb_raw.size()) break;
+                if (std::memcmp(lvb_raw.data() + pos, "XFRM", 4) == 0) {
+                    const size_t data_off = pos + 0x20;
+                    for (uint32_t i = 0; i < cnt && data_off + static_cast<size_t>(i + 1) * 0x40 <= pos + csz; ++i) {
+                        const uint8_t* ep = lvb_raw.data() + data_off + static_cast<size_t>(i) * 0x40;
+                        xfrm.push_back({rd_f32(ep + 0x00), rd_f32(ep + 0x04), rd_f32(ep + 0x08)});
+                    }
+                    break;
+                }
+                pos += csz;
+            }
+            for (size_t i = 0; i + 1 < xfrm.size(); i += 2) {
+                const NavVec3& a = xfrm[i];
+                const NavVec3& b = xfrm[i + 1];
+                const float dx = a.x - b.x, dz = a.z - b.z;
+                if (dx * dx + dz * dz <= 16.0f * 16.0f && std::fabs(a.y - b.y) >= 1.5f) {
+                    add_offmesh_link(a, b, 1.35f, 4.0f, 6.0f);
+                }
+            }
+        }
+
+        if (read_lvb_raw("/gmk/" + res_lo + "_elv.lvb", lvb_raw)) {
+            std::vector<NavVec3> xfrm;
+            std::vector<std::pair<uint16_t, uint16_t>> elvt_ranges;
+            size_t pos = 0x20;
+            while (pos + 0x20 <= lvb_raw.size()) {
+                const uint32_t csz = rd_u32(lvb_raw.data() + pos + 4);
+                const uint32_t cnt = rd_u32(lvb_raw.data() + pos + 12);
+                if (csz < 0x20 || pos + csz > lvb_raw.size()) break;
+                if (std::memcmp(lvb_raw.data() + pos, "XFRM", 4) == 0) {
+                    const size_t data_off = pos + 0x20;
+                    for (uint32_t i = 0; i < cnt && data_off + static_cast<size_t>(i + 1) * 0x40 <= pos + csz; ++i) {
+                        const uint8_t* ep = lvb_raw.data() + data_off + static_cast<size_t>(i) * 0x40;
+                        xfrm.push_back({rd_f32(ep + 0x00), rd_f32(ep + 0x04), rd_f32(ep + 0x08)});
+                    }
+                } else if (std::memcmp(lvb_raw.data() + pos, "ELVT", 4) == 0) {
+                    const size_t data_off = pos + 0x20;
+                    for (uint32_t i = 0; i < cnt && data_off + static_cast<size_t>(i + 1) * 4 <= pos + csz; ++i) {
+                        const uint8_t* ep = lvb_raw.data() + data_off + static_cast<size_t>(i) * 4;
+                        elvt_ranges.emplace_back(rd_u16(ep), rd_u16(ep + 2));
+                    }
+                }
+                pos += csz;
+            }
+            const size_t elvt_cnt = elvt_ranges.size();
+            for (const auto& rng : elvt_ranges) {
+                const uint16_t lo = rng.first;
+                const uint16_t hi = rng.second;
+                if (hi <= lo) continue;
+                for (uint16_t a_i = lo; a_i < hi; ++a_i) {
+                    const size_t xa = elvt_cnt + static_cast<size_t>(a_i);
+                    if (xa >= xfrm.size()) break;
+                    for (uint16_t b_i = static_cast<uint16_t>(a_i + 1u); b_i < hi; ++b_i) {
+                        const size_t xb = elvt_cnt + static_cast<size_t>(b_i);
+                        if (xb >= xfrm.size()) break;
+                        if (std::fabs(xfrm[xa].y - xfrm[xb].y) >= 2.0f) {
+                            add_offmesh_link(xfrm[xa], xfrm[xb], 1.25f, 6.0f, 8.0f);
+                        }
                     }
                 }
             }
@@ -585,7 +908,7 @@ bool build_map_navmesh(const ArhIndex& arh, const std::string& map_res, MapNavMe
         out.comp_size[i] = root_cnt[out.comp_id[i]];
     }
 
-    out.edges.reserve((shared_edges + stitched_edges) * 2);
+    out.edges.reserve((shared_edges + stitched_edges + offmesh_links) * 2);
     for (size_t i = 0; i < N; ++i) {
         out.polys[i].edge_start = static_cast<uint32_t>(out.edges.size());
         out.polys[i].edge_count = static_cast<uint16_t>(std::min<size_t>(adj[i].size(), 65535u));
@@ -595,94 +918,256 @@ bool build_map_navmesh(const ArhIndex& arh, const std::string& map_res, MapNavMe
     }
 
     const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
-    NXLOG_I(kTag, "loaded %s: %u tiles, %zu polys, %zu shared + %zu stitched edges (%zu comps) in %.1f ms",
-            map_res.c_str(), tiles_ok, N, shared_edges, stitched_edges, num_comps, ms);
+    NXLOG_I(kTag, "loaded %s: %u tiles, %zu polys, %zu shared + %zu stitched + %zu offmesh (%zu comps) in %.1f ms",
+            map_res.c_str(), tiles_ok, N, shared_edges, stitched_edges, offmesh_links, num_comps, ms);
     return !out.polys.empty();
 }
 
-// Smooth portal polyline (Laplacian straightening + Catmull-Rom uniform resampling) while hugging terrain elevation.
-void smooth_path(std::vector<NavVec3>& pts) {
-    if (pts.size() <= 2) return;
-
-    // 1. 4 passes of gentle Laplacian smoothing on XZ (lighter on Y to preserve slope contour)
-    std::vector<NavVec3> tmp = pts;
-    for (int pass = 0; pass < 4; ++pass) {
-        for (size_t i = 1; i + 1 < pts.size(); ++i) {
-            tmp[i].x = pts[i - 1].x * 0.28f + pts[i].x * 0.44f + pts[i + 1].x * 0.28f;
-            tmp[i].y = pts[i - 1].y * 0.15f + pts[i].y * 0.70f + pts[i + 1].y * 0.15f;
-            tmp[i].z = pts[i - 1].z * 0.28f + pts[i].z * 0.44f + pts[i + 1].z * 0.28f;
-        }
-        pts.swap(tmp);
-    }
-
-    // 2. Thin out tight micro-zigzags (< 2.5m) into clean control points
-    std::vector<NavVec3> ctrl;
-    ctrl.reserve(pts.size());
-    ctrl.push_back(pts.front());
-    for (size_t i = 1; i + 1 < pts.size(); ++i) {
-        const NavVec3& prev = ctrl.back();
-        const float dx = pts[i].x - prev.x, dy = pts[i].y - prev.y, dz = pts[i].z - prev.z;
-        if (dx * dx + dy * dy + dz * dz >= 6.25f) {
-            ctrl.push_back(pts[i]);
-        }
-    }
-    ctrl.push_back(pts.back());
-    if (ctrl.size() <= 2) {
-        pts.swap(ctrl);
-        return;
-    }
-
-    // 3. Catmull-Rom spline resampling at ~1.25m world spacing for silky curved 3D ribbon
-    auto catmull = [](const NavVec3& p0, const NavVec3& p1, const NavVec3& p2, const NavVec3& p3, float t) -> NavVec3 {
-        const float t2 = t * t;
-        const float t3 = t2 * t;
-        auto eval = [&](float v0, float v1, float v2, float v3) {
-            return 0.5f * ((2.0f * v1) +
-                           (-v0 + v2) * t +
-                           (2.0f * v0 - 5.0f * v1 + 4.0f * v2 - v3) * t2 +
-                           (-v0 + 3.0f * v1 - 3.0f * v2 + v3) * t3);
-        };
-        return {eval(p0.x, p1.x, p2.x, p3.x), eval(p0.y, p1.y, p2.y, p3.y), eval(p0.z, p1.z, p2.z, p3.z)};
-    };
-
-    std::vector<NavVec3> out;
-    out.reserve(ctrl.size() * 3);
-    out.push_back(ctrl.front());
-    for (size_t i = 0; i + 1 < ctrl.size(); ++i) {
-        const NavVec3& p0 = ctrl[i > 0 ? i - 1 : 0];
-        const NavVec3& p1 = ctrl[i];
-        const NavVec3& p2 = ctrl[i + 1];
-        const NavVec3& p3 = ctrl[i + 2 < ctrl.size() ? i + 2 : ctrl.size() - 1];
-        const float seg_d = std::sqrt((p2.x - p1.x) * (p2.x - p1.x) +
-                                      (p2.y - p1.y) * (p2.y - p1.y) +
-                                      (p2.z - p1.z) * (p2.z - p1.z));
-        const int steps = std::clamp(static_cast<int>(std::ceil(seg_d / 1.25f)), 1, 16);
-        for (int s = 1; s <= steps; ++s) {
-            out.push_back(catmull(p0, p1, p2, p3, static_cast<float>(s) / static_cast<float>(steps)));
-            if (out.size() >= 640) break;
-        }
-        if (out.size() >= 640) break;
-    }
-    pts.swap(out);
+inline bool vequal_xz(const NavVec3& a, const NavVec3& b) {
+    const float dx = a.x - b.x;
+    const float dz = a.z - b.z;
+    return (dx * dx + dz * dz) < (1e-4f * 1e-4f);
 }
 
-void emit_resampled_line(NavVec3 a, NavVec3 b, float max_len, std::vector<NavVec3>& out_pts, float& out_len) {
-    out_pts.clear();
-    const float dx = b.x - a.x, dy = b.y - a.y, dz = b.z - a.z;
-    const float full_d = std::sqrt(dx * dx + dy * dy + dz * dz);
-    if (full_d < 0.5f) {
-        out_len = 0.f;
+// 2D XZ triangle signed area * 2: positive when (a -> b -> c) turns toward +right under left<->right orientation.
+inline float triarea2_xz(const NavVec3& a, const NavVec3& b, const NavVec3& c) {
+    const float ax = b.x - a.x;
+    const float az = b.z - a.z;
+    const float bx = c.x - a.x;
+    const float bz = c.z - a.z;
+    return bx * az - ax * bz;
+}
+
+// Simple Stupid Funnel Algorithm (SSFA) on XZ portals, keeping each corner's exact portal elevation Y
+// so the resulting polyline stays strictly inside walkable polygons without cutting into walls.
+void funnel_segment(const NavVec3& start, const NavVec3& end,
+                    const std::vector<std::pair<NavVec3, NavVec3>>& portals,
+                    std::vector<NavVec3>& out_corners) {
+    if (out_corners.empty() || !vequal_xz(out_corners.back(), start)) {
+        out_corners.push_back(start);
+    }
+    if (portals.empty()) {
+        if (!vequal_xz(out_corners.back(), end)) out_corners.push_back(end);
         return;
     }
-    const float d = std::min(full_d, max_len);
-    const float ratio = d / full_d;
-    const int steps = std::clamp(static_cast<int>(std::ceil(d / 1.5f)), 2, 32);
-    out_pts.reserve(static_cast<size_t>(steps) + 1);
-    for (int i = 0; i <= steps; ++i) {
-        const float t = (static_cast<float>(i) / static_cast<float>(steps)) * ratio;
-        out_pts.push_back({a.x + dx * t, a.y + dy * t, a.z + dz * t});
+
+    std::vector<std::pair<NavVec3, NavVec3>> full_portals;
+    full_portals.reserve(portals.size() + 1);
+    for (const auto& pr : portals) full_portals.push_back(pr);
+    full_portals.emplace_back(end, end);
+
+    NavVec3 portalApex = start;
+    NavVec3 portalLeft = start;
+    NavVec3 portalRight = start;
+    size_t apexIndex = 0;
+    size_t leftIndex = 0;
+    size_t rightIndex = 0;
+
+    const size_t max_iters = full_portals.size() * 4u + 16u;
+    size_t iters = 0;
+    for (size_t i = 0; i < full_portals.size() && iters < max_iters; ++i, ++iters) {
+        const NavVec3& left = full_portals[i].first;
+        const NavVec3& right = full_portals[i].second;
+
+        // Update right vertex.
+        if (triarea2_xz(portalApex, portalRight, right) <= 0.0f) {
+            if (vequal_xz(portalApex, portalRight) || vequal_xz(portalApex, portalLeft) ||
+                triarea2_xz(portalApex, portalLeft, right) > 0.0f) {
+                portalRight = right;
+                rightIndex = i + 1;
+            } else {
+                if (!vequal_xz(out_corners.back(), portalLeft)) {
+                    out_corners.push_back(portalLeft);
+                }
+                portalApex = portalLeft;
+                apexIndex = leftIndex;
+                portalLeft = portalApex;
+                portalRight = portalApex;
+                leftIndex = apexIndex;
+                rightIndex = apexIndex;
+                i = apexIndex - 1;  // loop ++i advances to apexIndex
+                continue;
+            }
+        }
+
+        // Update left vertex.
+        if (triarea2_xz(portalApex, portalLeft, left) >= 0.0f) {
+            if (vequal_xz(portalApex, portalLeft) || vequal_xz(portalApex, portalRight) ||
+                triarea2_xz(portalApex, portalRight, left) < 0.0f) {
+                portalLeft = left;
+                leftIndex = i + 1;
+            } else {
+                if (!vequal_xz(out_corners.back(), portalRight)) {
+                    out_corners.push_back(portalRight);
+                }
+                portalApex = portalRight;
+                apexIndex = rightIndex;
+                portalLeft = portalApex;
+                portalRight = portalApex;
+                leftIndex = apexIndex;
+                rightIndex = apexIndex;
+                i = apexIndex - 1;  // loop ++i advances to apexIndex
+                continue;
+            }
+        }
     }
-    out_len = d;
+
+    if (!vequal_xz(out_corners.back(), end)) {
+        out_corners.push_back(end);
+    }
+}
+
+void fillet_corners(const std::vector<NavVec3>& corners, std::vector<NavVec3>& out) {
+    out.clear();
+    std::vector<NavVec3> clean;
+    clean.reserve(corners.size());
+    for (const auto& c : corners) {
+        if (clean.empty()) {
+            clean.push_back(c);
+        } else {
+            const float dx = c.x - clean.back().x;
+            const float dz = c.z - clean.back().z;
+            if (dx * dx + dz * dz >= 0.25f * 0.25f) {
+                clean.push_back(c);
+            }
+        }
+    }
+    if (!corners.empty() && clean.size() >= 2) {
+        clean.back() = corners.back();
+    }
+    if (clean.size() <= 2) {
+        out = std::move(clean);
+        return;
+    }
+    out.reserve(clean.size() * 6);
+    out.push_back(clean.front());
+    for (size_t i = 1; i + 1 < clean.size(); ++i) {
+        const NavVec3& prev = clean[i - 1];
+        const NavVec3& cur  = clean[i];
+        const NavVec3& next = clean[i + 1];
+        const float dx0 = cur.x - prev.x, dz0 = cur.z - prev.z;
+        const float dx1 = next.x - cur.x, dz1 = next.z - cur.z;
+        const float l0 = std::hypot(dx0, dz0);
+        const float l1 = std::hypot(dx1, dz1);
+        if (l0 < 0.35f || l1 < 0.35f) {
+            out.push_back(cur);
+            continue;
+        }
+        const float dot = (dx0 * dx1 + dz0 * dz1) / (l0 * l1);
+        if (dot > 0.985f) {
+            out.push_back(cur);
+            continue;
+        }
+        const float r = std::min(2.0f, 0.35f * std::min(l0, l1));
+        const float t0 = r / l0;
+        const float t1 = r / l1;
+        const NavVec3 a{cur.x - dx0 * t0, cur.y - (cur.y - prev.y) * t0, cur.z - dz0 * t0};
+        const NavVec3 b{cur.x + dx1 * t1, cur.y + (next.y - cur.y) * t1, cur.z + dz1 * t1};
+        out.push_back(a);
+        const int segs = std::clamp(static_cast<int>(std::ceil((2.0f * r) / 0.45f)), 4, 12);
+        for (int s = 1; s < segs; ++s) {
+            const float u = static_cast<float>(s) / static_cast<float>(segs);
+            const float iu = 1.0f - u;
+            out.push_back({
+                iu * iu * a.x + 2.0f * iu * u * cur.x + u * u * b.x,
+                iu * iu * a.y + 2.0f * iu * u * cur.y + u * u * b.y,
+                iu * iu * a.z + 2.0f * iu * u * cur.z + u * u * b.z,
+            });
+        }
+        out.push_back(b);
+    }
+    out.push_back(clean.back());
+}
+
+void resample_polyline(const std::vector<NavVec3>& corners, std::vector<NavVec3>& out_pts, float step = 0.65f) {
+    out_pts.clear();
+    if (corners.size() < 2) return;
+    out_pts.reserve(std::min<size_t>(corners.size() * 6, 960));
+    out_pts.push_back(corners.front());
+    for (size_t i = 1; i < corners.size(); ++i) {
+        const NavVec3& a = corners[i - 1];
+        const NavVec3& b = corners[i];
+        const float dx = b.x - a.x, dy = b.y - a.y, dz = b.z - a.z;
+        const float d = std::sqrt(dx * dx + dy * dy + dz * dz);
+        if (d < 0.05f) continue;
+        const int n = std::clamp(static_cast<int>(std::ceil(d / step)), 1, 96);
+        for (int s = 1; s <= n; ++s) {
+            const float t = static_cast<float>(s) / static_cast<float>(n);
+            out_pts.push_back({a.x + dx * t, a.y + dy * t, a.z + dz * t});
+            if (out_pts.size() >= 960u) return;
+        }
+    }
+}
+
+void ground_and_smooth_segment(const MapNavMesh& mesh, const std::vector<uint32_t>& cand_polys,
+                               std::vector<NavVec3>& pts) {
+    if (pts.size() < 2) return;
+    std::vector<uint8_t> grounded(pts.size(), 0);
+    float ref_y = pts[0].y;
+
+    for (size_t i = 0; i < pts.size(); ++i) {
+        float gy = ref_y;
+        if (mesh.sample_ground_y_in_polys(pts[i].x, pts[i].z, ref_y, cand_polys, 3.5f, gy)) {
+            pts[i].y = gy;
+            grounded[i] = 1;
+            ref_y = gy;
+        }
+    }
+
+    // Interpolate across any ungrounded gaps so stale linear-chord orig_y never mixes with grounded points.
+    size_t i = 0;
+    while (i < pts.size()) {
+        if (grounded[i]) {
+            ++i;
+            continue;
+        }
+        const size_t a = i;
+        size_t b = i;
+        while (b + 1 < pts.size() && !grounded[b + 1]) ++b;
+
+        if (a > 0 && b + 1 < pts.size()) {
+            const size_t span_n = (b + 1) - (a - 1) + 1;
+            std::vector<float> cum_xz(span_n, 0.0f);
+            for (size_t k = 1; k < span_n; ++k) {
+                const size_t idx0 = (a - 1) + k - 1;
+                const size_t idx1 = (a - 1) + k;
+                cum_xz[k] = cum_xz[k - 1] + std::hypot(pts[idx1].x - pts[idx0].x, pts[idx1].z - pts[idx0].z);
+            }
+            const float xz_tot = cum_xz.back();
+            const float y0 = pts[a - 1].y;
+            const float y1 = pts[b + 1].y;
+            for (size_t k = a; k <= b; ++k) {
+                const float frac = (xz_tot > 1e-4f) ? (cum_xz[k - (a - 1)] / xz_tot)
+                                                    : static_cast<float>(k - (a - 1)) / static_cast<float>(span_n - 1);
+                pts[k].y = y0 + (y1 - y0) * frac;
+            }
+        } else if (b + 1 < pts.size()) {
+            for (size_t k = a; k <= b; ++k) pts[k].y = pts[b + 1].y;
+        } else if (a > 0) {
+            for (size_t k = a; k <= b; ++k) pts[k].y = pts[a - 1].y;
+        }
+        i = b + 1;
+    }
+
+    // Slope clamp to prohibit vertical spikes inside continuous walkable segments
+    for (size_t k = 1; k < pts.size(); ++k) {
+        const float hd = std::hypot(pts[k].x - pts[k - 1].x, pts[k].z - pts[k - 1].z);
+        const float max_step = std::max(0.45f, hd * 1.0f);
+        if (pts[k].y - pts[k - 1].y > max_step) {
+            pts[k].y = pts[k - 1].y + max_step;
+        } else if (pts[k - 1].y - pts[k].y > max_step) {
+            pts[k].y = pts[k - 1].y - max_step;
+        }
+    }
+
+    if (pts.size() <= 2) return;
+    std::vector<float> ys(pts.size());
+    for (int pass = 0; pass < 5; ++pass) {
+        for (size_t k = 0; k < pts.size(); ++k) ys[k] = pts[k].y;
+        for (size_t k = 1; k + 1 < pts.size(); ++k) {
+            pts[k].y = ys[k - 1] * 0.25f + ys[k] * 0.50f + ys[k + 1] * 0.25f;
+        }
+    }
 }
 
 bool solve_astar(const MapNavMesh& mesh, NavVec3 start_p, NavVec3 goal_p,
@@ -690,25 +1175,68 @@ bool solve_astar(const MapNavMesh& mesh, NavVec3 start_p, NavVec3 goal_p,
     out_pts.clear();
     out_len = 0.f;
     out_partial = false;
-    const int32_t s_id = mesh.find_nearest(start_p, 16u);
+
+    int32_t s_id = mesh.find_nearest(start_p, 8u, UINT32_MAX, 10.0f, 4.5f);
+    if (s_id < 0) s_id = mesh.find_nearest(start_p, 1u, UINT32_MAX, 16.0f, 8.0f);
     if (s_id < 0) return false;
+
     const uint32_t s_comp = mesh.comp_id.empty() ? UINT32_MAX : mesh.comp_id[static_cast<size_t>(s_id)];
-    const int32_t g_id = mesh.find_nearest(goal_p, 16u, s_comp);
+    const int32_t g_id = mesh.find_nearest(goal_p, 1u, s_comp, 12.0f, 6.0f);
     if (g_id < 0) return false;
 
-    const NavVec3 s_ground{start_p.x, mesh.polys[s_id].center.y, start_p.z};
-    const NavVec3 g_ground{goal_p.x, mesh.polys[g_id].center.y, goal_p.z};
+    // Fast reject if start and goal sit on disconnected NavMesh islands (even with ladders/elevators).
+    // Never emit fake wall-piercing straight lines or dead-end partial wall-hugging paths.
+    if (!mesh.comp_id.empty() && mesh.comp_id[static_cast<size_t>(s_id)] != mesh.comp_id[static_cast<size_t>(g_id)]) {
+        return false;
+    }
+
+    float sy = mesh.polys[s_id].center.y;
+    mesh.sample_ground_y(start_p.x, start_p.z, start_p.y, sy);
+    const NavVec3 s_ground{start_p.x, sy, start_p.z};
+
+    const NavVec3& g_poly_c = mesh.polys[g_id].center;
+    const float gdx = goal_p.x - g_poly_c.x;
+    const float gdz = goal_p.z - g_poly_c.z;
+    const float gdy = std::fabs(goal_p.y - g_poly_c.y);
+    NavVec3 g_ground = g_poly_c;
+    if (gdx * gdx + gdz * gdz <= 36.0f && gdy <= 3.5f) {
+        float gy = g_poly_c.y;
+        mesh.sample_ground_y(goal_p.x, goal_p.z, goal_p.y, gy);
+        g_ground = {goal_p.x, gy, goal_p.z};
+    }
+
     if (s_id == g_id) {
-        emit_resampled_line(s_ground, g_ground, 80.0f, out_pts, out_len);
-        return out_pts.size() >= 2;
+        std::vector<uint32_t> cand_polys = {static_cast<uint32_t>(s_id)};
+        const PolyNode& pn = mesh.polys[static_cast<size_t>(s_id)];
+        for (uint16_t k = 0; k < pn.edge_count; ++k) {
+            const PolyEdge& e = mesh.edges[pn.edge_start + k];
+            if (!e.is_offmesh && std::fabs(mesh.polys[e.to].center.y - pn.center.y) <= 1.8f) {
+                cand_polys.push_back(e.to);
+            }
+        }
+        std::sort(cand_polys.begin(), cand_polys.end());
+        cand_polys.erase(std::unique(cand_polys.begin(), cand_polys.end()), cand_polys.end());
+        std::vector<NavVec3> corners = {s_ground, g_ground};
+        resample_polyline(corners, out_pts, 0.65f);
+        ground_and_smooth_segment(mesh, cand_polys, out_pts);
+        if (out_pts.size() < 2) return false;
+        float total = 0.f;
+        for (size_t i = 1; i < out_pts.size(); ++i) {
+            const float dx = out_pts[i].x - out_pts[i - 1].x;
+            const float dy = out_pts[i].y - out_pts[i - 1].y;
+            const float dz = out_pts[i].z - out_pts[i - 1].z;
+            total += std::sqrt(dx * dx + dy * dy + dz * dz);
+        }
+        out_len = total;
+        return true;
     }
 
     const size_t N = mesh.polys.size();
     auto heur = [&](uint32_t pid) -> float {
         const NavVec3& c = mesh.polys[pid].center;
-        const float dx = c.x - goal_p.x;
-        const float dy = c.y - goal_p.y;
-        const float dz = c.z - goal_p.z;
+        const float dx = c.x - g_ground.x;
+        const float dy = c.y - g_ground.y;
+        const float dz = c.z - g_ground.z;
         return std::sqrt(dx * dx + dy * dy + dz * dz);
     };
 
@@ -721,7 +1249,7 @@ bool solve_astar(const MapNavMesh& mesh, NavVec3 start_p, NavVec3 goal_p,
 
     std::vector<float> gscore(N, 1e30f);
     std::vector<int32_t> parent(N, -1);
-    std::vector<NavVec3> parent_mid(N);
+    std::vector<uint32_t> parent_edge_idx(N, UINT32_MAX);
     std::priority_queue<QItem, std::vector<QItem>, std::greater<QItem>> pq;
 
     const float start_h = heur(static_cast<uint32_t>(s_id));
@@ -729,19 +1257,12 @@ bool solve_astar(const MapNavMesh& mesh, NavVec3 start_p, NavVec3 goal_p,
     pq.push({start_h, 0.f, static_cast<uint32_t>(s_id)});
 
     bool found = false;
-    int32_t best_id = s_id;
-    float best_h = start_h;
     const uint32_t max_expand = std::clamp<uint32_t>(static_cast<uint32_t>(N), 80000u, 160000u);
     uint32_t expanded = 0;
     while (!pq.empty() && expanded < max_expand) {
         const QItem cur = pq.top();
         pq.pop();
         if (cur.g > gscore[cur.id]) continue;
-        const float ch = heur(cur.id);
-        if (ch < best_h) {
-            best_h = ch;
-            best_id = static_cast<int32_t>(cur.id);
-        }
         if (static_cast<int32_t>(cur.id) == g_id) {
             found = true;
             break;
@@ -749,40 +1270,172 @@ bool solve_astar(const MapNavMesh& mesh, NavVec3 start_p, NavVec3 goal_p,
         ++expanded;
         const PolyNode& pn = mesh.polys[cur.id];
         for (uint16_t k = 0; k < pn.edge_count; ++k) {
-            const PolyEdge& e = mesh.edges[pn.edge_start + k];
-            const float ng = cur.g + e.weight;
+            const uint32_t e_idx = pn.edge_start + k;
+            const PolyEdge& e = mesh.edges[e_idx];
+            const float wall_pen = (!e.is_offmesh && mesh.polys[e.to].is_boundary) ? 0.35f : 0.0f;
+            const float ng = cur.g + e.weight + wall_pen;
             if (ng < gscore[e.to]) {
                 gscore[e.to] = ng;
                 parent[e.to] = static_cast<int32_t>(cur.id);
-                parent_mid[e.to] = e.mid;
+                parent_edge_idx[e.to] = e_idx;
                 pq.push({ng + heur(e.to), ng, e.to});
             }
         }
     }
 
-    int32_t end_id = found ? g_id : best_id;
-    if (!found) {
-        out_partial = true;
-        // If player is already standing at the closest edge of their island (e.g. facing a ladder/cliff/vine),
-        // emit a short directional ground guide toward the objective so the 3D ribbon never silently disappears.
-        if (end_id == s_id || end_id < 0) {
-            NavVec3 dir_target = goal_p;
-            dir_target.y = s_ground.y + std::clamp(goal_p.y - s_ground.y, -4.0f, 4.0f);
-            emit_resampled_line(s_ground, dir_target, 28.0f, out_pts, out_len);
-            return out_pts.size() >= 2;
+    if (!found) return false;
+
+    struct CorridorStep {
+        uint32_t from;
+        uint32_t to;
+        uint32_t edge_idx;
+    };
+    std::vector<CorridorStep> corridor;
+    {
+        int32_t cur = g_id;
+        while (cur != s_id && cur >= 0) {
+            const int32_t p = parent[cur];
+            const uint32_t ei = parent_edge_idx[cur];
+            if (p < 0 || ei == UINT32_MAX) return false;
+            corridor.push_back({static_cast<uint32_t>(p), static_cast<uint32_t>(cur), ei});
+            cur = p;
         }
+        std::reverse(corridor.begin(), corridor.end());
     }
 
-    // Snap start/end Y onto the walkable NavMesh floor so the guide line never floats up to cam_tgt.
-    out_pts.push_back(found ? g_ground : mesh.polys[end_id].center);
-    int32_t cur = end_id;
-    while (cur != s_id && cur >= 0) {
-        out_pts.push_back(parent_mid[cur]);
-        cur = parent[cur];
+    // Walk corridor, running SSFA Funnel + fillet + corridor-constrained terrain resampling per walkable segment.
+    NavVec3 seg_start = s_ground;
+    std::vector<std::pair<NavVec3, NavVec3>> seg_portals;
+    std::vector<uint32_t> seg_polys = {static_cast<uint32_t>(s_id)};
+    std::vector<NavVec3> raw_corners, filleted, seg_pts;
+
+    auto emit_walkable_segment = [&](const NavVec3& a, const NavVec3& b) {
+        raw_corners.clear();
+        funnel_segment(a, b, seg_portals, raw_corners);
+        seg_portals.clear();
+
+        // Expand segment polygons with 1-hop same-floor neighbors so edge points always find exact triangle elevation.
+        const size_t base_n = seg_polys.size();
+        for (size_t i = 0; i < base_n; ++i) {
+            const uint32_t pid = seg_polys[i];
+            const PolyNode& pn = mesh.polys[pid];
+            for (uint16_t k = 0; k < pn.edge_count; ++k) {
+                const PolyEdge& e = mesh.edges[pn.edge_start + k];
+                if (!e.is_offmesh && std::fabs(mesh.polys[e.to].center.y - pn.center.y) <= 1.8f) {
+                    seg_polys.push_back(e.to);
+                }
+            }
+        }
+        std::sort(seg_polys.begin(), seg_polys.end());
+        seg_polys.erase(std::unique(seg_polys.begin(), seg_polys.end()), seg_polys.end());
+
+        // Safe post-funnel inward corner push: nudge wall-hugging corners slightly toward corridor polygon centers.
+        constexpr float kPushDists[] = {0.85f, 0.55f, 0.30f};
+        for (size_t ci = 1; ci + 1 < raw_corners.size(); ++ci) {
+            NavVec3& c = raw_corners[ci];
+            double sum_x = 0.0, sum_z = 0.0;
+            int cnt = 0;
+            for (uint32_t pid : seg_polys) {
+                const PolyNode& pn = mesh.polys[pid];
+                if (std::fabs(pn.center.y - c.y) > 2.2f) continue;
+                bool near_v = false;
+                for (uint8_t vi = 0; vi < pn.vert_count; ++vi) {
+                    const NavVec3& v = mesh.poly_verts[pn.vert_start + vi];
+                    const float dx = v.x - c.x;
+                    const float dz = v.z - c.z;
+                    if (dx * dx + dz * dz <= 0.65f * 0.65f) {
+                        near_v = true;
+                        break;
+                    }
+                }
+                if (near_v) {
+                    sum_x += pn.center.x;
+                    sum_z += pn.center.z;
+                    ++cnt;
+                }
+            }
+            if (cnt > 0) {
+                const float ix0 = static_cast<float>(sum_x / cnt) - c.x;
+                const float iz0 = static_cast<float>(sum_z / cnt) - c.z;
+                const float ilen = std::hypot(ix0, iz0);
+                if (ilen > 1e-3f) {
+                    const float ix = ix0 / ilen;
+                    const float iz = iz0 / ilen;
+                    for (float d : kPushDists) {
+                        const float tx = c.x + ix * d;
+                        const float tz = c.z + iz * d;
+                        float gy = c.y;
+                        if (mesh.sample_ground_y_in_polys(tx, tz, c.y, seg_polys, 1.8f, gy)) {
+                            c = {tx, gy, tz};
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+
+        fillet_corners(raw_corners, filleted);
+        resample_polyline(filleted, seg_pts, 0.65f);
+        ground_and_smooth_segment(mesh, seg_polys, seg_pts);
+        seg_polys.clear();
+
+        for (const auto& pt : seg_pts) {
+            if (out_pts.size() >= 960u) break;
+            if (out_pts.empty() ||
+                std::fabs(out_pts.back().x - pt.x) + std::fabs(out_pts.back().y - pt.y) + std::fabs(out_pts.back().z - pt.z) > 0.02f) {
+                out_pts.push_back(pt);
+            }
+        }
+    };
+
+    auto orient_and_push_portal = [&](uint32_t from_p, uint32_t to_p, const PolyEdge& e) {
+        NavVec3 lp = e.p0;
+        NavVec3 rp = e.p1;
+        const NavVec3& ca = mesh.polys[from_p].center;
+        // Since from_p is convex, ca is always strictly on the entering side of shared edge (lp, rp).
+        // funnel_segment expects triarea2_xz(apex, left, right) >= 0.
+        if (triarea2_xz(ca, lp, rp) < 0.0f) {
+            std::swap(lp, rp);
+        }
+        const float px = rp.x - lp.x;
+        const float pz = rp.z - lp.z;
+        const float plen = std::sqrt(px * px + pz * pz);
+        // Never shrink open-field interior diagonal edges (causes zigzags); only apply gentle clearance near walls.
+        if (plen > 1.2f && (mesh.polys[from_p].is_boundary || mesh.polys[to_p].is_boundary)) {
+            const float margin = std::min(0.15f, 0.25f / plen);
+            const NavVec3 l_orig = lp;
+            const NavVec3 r_orig = rp;
+            lp = {l_orig.x + (r_orig.x - l_orig.x) * margin,
+                  l_orig.y + (r_orig.y - l_orig.y) * margin,
+                  l_orig.z + (r_orig.z - l_orig.z) * margin};
+            rp = {r_orig.x + (l_orig.x - r_orig.x) * margin,
+                  r_orig.y + (l_orig.y - r_orig.y) * margin,
+                  r_orig.z + (l_orig.z - r_orig.z) * margin};
+        }
+        seg_portals.emplace_back(lp, rp);
+    };
+
+    for (const auto& step : corridor) {
+        const PolyEdge& e = mesh.edges[step.edge_idx];
+        if (e.is_offmesh) {
+            float ey = mesh.polys[step.from].center.y;
+            float xy = mesh.polys[step.to].center.y;
+            mesh.sample_ground_y(e.p0.x, e.p0.z, ey, ey);
+            mesh.sample_ground_y(e.p1.x, e.p1.z, xy, xy);
+            const NavVec3 entry{e.p0.x, ey, e.p0.z};
+            const NavVec3 exit{e.p1.x, xy, e.p1.z};
+            emit_walkable_segment(seg_start, entry);
+            if (out_pts.size() < 960u) out_pts.push_back(exit);
+            seg_start = exit;
+            seg_polys.push_back(step.to);
+        } else {
+            seg_polys.push_back(step.from);
+            seg_polys.push_back(step.to);
+            orient_and_push_portal(step.from, step.to, e);
+        }
     }
-    out_pts.push_back(s_ground);
-    std::reverse(out_pts.begin(), out_pts.end());
-    smooth_path(out_pts);
+    emit_walkable_segment(seg_start, g_ground);
+    if (out_pts.size() < 2) return false;
 
     float total = 0.f;
     for (size_t i = 1; i < out_pts.size(); ++i) {
@@ -792,7 +1445,7 @@ bool solve_astar(const MapNavMesh& mesh, NavVec3 start_p, NavVec3 goal_p,
         total += std::sqrt(dx * dx + dy * dy + dz * dz);
     }
     out_len = total;
-    return out_pts.size() >= 2;
+    return true;
 }
 
 // ---- Background worker singleton ----
@@ -898,6 +1551,29 @@ void worker_loop() {
     }
 }
 
+float dist_point_to_polyline(const std::vector<NavVec3>& pts, NavVec3 p) {
+    if (pts.size() < 2) return FLT_MAX;
+    float best_d2 = FLT_MAX;
+    for (size_t i = 0; i + 1 < pts.size(); ++i) {
+        const float ax = pts[i].x, ay = pts[i].y, az = pts[i].z;
+        const float bx = pts[i + 1].x - ax;
+        const float by = pts[i + 1].y - ay;
+        const float bz = pts[i + 1].z - az;
+        const float len2 = bx * bx + by * by + bz * bz;
+        float t = 0.0f;
+        if (len2 > 1e-6f) {
+            t = ((p.x - ax) * bx + (p.y - ay) * by + (p.z - az) * bz) / len2;
+            t = std::clamp(t, 0.0f, 1.0f);
+        }
+        const float dx = (ax + t * bx) - p.x;
+        const float dy = (ay + t * by) - p.y;
+        const float dz = (az + t * bz) - p.z;
+        const float d2 = dx * dx + dy * dy + dz * dz;
+        if (d2 < best_d2) best_d2 = d2;
+    }
+    return std::sqrt(best_d2);
+}
+
 }  // namespace
 
 void mesh_init(const std::string& romfs_dir) {
@@ -936,7 +1612,15 @@ void mesh_update_and_get(const std::string& map_res, NavVec3 player, NavVec3 goa
                                        (goal.y - ws().last_sub_goal.y) * (goal.y - ws().last_sub_goal.y) +
                                        (goal.z - ws().last_sub_goal.z) * (goal.z - ws().last_sub_goal.z));
             const auto dt_ms = std::chrono::duration_cast<std::chrono::milliseconds>(now - ws().last_sub_time).count();
-            const bool changed = (map_res != ws().last_sub_map) || (dg > 2.0f) || (dp > 2.5f && dt_ms >= 200);
+            const bool has_valid_path = ws().result.loaded && ws().result.reachable &&
+                                        ws().result.map_res == map_res && ws().result.points.size() >= 2;
+            bool off_path = false;
+            if (has_valid_path) {
+                const float off_d = dist_point_to_polyline(ws().result.points, player);
+                off_path = (off_d > 25.0f) || (off_d > 4.0f && dt_ms >= 300);
+            }
+            const bool retry_unreach = (!has_valid_path && ws().result.map_res == map_res && dp > 3.0f && dt_ms >= 400);
+            const bool changed = (map_res != ws().last_sub_map) || (dg > 2.0f) || off_path || retry_unreach;
             if (changed) {
                 ws().req_map = map_res;
                 ws().req_start = player;

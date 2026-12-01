@@ -71,11 +71,10 @@ a habit. The rules that go with it:
 ```powershell
 pwsh -File third_party\fefw-recomp\tools\textures\scripts\fetch_third_party.ps1   # once
 # two cmake configures, see QUICKSTART section 3
-.\tools\build\build.ps1 -Exefs xc2\game\xc2ns301 -Run:$false `
+.\tools\build\build.ps1 -Exefs xc2\game\xc2ns301 -Run:$false -LiftOnly `
     -Modules 'main,sdk,subsdk0,subsdk1,subsdk2,subsdk3,rtld' `
     -LiftDir xc2\build\301\lift -ObjDir xc2\build\301\obj -LibDir xc2\build\301\lib
-.\tools\build\build-boot.ps1 -Exefs xc2\game\xc2ns301 -OutDir xc2\build\301\boot `
-    -LibDir xc2\build\301\lib -MainLib xc2\build\301\lib\main.lib -Defines XC2_MODULES_7
+.\tools\build\build-release.ps1      # xc2_rt.dll + the Zig-linked xc2_boot.exe -> xc2\build\release
 .\tools\run\play-301.cmd -60
 ```
 

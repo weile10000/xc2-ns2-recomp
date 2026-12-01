@@ -9,6 +9,7 @@
 #include <vector>
 
 #include "../src/media/nv12_convert.h"
+#include "../src/media/video_ffmpeg.h"
 #include "nxrt/dispatch.h"
 #include "nxrt/game.h"
 #include "nxrt/memory.h"
@@ -86,6 +87,26 @@ void check_i420_case(uint32_t src_w, uint32_t src_h, ptrdiff_t sy, ptrdiff_t su,
 }
 
 }  // namespace
+
+NXTEST(hwdec_ladder_keeps_the_known_good_path_first) {
+    // NVIDIA keeps Vulkan Video first: that is what ships, and it decoded 4K AV1 on the RTX 4060 laptop we could test
+    // (3da072e). CUDA follows as the rescue for the cards where the second Vulkan device takes the process down
+    // (#142/#152/#160, all NVIDIA), and D3D11VA is the long-standing last resort.
+    const std::vector<media::HwDecBackend> nv = media::hwdec_ladder(0x10DEu);
+    REQUIRE(nv.size() == 3);
+    CHECK(nv[0] == media::HwDecBackend::Vulkan);
+    CHECK(nv[1] == media::HwDecBackend::Cuda);
+    CHECK(nv[2] == media::HwDecBackend::D3D11VA);
+    // AMD keeps Vulkan Video first too: D3D11VA hands back mosaic frames at 4K on an RX 6800 XT (2026-11-21).
+    const std::vector<media::HwDecBackend> amd = media::hwdec_ladder(0x1002u);
+    REQUIRE(amd.size() == 2);
+    CHECK(amd[0] == media::HwDecBackend::Vulkan);
+    CHECK(amd[1] == media::HwDecBackend::D3D11VA);
+    // Intel and unknown vendors go straight to the long-standing path: Intel's Vulkan Video crashes (igvkMedia64, #63/#87).
+    CHECK(media::hwdec_ladder(0x8086u) == std::vector<media::HwDecBackend>{media::HwDecBackend::D3D11VA});
+    CHECK(media::hwdec_ladder(0x0u) == std::vector<media::HwDecBackend>{media::HwDecBackend::D3D11VA});
+    CHECK(media::hwdec_ladder(0x13B5u) == std::vector<media::HwDecBackend>{media::HwDecBackend::D3D11VA});
+}
 
 NXTEST(i420_to_nv12_matches_scalar_even_and_odd) {
     // Unaligned width with padded strides and odd chroma tail

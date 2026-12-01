@@ -199,7 +199,10 @@ LowLatency::LowLatency(gfx::Device& dev) : impl_(new Impl) {
     s.ab_period_s = config_get_double("latency", "ab_toggle_s", 0.0);     // test aid, not a user setting
     if (s.ab_period_s > 0) s.ab_next_ns = FrameLimiter::now_ns() + static_cast<uint64_t>(s.ab_period_s * 1e9);
     s.active = enabled_ || s.paced || s.cfg.log_timings;
-    NXLOG_I(kTag, "frame pacing: %s (frames_ahead %d)", pace_in_main() ? "limiter at the frame boundary" : "limiter in the present call", s.cfg.frames_ahead);
+    // What the game asks for, not what it gets: whether the boundary can actually pace depends on the game naming a frame update,
+    // which play mode only knows later (play.cpp logs the effective one when it installs the hook).
+    NXLOG_I(kTag, "frame pacing: %s (frames_ahead %d)", pace_in_main() ? "limiter in the main loop, at the frame boundary" : "limiter in the present call",
+            s.cfg.frames_ahead);
     if (enabled_) {
         s.sci.latencyModeEnable = s.reflex ? VK_TRUE : VK_FALSE;
         if (s.reflex) {

@@ -78,6 +78,8 @@ Measured after the fixes (RX 6800 XT):
   decoder's queues, and a thread dump when no picture arrives for a second.
 - `<exe>.names` next to the executable (written by the build from the lift's dynsym tables): thread dumps then read
   `subsdk0!movie::MediaDecoder::Stop` instead of `f_760001be70`. Without it, a dump is a list of addresses.
+- `xc2_rt.map` next to the runtime DLL names the host frames of a stalled film, which live in that DLL; the start-up
+  log's `host symbols:` line says whether it was read, and its `self-check` line whether it resolves.
 - `docs/COMPATIBILITY.md` for what still looks wrong on which GPU.
 
 A clean install is part of the test: with `[media] player_trace` off (the default) the poke must still be routed, or the

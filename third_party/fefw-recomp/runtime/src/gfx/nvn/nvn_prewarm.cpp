@@ -299,6 +299,10 @@ void saver_main() {
 }  // namespace
 
 void prewarm_init() {
+    // Read [nvn] gpl before anything is queued. It used to be consulted lazily by the first draw, which is after the prewarm has
+    // already queued every recorded key: on a machine that dies during the first-frame pipeline batch, the "pipeline libraries off"
+    // line never appeared and the switch looked ignored (#154). One call here, and the choice is in the log at boot.
+    gpl_active();
     std::vector<Rec> parts;
     {
         std::lock_guard<std::mutex> lk(g_mu);

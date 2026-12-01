@@ -28,6 +28,7 @@ program files in app/, your own files at the root.
   app/tools/spirv_harness     translates the game's shaders (self-contained)
   app/tools/spirv-val         validates every translated shader
   app/tools/shader-cache      archive scan and cache builder
+  app/tools/cxxfilt           demangles the game's symbol names for a crash report
   app/tools/report.py         packs the log and the settings into a report zip
   app/runtime/                the recompiler runtime (NVN/NVN2 -> Vulkan)
   app/engine/                 the setup engine (xc2_setup.py) and the shader chain
@@ -50,9 +51,13 @@ instead, the launcher notices it on the next start - it compares the package's
 PAYLOAD-VERSION with the marker inside app/ - and replaces app/ with the new
 files. Unpacking the same version again just clears the leftover copy away.
 
-xc2_rt.dll and the five FFmpeg DLLs also sit at the root, beside xc2_boot.exe:
-Windows loads them from the game's own folder, so Set up copies them out of
-app/runtime. Leave them there.
+xc2_rt.dll, xc2_rt.map and the five FFmpeg DLLs also sit at the root, beside
+xc2_boot.exe: Windows loads them from the game's own folder, so Set up copies
+them out of app/runtime. xc2_boot.names joins them, written by Set up from your
+own copy of the game (those symbol names are the game's, so they are never
+shipped). Leave all of them there. xc2_rt.map is the runtime's symbol
+table: it turns "xc2_rt.dll+0x1a2b" in a crash report into a function name, and
+the runtime ignores a map that does not belong to the DLL it shipped with.
 
 What is new in 0.1.4
 --------------------

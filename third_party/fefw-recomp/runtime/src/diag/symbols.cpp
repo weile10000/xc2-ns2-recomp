@@ -1,7 +1,9 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-// Host-code symbolisation from the MSVC-format linker map that lld-link writes next to the exe (/MAP). Reads the
+// Host-code symbolisation from the MSVC-format linker maps that lld-link writes next to a binary (/MAP). Reads the
 // "Publics by Value" and "Static symbols" entries, undecorates the MSVC names with dbghelp and resolves a host address
-// to the nearest preceding symbol. Only the main exe has a table; other modules are reported by name and offset.
+// to the nearest preceding symbol. Two maps are read: the main exe's, when its link produced one, and the map of the
+// module this code is in - the release build's runtime lives in xc2_rt.dll and Zig gives its exe no map at all
+// (HANDOVER 541). Any other module is reported by name and offset.
 #include "nxrt/symbols.h"
 
 #include <windows.h>
@@ -51,6 +53,48 @@ std::shared_ptr<const Table> current_table() {
 void install_table(std::shared_ptr<const Table> t) {
     std::unique_lock lk(g_table_mu);
     g_table = std::move(t);
+}
+
+// One map per module, for the modules the main exe's map cannot describe. The release split keeps the runtime in
+// xc2_rt.dll, so a frozen frame reads "xc2_rt.dll+0x1a2b" until that DLL's own map is loaded - and the exe has no map to
+// fall back on. Keyed by load address, which is what a module handle is.
+struct Image {
+    uintptr_t base = 0;
+    std::string module;  // file name, for the report
+    std::string path;    // the map file that was read ("" when the text came from a test)
+    std::shared_ptr<const Table> table;
+};
+
+using Images = std::vector<Image>;
+
+std::shared_mutex g_images_mu;
+std::shared_ptr<const Images> g_images = std::make_shared<Images>();
+
+std::shared_ptr<const Images> current_images() {
+    std::shared_lock lk(g_images_mu);
+    return g_images;
+}
+
+// Copy-on-write like the tables: a load replaces the whole vector, a reader keeps the one it copied. A null/empty table
+// removes the module's entry, which is how a failed reload puts the frames back to module+offset. The copy is made under
+// the write lock, so two loads cannot each build on the same old vector and lose one another's entry.
+void install_image(uintptr_t base, std::string module, std::string path, std::shared_ptr<const Table> table) {
+    std::unique_lock lk(g_images_mu);
+    auto next = std::make_shared<Images>(*g_images);
+    next->erase(std::remove_if(next->begin(), next->end(), [base](const Image& i) { return i.base == base; }), next->end());
+    if (table && !table->entries.empty()) next->push_back({base, std::move(module), std::move(path), std::move(table)});
+    g_images = std::move(next);
+}
+
+// The table that describes the module at `module_base`: the main exe's, or one loaded for another module. Null when the
+// module has no map - the caller then reports the name and the offset and nothing more.
+std::shared_ptr<const Table> table_for(uintptr_t module_base) {
+    if (module_base == reinterpret_cast<uintptr_t>(GetModuleHandleA(nullptr))) return current_table();
+    const auto imgs = current_images();
+    for (const auto& im : *imgs) {
+        if (im.base == module_base) return im.table;
+    }
+    return {};
 }
 
 // Guest names: the sidecar (tools/build/guest-symbols.ps1) gives each "f_<guest VA>" entry of the map the name the
@@ -237,13 +281,16 @@ const GuestEntry* guest_exact(const GuestTable& t, uint64_t addr) {
     return it != t.entries.end() && it->addr == addr ? &*it : nullptr;
 }
 
-// "<map path with .names instead of the extension>": the sidecar sits next to the map the runtime was given.
-std::string names_path_for_map(const std::string& map_path) {
-    const size_t slash = map_path.find_last_of("\\/");
-    const size_t dot = map_path.find_last_of('.');
-    if (dot != std::string::npos && (slash == std::string::npos || dot > slash)) return map_path.substr(0, dot) + ".names";
-    return map_path + ".names";
+// "<path with another extension>", the dot being the file name's and not a directory's.
+std::string replace_extension(const std::string& path, const char* ext) {
+    const size_t slash = path.find_last_of("\\/");
+    const size_t dot = path.find_last_of('.');
+    if (dot != std::string::npos && (slash == std::string::npos || dot > slash)) return path.substr(0, dot) + ext;
+    return path + ext;
 }
+
+// "<map path with .names instead of the extension>": the sidecar sits next to the map the runtime was given.
+std::string names_path_for_map(const std::string& map_path) { return replace_extension(map_path, ".names"); }
 
 // A map of a build whose sidecar is missing keeps the f_<VA> names: the dump is then exactly what it was before,
 // never worse. Renaming is idempotent - a name that no longer starts with f_ is left alone.
@@ -257,17 +304,31 @@ void apply_guest_names(Table& t) {
     }
 }
 
-// <exe path with .map instead of the extension>
-std::string default_map_path() {
-    char buf[1024];
-    DWORD n = GetModuleFileNameA(nullptr, buf, sizeof buf);
-    if (n == 0 || n >= sizeof buf) return {};
-    std::string p(buf, n);
-    size_t slash = p.find_last_of("\\/");
-    size_t dot = p.find_last_of('.');
-    if (dot != std::string::npos && (slash == std::string::npos || dot > slash)) p.erase(dot);
-    return p + ".map";
+// A parsed map with the guest names applied: the one way text becomes a table, for the exe and for a module alike.
+std::shared_ptr<Table> table_from_text(const std::string& text) {
+    auto t = build_table(parse_map_text(text));
+    apply_guest_names(*t);
+    return t;
 }
+
+std::string module_path(HMODULE mod) {
+    char buf[1024];
+    const DWORD n = GetModuleFileNameA(mod, buf, sizeof buf);
+    return n == 0 || n >= sizeof buf ? std::string() : std::string(buf, n);
+}
+
+std::string file_name_of(const std::string& path) {
+    const size_t slash = path.find_last_of("\\/");
+    return slash == std::string::npos ? path : path.substr(slash + 1);
+}
+
+// <module path with .map instead of the extension>
+std::string map_path_for_module(HMODULE mod) {
+    const std::string p = module_path(mod);
+    return p.empty() ? std::string() : replace_extension(p, ".map");
+}
+
+std::string default_map_path() { return map_path_for_module(GetModuleHandleA(nullptr)); }
 
 std::string hex64(uint64_t v) {
     char b[32];
@@ -289,11 +350,12 @@ bool read_file(const std::string& path, std::string& text) {
     return true;
 }
 
-// The path the linker recorded for the exe's PDB (CodeView record in the debug directory), with .map as the extension: the build
-// folder, where pkp.map sits, when the exe was copied somewhere else (the play folder) without its map. Empty when there is none
-// (the package flavour links with /PDBALTPATH:pkp.pdb: a bare name, which the caller resolves against the exe folder anyway).
-std::string map_path_from_debug_directory() {
-    const auto* base = reinterpret_cast<const unsigned char*>(GetModuleHandleA(nullptr));
+// The path the linker recorded for a module's PDB (CodeView record in the debug directory), with .map as the extension:
+// the build folder, where the map sits, when the binary was copied somewhere else (the play folder) without it. Empty when
+// there is none (the package flavour links with /PDBALTPATH:pkp.pdb: a bare name, which the caller resolves against the
+// exe folder anyway).
+std::string map_path_from_debug_directory(HMODULE mod) {
+    const auto* base = reinterpret_cast<const unsigned char*>(mod);
     if (!base) return {};
     const auto* dos = reinterpret_cast<const IMAGE_DOS_HEADER*>(base);
     if (dos->e_magic != IMAGE_DOS_SIGNATURE) return {};
@@ -316,8 +378,10 @@ std::string map_path_from_debug_directory() {
     return {};
 }
 
-// "Timestamp is XXXXXXXX" of a map against the exe's header: the map belongs to this build.
-bool map_matches_exe(const std::string& text) {
+// "Timestamp is XXXXXXXX" of a map against a module's header: the map belongs to this build of that module. A map from
+// an older link has the same section names and plausible-looking addresses, so this is the only thing standing between a
+// dump and a confidently wrong function name (measured 2026-12-01: a five-day-old xc2_rt.map beside a fresh DLL).
+bool map_matches_module(const std::string& text, HMODULE mod) {
     constexpr std::string_view kTs = "Timestamp is ";
     const size_t p = text.find(kTs);
     if (p == std::string::npos || p > 4096) return false;
@@ -328,43 +392,63 @@ bool map_matches_exe(const std::string& text) {
         ++i;
         ++digits;
     }
-    const auto* base = reinterpret_cast<const unsigned char*>(GetModuleHandleA(nullptr));
+    const auto* base = reinterpret_cast<const unsigned char*>(mod);
+    if (!base) return false;
     const auto* dos = reinterpret_cast<const IMAGE_DOS_HEADER*>(base);
+    if (dos->e_magic != IMAGE_DOS_SIGNATURE) return false;
     const auto* nt = reinterpret_cast<const IMAGE_NT_HEADERS*>(base + dos->e_lfanew);
+    if (nt->Signature != IMAGE_NT_SIGNATURE) return false;
     return digits == 8 && v == nt->FileHeader.TimeDateStamp;
 }
+
+// Defined below, once symbols_load_image_map exists: the map of the module this code is in, when that is not the exe.
+size_t load_self_image_map();
 
 }  // namespace
 
 size_t symbols_load_map(const char* map_path) {
-    std::string path = map_path ? std::string(map_path) : default_map_path();
+    const bool explicit_path = map_path && *map_path;
+    std::string path = explicit_path ? std::string(map_path) : default_map_path();
     std::string text;
     bool found = read_file(path, text);
-    if (!found && !map_path) {
+    if (found && !explicit_path && !map_matches_module(text, GetModuleHandleA(nullptr))) {
+        // A map beside the exe that belongs to another build names the wrong functions, which is worse than no names.
+        text.clear();
+        found = false;
+    }
+    if (!found && !explicit_path) {
         // not next to the exe: the folder its PDB was written to (the build folder); only a map of this very build is used
-        const std::string alt = map_path_from_debug_directory();
-        if (!alt.empty() && alt != path && read_file(alt, text)) {
-            if (map_matches_exe(text)) {
-                found = true;
-                path = alt;
-            } else {
-                text.clear();
-            }
+        const std::string alt = map_path_from_debug_directory(GetModuleHandleA(nullptr));
+        if (!alt.empty() && alt != path && read_file(alt, text) &&
+            map_matches_module(text, GetModuleHandleA(nullptr))) {
+            found = true;
+            path = alt;
+        } else {
+            text.clear();
         }
     }
+    size_t total = 0;
     if (!found) {
         install_table(std::make_shared<Table>());
         std::lock_guard<std::mutex> lk(g_path_mu);
         g_loaded_path.clear();
-        return 0;
+    } else {
+        {
+            std::lock_guard<std::mutex> lk(g_path_mu);
+            g_loaded_path = path;
+        }
+        // The guest names live next to the map, and the rename below reads that table: load it first.
+        symbols_load_guest_names(names_path_for_map(path).c_str());
+        total = symbols_load_map_text(text);
     }
-    {
-        std::lock_guard<std::mutex> lk(g_path_mu);
-        g_loaded_path = path;
-    }
-    // The guest names live next to the map, and the rename below reads that table: load it first.
-    symbols_load_guest_names(names_path_for_map(path).c_str());
-    return symbols_load_map_text(text);
+    if (explicit_path) return total;  // the caller named one file: that file, nothing else
+    // The runtime may live in a DLL of its own (the release split). Zig gives that exe no map at all, so the DLL's map is
+    // the only table that can name the frames a freeze dump is full of.
+    total += load_self_image_map();
+    // Guest names need no map at all: the release exe has none, and <exe>.names still sits beside it. Without this a
+    // package dump keeps f_<VA> for every lifted frame (measured 2026-12-01: "last guest function f_71007eede0").
+    if (symbols_guest_count() == 0) symbols_load_guest_names(nullptr);
+    return total;
 }
 
 std::string symbols_map_path() {
@@ -373,14 +457,91 @@ std::string symbols_map_path() {
 }
 
 size_t symbols_load_map_text(const std::string& text) {
-    std::shared_ptr<Table> t = build_table(parse_map_text(text));
-    apply_guest_names(*t);
-    size_t n = t->entries.size();
+    auto t = table_from_text(text);
+    const size_t n = t->entries.size();
     install_table(std::move(t));
     return n;
 }
 
 size_t symbols_count() { return current_table()->entries.size(); }
+
+size_t symbols_load_image_map(void* module, const char* map_path) {
+    const HMODULE mod = static_cast<HMODULE>(module);
+    if (!mod) return 0;
+    const std::string path = map_path && *map_path ? std::string(map_path) : map_path_for_module(mod);
+    std::string text;
+    if (path.empty() || !read_file(path, text) || !map_matches_module(text, mod)) {
+        install_image(reinterpret_cast<uintptr_t>(mod), {}, {}, nullptr);
+        return 0;
+    }
+    auto t = table_from_text(text);
+    const size_t n = t->entries.size();
+    install_image(reinterpret_cast<uintptr_t>(mod), file_name_of(module_path(mod)), path, n ? t : nullptr);
+    return n;
+}
+
+size_t symbols_load_image_map_text(void* module, const std::string& text) {
+    const HMODULE mod = static_cast<HMODULE>(module);
+    if (!mod) return 0;
+    if (text.empty()) {
+        install_image(reinterpret_cast<uintptr_t>(mod), {}, {}, nullptr);
+        return 0;
+    }
+    auto t = table_from_text(text);
+    const size_t n = t->entries.size();
+    install_image(reinterpret_cast<uintptr_t>(mod), file_name_of(module_path(mod)), {}, n ? t : nullptr);
+    return n;
+}
+
+size_t symbols_image_count() { return current_images()->size(); }
+
+namespace {
+
+size_t load_self_image_map() {
+    HMODULE self = nullptr;
+    const uintptr_t probe = reinterpret_cast<uintptr_t>(&symbols_load_map);
+    if (!GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                            reinterpret_cast<LPCSTR>(probe), &self) ||
+        !self) {
+        return 0;
+    }
+    if (self == GetModuleHandleA(nullptr)) return 0;  // the monolithic build: the exe's own map already covers it
+    const std::string beside = map_path_for_module(self);
+    if (!beside.empty()) {
+        const size_t n = symbols_load_image_map(self, beside.c_str());
+        if (n) return n;
+    }
+    // Not beside it (a play folder the DLL was copied into): the folder its PDB was written to, same build only.
+    const std::string alt = map_path_from_debug_directory(self);
+    if (alt.empty() || alt == beside) return 0;
+    return symbols_load_image_map(self, alt.c_str());
+}
+
+}  // namespace
+
+std::string symbols_maps_report() {
+    std::string out;
+    auto add = [&out](const std::string& name, size_t n, const std::string& from) {
+        if (!out.empty()) out += "; ";
+        out += name + ": " + std::to_string(n) + " symbols from " + from;
+    };
+    if (const auto exe_table = current_table(); !exe_table->entries.empty()) {
+        const std::string from = symbols_map_path();
+        add(file_name_of(module_path(GetModuleHandleA(nullptr))), exe_table->entries.size(),
+            from.empty() ? std::string("(map text)") : from);
+    }
+    for (const auto& im : *current_images()) {
+        add(im.module, im.table->entries.size(), im.path.empty() ? std::string("(map text)") : im.path);
+    }
+    return out;
+}
+
+std::string symbols_self_check() {
+    // A function that is certainly in this module: its address cannot be optimised away, and the map of this module either
+    // names it or the maps are not usable for this build.
+    const uint64_t addr = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(&symbols_load_map));
+    return symbols_describe(addr);
+}
 
 // One line per symbol, ascending address: 0x<guest VA> TAB <module> TAB <name>. '#' starts a comment line.
 size_t symbols_load_guest_names_text(const std::string& text) {
@@ -453,11 +614,11 @@ SymbolInfo symbols_lookup(uint64_t host_addr) {
     info.module = slash == std::string::npos ? full : full.substr(slash + 1);
     if (info.module.empty()) info.module = "?";
 
-    uint64_t base = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(mod));
+    const uint64_t base = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(mod));
     info.offset = host_addr - base;
-    if (mod != GetModuleHandleA(nullptr)) return info;  // the map describes the main exe only
+    const auto table = table_for(reinterpret_cast<uintptr_t>(mod));
+    if (!table) return info;  // no map for this module: the name and the offset are all there is
 
-    auto table = current_table();
     const auto& es = table->entries;
     auto it = std::upper_bound(es.begin(), es.end(), info.offset,
                                [](uint64_t v, const Entry& e) { return v < e.rva; });

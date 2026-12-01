@@ -57,12 +57,19 @@ bool init(const InitOptions& opt) {
     if (opt.load_symbols) {
         const size_t n = symbols_load_map();
         const size_t g = symbols_guest_count();
-        if (!n) {
-            NXLOG_I("runtime", "host symbols: no map next to the exe or in its PDB's folder: host frames show module+offset only");
-        } else if (!g) {
-            NXLOG_I("runtime", "host symbols: %zu from the linker map %s; no guest names next to it (lifted frames stay f_<VA>; tools/build/guest-symbols.ps1 writes them)", n, symbols_map_path().c_str());
+        const std::string maps = symbols_maps_report();
+        if (!n || maps.empty()) {
+            NXLOG_I("runtime", "host symbols: no map beside the exe, in the folder its PDB names, or beside the runtime DLL: host frames show module+offset only");
         } else {
-            NXLOG_I("runtime", "host symbols: %zu from the linker map %s; %zu guest names", n, symbols_map_path().c_str(), g);
+            NXLOG_I("runtime", "host symbols: %zu in %s", n, maps.c_str());
+            // A map that was found can still be the wrong one. One line says whether it resolves a function of this very
+            // module, so a stale map shows up in every log instead of in the one dump that needed it.
+            NXLOG_I("runtime", "host symbols: self-check %s", symbols_self_check().c_str());
+        }
+        if (!g) {
+            NXLOG_I("runtime", "guest names: none (lifted frames stay f_<VA>; tools/build/guest-symbols.ps1 writes them)");
+        } else {
+            NXLOG_I("runtime", "guest names: %zu", g);
         }
     }
     if (opt.crash_handler) crash_install();

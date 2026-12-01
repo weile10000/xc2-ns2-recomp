@@ -20,6 +20,12 @@ nvn: gpu: ... pools imported, shader cache ...
   missing means the runtime cannot import the guest's memory, and nothing will work.
 - `gfx: swapchain` tells you the actual resolution, colour space and present mode. If the window is not what you
   asked for, it is here.
+- `runtime: host symbols:` names every linker map that was read. The exe's own map, when its link wrote one, and
+  `xc2_rt.map` beside the DLL - the runtime's frames are in the DLL. The `self-check` line under it resolves a function
+  of the DLL through that map: a name in brackets means the map belongs to this build, `xc2_rt.dll+0x...` with nothing
+  after it means there is no usable map, and a map from an older link is refused rather than trusted.
+- `runtime: guest names:` is how many of the game's own functions a dump can name; `none` means `<exe>.names` is
+  missing beside the exe.
 - If the log stops before `swapchain`, the failure is in device creation, not in the game.
 
 Two switches turn the log into a real diagnostic:
@@ -70,6 +76,10 @@ the shader declares (`R8UI` bound where the shader wants a float sampler, for in
 
 The event log will show `nvlddmkm` or `amdgpu` errors. A TDR is not a timeout here — raising `TdrDelay` does
 not help, because the driver really did fault.
+
+A report's host frames read `xc2_rt.dll+0x1a2b (nxrt::gfx::Device::create+0x3c)` when `xc2_rt.map` sits beside the
+DLL, and only offsets without it: nearly every frame of a freeze is inside that DLL. The build writes the map next to
+the DLL and the package ships it for this reason, and the start-up log's `host symbols:` line says whether it was read.
 
 - `[nvn] gpl = 0` first. Pipeline libraries are the newest Vulkan feature this runtime uses.
 - `[nvn] async_submit = 0` second.

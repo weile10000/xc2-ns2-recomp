@@ -26,7 +26,7 @@ $out = Join-Path $root 'work\replay_stats'
 New-Item -ItemType Directory -Force -Path $out | Out-Null
 $log = Join-Path $out ('run-' + $Tag + '.log')
 $exePath = if ([IO.Path]::IsPathRooted($Exe)) { $Exe } else { Join-Path $root $Exe }
-if (-not (Test-Path $exePath)) { throw "no build at $exePath (run tools\build\build-boot.ps1 first)" }
+if (-not (Test-Path $exePath)) { throw "no build at $exePath (run tools\build\build-release.ps1 first)" }
 $bd = Split-Path -Parent $exePath
 
 # one xc2_boot at a time, and 10 s after a kill before the next (VirtualAlloc fails with 487 otherwise)

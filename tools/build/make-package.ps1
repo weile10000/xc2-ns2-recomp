@@ -114,11 +114,17 @@ Say ("version       {0} (PAYLOAD-VERSION)" -f $payloadVersion)
 # --- 2. the runtime, as a DLL and the import library to link against ---------------------------------------------
 $dll = Join-Path $root 'xc2\build\release\dll\xc2_rt.dll'
 $lib = Join-Path $root 'xc2\build\release\dll\xc2_rt.lib'
+# The runtime's linker map. A crash report's host frames are inside xc2_rt.dll, and the exe is Zig-linked with no map of
+# its own, so this is the only table that can name them. It ships because a player's report is the main way a fault is
+# found; the setup copies it beside the exe with the DLL. It contains symbol names of our own binaries only - checked
+# before it was added: no lifted f_<VA> names, no paths, no game data (handover 134).
+$map = Join-Path $root 'xc2\build\release\dll\xc2_rt.map'
 Need $dll 'xc2_rt.dll (pwsh tools\build\build-release.ps1)'
 Need $lib 'xc2_rt.lib'
+Need $map 'xc2_rt.map (the runtime linker map: names the DLL frames in a crash report)'
 New-Item -ItemType Directory -Force (Join-Path $Out 'runtime') | Out-Null
-Copy-Item $dll, $lib (Join-Path $Out 'runtime') -Force
-Say ("runtime       {0:N1} MB  (xc2_rt.dll + the import library)" -f (((Get-Item $dll).Length + (Get-Item $lib).Length) / 1MB))
+Copy-Item $dll, $lib, $map (Join-Path $Out 'runtime') -Force
+Say ("runtime       {0:N1} MB  (xc2_rt.dll + the import library + xc2_rt.map)" -f (((Get-Item $dll).Length + (Get-Item $lib).Length + (Get-Item $map).Length) / 1MB))
 
 # The HUD and overlay text face (Source Han Sans SC, SIL OFL-1.1). One pan-CJK font covers Latin, kana, Hangul and the
 # CJK ideographs, so a machine with no Chinese or Korean system font still draws text instead of a row of '?'
@@ -258,6 +264,26 @@ Copy-Item (Join-Path $root 'xc2\src\xc2_stub.cpp'), (Join-Path $root 'xc2\src\xc
 CopyTree (Join-Path $root 'third_party\nxrecomp\recomp\include') (Join-Path $Out 'third_party\nxrecomp\recomp\include')
 Say ("sources       {0:N1} MB  (hook tables, recompiler headers, the exe stub)" -f ((Size (Join-Path $Out 'xc2')) + (Size (Join-Path $Out 'third_party'))))
 
+# --- 4b. llvm-cxxfilt: the demangler the setup runs over the lift's dynsym -------------------------------------
+# 0.7 MB, Apache-2.0 WITH LLVM-exception. The setup writes <install>/xc2_boot.names from the player's own lift so a thread
+# dump reads "subsdk0!movie::MediaDecoder::Stop" instead of "_ZN5movie12MediaDecoder4StopEv"; without the tool the names
+# stay mangled, which still beats f_<VA>, so this is a warning and not a failure.
+$cxxfilt = ''
+$driveRoot = Split-Path -Parent (Split-Path -Parent $root)
+foreach ($cand in @(
+        $(if ($env:NX_LLVM) { Join-Path $env:NX_LLVM 'llvm-cxxfilt.exe' }),
+        $(if ($driveRoot) { Join-Path $driveRoot 'Tools\dev\llvm\bin\llvm-cxxfilt.exe' }),
+        'C:\Program Files\LLVM\bin\llvm-cxxfilt.exe')) {
+    if ($cand -and (Test-Path $cand)) { $cxxfilt = $cand; break }
+}
+if ($cxxfilt) {
+    New-Item -ItemType Directory -Force (Join-Path $Out 'tools\cxxfilt') | Out-Null
+    Copy-Item $cxxfilt (Join-Path $Out 'tools\cxxfilt') -Force
+    Say ("cxxfilt       {0:N1} MB  (llvm-cxxfilt: demangles the lift's symbol names)" -f ((Get-Item $cxxfilt).Length / 1MB))
+} else {
+    Write-Warning 'no llvm-cxxfilt: the setup will write mangled guest names (still better than f_<VA>)'
+}
+
 # --- 5. licences -------------------------------------------------------------------------------------------------
 $lic = Join-Path $Out 'licenses'
 New-Item -ItemType Directory -Force $lic | Out-Null
@@ -278,6 +304,7 @@ Bundled tools, each with its own licence:
   tools/python         Python 3.13.17 (PSF) with capstone (BSD-3), lz4 (BSD-2), zstandard (BSD-3), nxrecomp (GPL-3.0)
   tools/spirv_harness  Ryujinx's shader translator (MIT) in a self-contained .NET 10 runtime (MIT)
   tools/build/zig      Zig 0.17.0 (MIT); its bundled clang, lld and libc++ carry Apache-2.0 WITH LLVM-exception
+  tools/cxxfilt        llvm-cxxfilt (Apache-2.0 WITH LLVM-exception): demangles the lift's symbol names for a dump
   runtime/xc2_rt.dll   this project and the fefw-recomp runtime (GPL-3.0-or-later)
   runtime/av*.dll      FFmpeg shared GPL build (GPL-3.0-or-later): the film's hardware decoders; see licenses/FFMPEG-LICENSE.txt
 "@

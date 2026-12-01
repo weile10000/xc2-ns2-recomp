@@ -120,7 +120,12 @@ constexpr size_t kBacklog = 1;   // decoded pictures waiting for a buffer before
 bool g_log = false;
 int g_threads = 4;
 thread_local bool t_on_worker = false;   // the decode worker: the only thread allowed to take a hardware decoder
-bool g_hwdec = true;   // [media] hwdec: NVDEC for VP8/VP9/AV1 when the GPU is an NVIDIA one (video_nvdec.cpp)
+bool g_hwdec = true;   // [media] hwdec: hardware decoding through FFmpeg's hwaccel (video_ffmpeg.cpp)
+// [media] hwdec_nvdec (off by default): our own nvcuvid backend (video_nvdec.cpp). The driver's parser rejects one temporal
+// unit per packet - the first packet died inside nvcuvid.dll+0x2fcc7 on an RTX 4060 (handover 63 §232) - and a crash in there
+// kills the process, so it must never be what a player falls into after FFmpeg's hwaccel declines. Kept behind a switch for
+// whoever works out the framing the driver wants.
+bool g_nvdec = false;
 std::atomic<bool> g_enabled{false};
 std::atomic<uint64_t> s_created{0}, s_destroyed{0}, s_packets{0}, s_decoded{0}, s_delivered{0}, s_read{0}, s_errors{0};
 std::mutex g_err_mu;
@@ -770,7 +775,16 @@ void decode_into(Decoder& d, const uint8_t* data, size_t size, int64_t pts, std:
             d.ff = nullptr;
         }
     }
-    if (g_hwdec && t_on_worker && data && size) {
+    // NVDEC is off by default (handover 63 §232): the driver's parser rejects one-temporal-unit packets and a crash there
+    // kills the process, so it must never be the fallback a player lands in. Say so once, at the point it would have run.
+    if (g_hwdec && !g_nvdec && t_on_worker && data && size) {
+        static bool told_nvdec_off = false;
+        if (!told_nvdec_off) {
+            told_nvdec_off = true;
+            NXLOG_I("vcodec", "decoder %u: no FFmpeg hardware decoder here; NVDEC is off ([media] hwdec_nvdec, handover 63 §232), so the CPU decodes", d.id);
+        }
+    }
+    if (g_hwdec && g_nvdec && t_on_worker && data && size) {
         if (!d.nv && !d.nv_tried) {
             d.nv_tried = true;
             std::string why;
@@ -1945,6 +1959,7 @@ bool install_video_codec_hle() {
     const int64_t def_threads = std::min<int64_t>(8, std::max<int64_t>(4, static_cast<int64_t>(std::thread::hardware_concurrency()) / 2));
     g_threads = static_cast<int>(std::clamp<int64_t>(config_get_int("media", "video_decoder_threads", def_threads), 1, 16));
     g_hwdec = config_get_bool("media", "hwdec", true);
+    g_nvdec = config_get_bool("media", "hwdec_nvdec", false);
     // ffdec_prewarm() is deferred to worker_loop when the first movie decoder is created: running av_hwdevice_ctx_create(VULKAN)
     // on a detached thread at t=0.001s raced the main thread's gfx::Device::create() inside amdvlk64.dll on RX 9070 XT (#42).
         // Diagnostic: the player drops a frame whose timestamp is more than a frame or so behind its own movie clock, and a software 4K

@@ -22,6 +22,8 @@ struct State {
     bool want_frame = false, want_always = false;
     bool frame_failed = false;         // a capture failed this frame: no other draw of it is copied
     bool failed = false;               // the copy image could not be made: no more captures for want_always
+    bool scene_drawn = false;          // true once the 3D scene upscaler wrote the window target this frame
+    bool pillarbox_cleared = false;    // true once left/right ultrawide strips were cleared this frame
     uint64_t captures = 0;
 };
 State& st() {
@@ -101,6 +103,12 @@ bool hudless_candidate(Texture* t, bool blended) {
     return blended && (s.want_frame || (s.want_always && !s.failed)) && !s.frame_failed && !s.captured && t && is_window_texture(s, t);
 }
 
+bool hudless_is_window_texture(Texture* t) { return is_window_texture(st(), t); }
+void hudless_note_scene_drawn() { st().scene_drawn = true; }
+bool hudless_scene_drawn_this_frame() { return st().scene_drawn; }
+bool hudless_pillarbox_cleared() { return st().pillarbox_cleared; }
+void hudless_mark_pillarbox_cleared() { st().pillarbox_cleared = true; }
+
 void hudless_capture(Frame& f, Texture* t) {
     State& s = st();
     if (!tex_gpu(t) || tex_is_depth(t) || !tex_copy_source_ok(t)) {
@@ -146,6 +154,10 @@ void hudless_end_present(Window* w, bool again) {
         for (const auto& t : w->textures) s.window.push_back(t.get());
     }
     if (s.captured && !again) s.cur ^= 1u;   // keep the copy just presented while the next frame fills the other one
+    if (!again) {
+        s.scene_drawn = false;
+        s.pillarbox_cleared = false;
+    }
     s.captured = nullptr;
     s.want_frame = false;
     s.frame_failed = false;

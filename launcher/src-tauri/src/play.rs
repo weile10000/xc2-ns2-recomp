@@ -466,17 +466,38 @@ fn fps_env_for_dir(dir: &Path) -> (String, String) {
 fn refresh_runtime_dll(app: &Path, dir: &Path) {
     // the source is the payload's copy (app/runtime in a migrated install); the target stays next to xc2_boot.exe, which
     // is the install root: a DLL is only found beside the exe
-    let shipped = app.join("runtime").join("xc2_rt.dll");
-    let live = dir.join("xc2_rt.dll");
-    let (Ok(a), Ok(b)) = (std::fs::metadata(&shipped), std::fs::metadata(&live)) else {
-        return;
+    let payload = app.join("runtime");
+    refresh_file(&payload.join("xc2_rt.dll"), &dir.join("xc2_rt.dll"), false);
+    // The map travels with the DLL. A new DLL beside an old map is a map the runtime refuses - its "Timestamp is" line
+    // belongs to the other build - so an updated install would quietly lose the names in its crash reports. Copied when
+    // missing too: an install that predates the map has none beside the exe.
+    refresh_file(&payload.join("xc2_rt.map"), &dir.join("xc2_rt.map"), true);
+}
+
+/// Copy `shipped` over `live` when it is newer (or, when the timestamps cannot be compared, when the sizes differ).
+/// With `copy_when_missing`, a `live` file that is not there yet is written as well.
+fn refresh_file(shipped: &Path, live: &Path, copy_when_missing: bool) {
+    let a = match std::fs::metadata(shipped) {
+        Ok(m) => m,
+        Err(_) => return,
     };
+    if a.len() == 0 {
+        return;
+    }
+    let live_meta = std::fs::metadata(live);
+    if live_meta.is_err() {
+        if copy_when_missing {
+            let _ = std::fs::copy(shipped, live);
+        }
+        return;
+    }
+    let Ok(b) = live_meta else { return };
     let newer = match (a.modified(), b.modified()) {
         (Ok(ma), Ok(mb)) => ma > mb,
         _ => a.len() != b.len(),
     };
-    if newer && a.len() != 0 {
-        let _ = std::fs::copy(&shipped, &live);
+    if newer {
+        let _ = std::fs::copy(shipped, live);
     }
 }
 
@@ -648,6 +669,17 @@ mod tests {
         std::fs::write(root.join("runtime/xc2_rt.dll"), b"residue").unwrap();
         refresh_runtime_dll(&app, &root);
         assert_eq!(std::fs::read(root.join("xc2_rt.dll")).unwrap(), b"new!", "the root runtime/ is ignored");
+
+        // the map follows the DLL: a newer payload map replaces the one beside the exe, and an install that predates the
+        // map gets it even though it has nothing there yet (otherwise the pair is new DLL + no names in a dump)
+        std::fs::write(root.join("xc2_rt.map"), b"old-map").unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        std::fs::write(app.join("runtime/xc2_rt.map"), b"new-map").unwrap();
+        refresh_runtime_dll(&app, &root);
+        assert_eq!(std::fs::read(root.join("xc2_rt.map")).unwrap(), b"new-map", "the map is refreshed with the DLL");
+        std::fs::remove_file(root.join("xc2_rt.map")).unwrap();
+        refresh_runtime_dll(&app, &root);
+        assert_eq!(std::fs::read(root.join("xc2_rt.map")).unwrap(), b"new-map", "a missing map is put there too");
         let _ = std::fs::remove_dir_all(&root);
     }
 

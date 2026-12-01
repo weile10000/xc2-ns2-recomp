@@ -29,6 +29,7 @@
 #include "nvn_gpu_internal.h"
 #include "nvn_bind_plan.h"
 #include "nvn_mirror_cap.h"
+#include "nvn_pool_policy.h"
 
 namespace nxrt::nvn::be {
 
@@ -99,15 +100,16 @@ uint64_t granule_bytes() {
 // in chunks of that many MiB plus a quarter of it overlapping the next chunk, each on the render thread the first time a draw, copy or texture
 // touches it. vkAllocateMemory of an import pins every page of it (about a quarter of a millisecond per MiB) and a vkQueueSubmit2 running beside
 // it waits: Pokopia's 3500 MiB graphics heap took ~0.9 s as one import, while draws read only a few MiB of it.
-// [nvn] pool_chunk_unviewed (default auto -> on for NVIDIA, off for AMD): pools imported at their own address (not in the heap's primary
-// view: XC2 NS2's MapPhysicalMemory pools of 500 MiB - 2.5 GiB) are imported in chunks too. Overlapping chunks import the same host pages
-// twice, which AMD's driver refused (VK_ERROR_INVALID_EXTERNAL_HANDLE on an RX 9060 XT with [memory] heap_section = 0); NVIDIA's accepts it.
-// Whole, each such pool pinned all its pages in one vkAllocateMemory under the driver lock (220-770 ms scene-load freezes on nvn-render).
+// [nvn] pool_chunk_unviewed (default auto -> on for NVIDIA, and on for all vendors when mirror_capture is active): pools imported at
+// their own address (not in the heap's primary view: XC2 NS2's MapPhysicalMemory pools of 500 MiB - 2.5 GiB) are imported in chunks too.
+// Without mirror_capture, overlapping chunks import the same host pages twice, which AMD's driver refused (VK_ERROR_INVALID_EXTERNAL_HANDLE
+// on RX 9060 XT with [memory] heap_section = 0). Under mirror_capture_on(), unviewed chunks stay strictly disjoint (0 overlap), letting
+// AMD lazily import only touched 32 MiB slices instead of pinning ~5.6 GiB of whole VAMM pools into WDDM Shared GPU Memory (fixes #162/#163).
 bool chunk_unviewed() {
     static const bool on = [] {
         if (nxrt::config_has("nvn", "pool_chunk_unviewed"))
             return config_get_bool("nvn", "pool_chunk_unviewed", false);
-        return device().properties().vendorID == 0x10DE;
+        return pool_chunk_unviewed_auto(device().properties().vendorID, mirror_capture_on());
     }();
     return on;
 }
@@ -166,9 +168,21 @@ bool import_range(PoolGpu* g, PoolChunk& c, uint64_t off, uint64_t size, const c
     const auto tm1 = std::chrono::steady_clock::now();
     { NXFT("pool.alloc"); r = vkAllocateMemory(dev.device(), &mai, nullptr, &c.mem); }
     const auto tm2 = std::chrono::steady_clock::now();
+    if (r == VK_ERROR_INVALID_EXTERNAL_HANDLE && on_render_thread()) {
+        flush_deferred_destroys();
+        { NXFT("pool.alloc"); r = vkAllocateMemory(dev.device(), &mai, nullptr, &c.mem); }
+        if (r == VK_SUCCESS) {
+            NXLOG_I(kTag, "importing pool %p %s %zu of %zu succeeded after draining deferred destroys", static_cast<void*>(g->base), what, index, count);
+        }
+    }
     if (r != VK_SUCCESS) {
-        NXLOG_E(kTag, "importing pool %p %s %zu of %zu (offset 0x%llx, 0x%llx bytes) failed (%d)", static_cast<void*>(g->base), what, index, count,
-                static_cast<unsigned long long>(off), static_cast<unsigned long long>(size), static_cast<int>(r));
+        if (r == VK_ERROR_INVALID_EXTERNAL_HANDLE && !on_render_thread()) {
+            NXLOG_W(kTag, "deferring pool %p %s %zu of %zu import to render thread after VK_ERROR_INVALID_EXTERNAL_HANDLE",
+                    static_cast<void*>(g->base), what, index, count);
+        } else {
+            NXLOG_E(kTag, "importing pool %p %s %zu of %zu (offset 0x%llx, 0x%llx bytes) failed (%d)", static_cast<void*>(g->base), what, index, count,
+                    static_cast<unsigned long long>(off), static_cast<unsigned long long>(size), static_cast<int>(r));
+        }
         c.mem = VK_NULL_HANDLE;
         c.failed = true;
         return false;
@@ -265,6 +279,11 @@ PoolGpu* import_pool(MemoryPool* p) {
         g->clen = size;
         g->chunks.resize(1);
         if (!import_range(g, g->chunks[0], 0, size, "whole", 0, 1)) {
+            if (!on_render_thread()) {
+                destroy_chunk(g->chunks[0]);
+                delete g;
+                return nullptr;
+            }
             g->failed = true;
             return g;
         }
@@ -293,6 +312,11 @@ PoolChunk* pool_span(PoolGpu* g, uint64_t off, uint64_t size) {
     const uint64_t s1 = std::min<uint64_t>((off + size + g->stride - 1) / g->stride * g->stride, g->size);
     const uint64_t maxb = device().limits_ext().max_buffer_size;
     if (s1 <= s0 || (maxb && s1 - s0 > maxb)) return nullptr;
+    // Disjoint unviewed chunks on non-NVIDIA GPUs must not overlap an already-imported chunk in host VA space (AMD returns -1000072003).
+    if (pool_span_overlaps_disjoint_chunk(g->viewed, g->clen, g->stride, device().properties().vendorID, s0, s1,
+                                          g->chunks.size(), [g](size_t k) { return g->chunks[k].mem != VK_NULL_HANDLE; })) {
+        return nullptr;
+    }
     NXLOG_I(kTag, "pool %p: a range of %llu KiB at offset 0x%llx crosses a chunk boundary: span import of %llu MiB at offset 0x%llx",
             static_cast<void*>(g->base), static_cast<unsigned long long>(size >> 10), static_cast<unsigned long long>(off),
             static_cast<unsigned long long>((s1 - s0) >> 20), static_cast<unsigned long long>(s0));
@@ -504,7 +528,7 @@ void pool_gpu_destroy(PoolGpu* p) {
     }
     if (was_live) g_gauge_pools_live.sub(1);
     if (p->mirror) mirror_destroy(p);
-    const bool spread = !g_pool_shutting_down && active();
+    const bool spread = pool_destroy_should_spread(g_pool_shutting_down, active(), p->chunks.size(), p->spans.size());
     for (PoolChunk& c : p->chunks) {
         if (spread && (c.buffer || c.mem || c.view)) {
             PoolChunk moved = c;

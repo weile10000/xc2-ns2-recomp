@@ -100,6 +100,8 @@ struct Frame {
 bool split_flush(Frame& f);
 // Destruction: fn runs once every submission made so far (and the one being recorded) has completed.
 void defer_destroy(std::function<void()> fn);
+// Drains pending and deferred destructions after idling the GPU (render thread only; never call from import worker).
+void flush_deferred_destroys();
 uint64_t completed_serial();      // cached timeline value; call poll_completed() for a fresh read
 uint64_t poll_completed();
 uint64_t current_serial();        // the serial of the submission being recorded (or the last one)

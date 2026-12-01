@@ -63,6 +63,17 @@ if (-not $stamp) { $stamp = 'unknown' }
 $stamp = $stamp.Trim()
 Write-Host ("stamp: {0}" -f $stamp)
 
+# ---- 0b. FFmpeg: the film's decoders, found once and used twice ----------------------------------------------
+# The DLL links against the import library at build time, and at run time it *imports* avcodec-63.dll and avutil-61.dll:
+# a release tree without those DLLs beside the exe dies in the loader (0xC0000135) before the first log line, which reads
+# as "the build produced nothing" - measured 2026-12-01, one wasted run. Same list make-package.ps1 ships.
+$ffmpeg = ''
+$wsFFmpeg = Join-Path (Split-Path -Parent $repo) 'lan\ffmpeg\ffmpeg-master-latest-win64-gpl-shared'
+foreach ($ff in @($env:NXRT_FFMPEG_DIR, $wsFFmpeg)) {
+    if ($ff -and (Test-Path (Join-Path $ff 'bin\avcodec-63.dll'))) { $ffmpeg = $ff; break }
+}
+$ffmpegDlls = @('avcodec-63.dll', 'avformat-63.dll', 'avutil-61.dll', 'swresample-7.dll', 'swscale-10.dll')
+
 # ---- 1. xc2_rt.dll --------------------------------------------------------------------------------------
 $dll = Join-Path $DllBuildDir 'xc2_rt.dll'
 if (-not $SkipDll) {
@@ -83,14 +94,10 @@ if (-not $SkipDll) {
             break
         }
     }
-    # FFmpeg (GPL-3.0-or-later shared build): the film's hardware decoders (libavcodec + D3D11VA). Without this the runtime
+    # FFmpeg (GPL-3.0-or-later shared build): the film's hardware decoders (libavcodec + D3D11VA). Without it the runtime
     # says "built without FFmpeg" and every 4K opening runs on the CPU - measured 2026-11-21 on the packaged DLL, which had
-    # [media] hwdec on and no FFmpeg at all, so the option did nothing. The DLLs travel in the package next to xc2_boot.exe.
-    $ffmpeg = ''
-    $wsFFmpeg = Join-Path (Split-Path -Parent $repo) 'lan\ffmpeg\ffmpeg-master-latest-win64-gpl-shared'
-    foreach ($ff in @($env:NXRT_FFMPEG_DIR, $wsFFmpeg)) {
-        if ($ff -and (Test-Path (Join-Path $ff 'lib\avcodec.lib'))) { $ffmpeg = $ff; break }
-    }
+    # [media] hwdec on and no FFmpeg at all, so the option did nothing. Found in 0b, which also puts the shared libraries
+    # beside the exe so the tree can actually start.
     if ($ffmpeg) { $cfg += '-DNXRT_FFMPEG_DIR=' + $ffmpeg.Replace('\', '/') }
     else { Write-Warning 'FFmpeg not found: this build has no hardware film decoder' }
     & cmake @cfg 2>&1 | ForEach-Object { if ($_ -match 'error|Error') { Write-Host "  $_" } }
@@ -279,7 +286,35 @@ foreach ($names in @((Join-Path $root 'build\301\lib\guest-symbols.names'),
     }
 }
 Copy-Item -LiteralPath $dll -Destination $OutDir -Force
-Write-Host ("exe: {0:N1} MB + xc2_rt.dll + xc2_boot.names, linked in {1:N0} s -> {2}" -f ((Get-Item $exe).Length / 1MB), $t.Elapsed.TotalSeconds, $OutDir)
+# The DLL's map travels with the DLL: nearly every frame of a freeze dump is inside xc2_rt.dll, and this is the only table
+# that can name them (Zig writes no map for the exe, HANDOVER 541). Copied on every build because a map left behind by an
+# older link is worse than none - the runtime refuses one whose "Timestamp is" line is not the DLL's - and the copy that sat
+# in the output folder was five days older than the DLL beside it (measured 2026-12-01).
+$dllMap = Join-Path $DllBuildDir 'xc2_rt.map'
+if (Test-Path -LiteralPath $dllMap) {
+    Copy-Item -LiteralPath $dllMap -Destination (Join-Path $OutDir 'xc2_rt.map') -Force
+} else {
+    Write-Warning ("no {0}: a dump will show xc2_rt.dll+offset for every runtime frame" -f $dllMap)
+}
+# The shared FFmpeg libraries: xc2_rt.dll imports avcodec-63/avutil-61 at load time, so a tree without them is not
+# runnable at all (0xC0000135 before the first log line, §552). Hard links where the volume allows it - the same bytes with
+# no second copy - and a copy otherwise. This is the same five files make-package.ps1 puts in runtime/.
+$ffLinked = 0
+if ($ffmpeg) {
+    foreach ($n in $ffmpegDlls) {
+        $src = Join-Path $ffmpeg ('bin\' + $n)
+        if (-not (Test-Path -LiteralPath $src)) { continue }
+        $dst = Join-Path $OutDir $n
+        if (Test-Path -LiteralPath $dst) { Remove-Item -LiteralPath $dst -Force }
+        try { New-Item -ItemType HardLink -Path $dst -Target $src -ErrorAction Stop | Out-Null }
+        catch { Copy-Item -LiteralPath $src -Destination $dst -Force }
+        $ffLinked++
+    }
+    Write-Host ("ffmpeg: {0} shared libraries beside the exe (hard links where the volume allows it)" -f $ffLinked)
+} else {
+    Write-Warning 'FFmpeg not found: this tree will not start (xc2_rt.dll imports avcodec-63.dll at load time)'
+}
+Write-Host ("exe: {0:N1} MB + xc2_rt.dll + xc2_rt.map + xc2_boot.names + {3} ffmpeg dlls, linked in {1:N0} s -> {2}" -f ((Get-Item $exe).Length / 1MB), $t.Elapsed.TotalSeconds, $OutDir, $ffLinked)
 
 # build.json: the release exe is linked on the player's PC, so the manifest travels with it.
 $head = (git -C $repo rev-parse HEAD 2>$null)

@@ -66,9 +66,20 @@ constexpr const char* kWindowModeKeys[kWindowModeCount] = {"windowed", "borderle
 constexpr const char* kWindowModeZh[kWindowModeCount] = {"窗口模式", "无边框全屏", "独占全屏"};
 constexpr const char* kWindowModeEn[kWindowModeCount] = {"Windowed", "Borderless", "Exclusive"};
 
-constexpr int kSizePresets[][2] = {{0, 0}, {1280, 720}, {1600, 900}, {1920, 1080}, {2560, 1440}, {3840, 2160}};
-constexpr const char* kSizeLabelsZh[] = {"自动 (显示器 / 上限 1440p)", "1280 x 720", "1600 x 900", "1920 x 1080", "2560 x 1440", "3840 x 2160"};
-constexpr const char* kSizeLabelsEn[] = {"Auto (Display / max 1440p)", "1280 x 720", "1600 x 900", "1920 x 1080", "2560 x 1440", "3840 x 2160"};
+constexpr int kSizePresets[][2] = {
+    {0, 0},       {1280, 720},  {1600, 900},  {1920, 1080}, {2560, 1440}, {3840, 2160},
+    {1920, 1200}, {2560, 1600}, {2560, 1080}, {3440, 1440}, {3840, 1600},
+};
+constexpr const char* kSizeLabelsZh[] = {
+    "自动 (显示器 / 上限 1440p)", "1280 x 720 (16:9)",  "1600 x 900 (16:9)",  "1920 x 1080 (16:9)",
+    "2560 x 1440 (16:9)",         "3840 x 2160 (16:9)",  "1920 x 1200 (16:10)", "2560 x 1600 (16:10)",
+    "2560 x 1080 (21:9)",         "3440 x 1440 (21:9)",  "3840 x 1600 (24:10)",
+};
+constexpr const char* kSizeLabelsEn[] = {
+    "Auto (Display / max 1440p)", "1280 x 720 (16:9)",  "1600 x 900 (16:9)",  "1920 x 1080 (16:9)",
+    "2560 x 1440 (16:9)",         "3840 x 2160 (16:9)",  "1920 x 1200 (16:10)", "2560 x 1600 (16:10)",
+    "2560 x 1080 (21:9)",         "3440 x 1440 (21:9)",  "3840 x 1600 (24:10)",
+};
 constexpr int kSizePresetCount = static_cast<int>(sizeof kSizePresets / sizeof kSizePresets[0]);
 
 constexpr int kFpsChoices[] = {-1, 0, 30, 60, 72, 90, 120, 144, 165, 240, 360};
@@ -903,21 +914,54 @@ void tab_display(const LiveStatus& live, Page& p, float bottom_h) {
     pane_begin("tab_display", bottom_h);
 
     card_group("窗口与输出", "Window & Output");
-    {   // the output resolution: what the game renders its final picture at (and is told its TV is, [am] resolution); the upscaler
-        // modes on the Graphics page are shares of it. Not the window: a 4K output in a smaller window is scaled down to it.
-        static constexpr int kOutH[] = {1080, 1440, 2160};
-        static constexpr const char* kOutZh[] = {"1920x1080 (1080p)", "2560x1440 (1440p)", "3840x2160 (4K)"};
-        static constexpr const char* kOutEn[] = {"1920x1080 (1080p)", "2560x1440 (1440p)", "3840x2160 (4K)"};
-        int oi = 0;
-        for (int i = 0; i < 3; ++i)
-            if (std::abs(kOutH[i] - p.edit.game3d.out_height) < std::abs(kOutH[oi] - p.edit.game3d.out_height)) oi = i;
-        if (card_choice("out_res", "输出分辨率", "Output resolution",
-                        "游戏最终画面的分辨率（相当于主机所接电视的分辨率）。「画质」页的超分模式按它的百分比渲染 3D 场景。通常设为显示器的分辨率；它与窗口大小无关，窗口更小时画面会缩小显示。重启后生效。",
-                        "The resolution the game renders its final picture at (the TV resolution the console would be connected to). The "
-                        "upscaler modes on the Graphics page render the 3D scene at a share of it. Usually your monitor's resolution; it is "
-                        "not the window size - a smaller window shows it scaled down. Takes effect after a restart.",
-                        &oi, kOutZh, kOutEn, 3, true)) {
-            p.edit.game3d.out_height = kOutH[oi];
+    {   // the output resolution: what the game renders its final picture at (and initial window size); the upscaler
+        // modes on the Graphics page are shares of it. Not the window when smaller: a 4K output in a smaller window scales down.
+        static constexpr const char* kOutKeys[] = {
+            "", "1920x1080", "2560x1440", "3840x2160",
+            "1920x1200", "2560x1600",
+            "2560x1080", "3440x1440", "3840x1600", "5120x1440",
+        };
+        static constexpr const char* kOutZh[] = {
+            "自动 (跟随显示器 / 窗口)", "1920x1080 (16:9)", "2560x1440 (16:9)", "3840x2160 (4K 16:9)",
+            "1920x1200 (16:10)",          "2560x1600 (16:10)",
+            "2560x1080 (21:9)",           "3440x1440 (21:9)",  "3840x1600 (24:10)", "5120x1440 (32:9)",
+        };
+        static constexpr const char* kOutEn[] = {
+            "Auto (Display / Window)", "1920x1080 (16:9)", "2560x1440 (16:9)", "3840x2160 (4K 16:9)",
+            "1920x1200 (16:10)",       "2560x1600 (16:10)",
+            "2560x1080 (21:9)",        "3440x1440 (21:9)",  "3840x1600 (24:10)", "5120x1440 (32:9)",
+        };
+        std::vector<std::string> keys(kOutKeys, kOutKeys + (sizeof kOutKeys / sizeof kOutKeys[0]));
+        std::vector<std::string> labels;
+        labels.reserve(keys.size() + 1);
+        for (size_t i = 0; i < keys.size(); ++i) labels.emplace_back(g_zh ? kOutZh[i] : kOutEn[i]);
+        int oi = -1;
+        for (size_t i = 0; i < keys.size(); ++i) {
+            if (p.edit.game3d.out_res == keys[i]) { oi = static_cast<int>(i); break; }
+        }
+        if (oi < 0) {
+            oi = static_cast<int>(keys.size());
+            keys.push_back(p.edit.game3d.out_res);
+            labels.push_back(p.edit.game3d.out_res);
+        }
+        if (card_choice_vec("out_res", "输出分辨率", "Output resolution",
+                            "游戏最终画面的分辨率（支持 16:9、16:10、21:9、24:10 与 32:9；选「自动」则按当前显示器/窗口比例自适应）。「画质」页的超分模式按它的百分比渲染 3D 场景。重启后生效。",
+                            "The resolution the game renders its final picture at (supports 16:9, 16:10, 21:9, 24:10 and 32:9; Auto follows the display/window size). The upscaler renders 3D scenes as a share of it. Takes effect after a restart.",
+                            &oi, labels, true)) {
+            p.edit.game3d.out_res = keys[static_cast<size_t>(oi)];
+            mark(p);
+        }
+    }
+
+    {
+        static constexpr const char* kUwZh[] = {"自动 (超宽 / 16:10 自适应)", "关闭 (锁定 16:9)"};
+        static constexpr const char* kUwEn[] = {"Auto (Ultrawide / 16:10 adaptive)", "Off (Lock 16:9)"};
+        int uwi = (p.edit.game3d.ultrawide == "off") ? 1 : 0;
+        if (card_choice("uw_mode", "超宽屏 / 非 16:9 自适应", "Ultrawide / non-16:9 adaptive",
+                        "当屏幕或窗口宽于/窄于 16:9（如 21:9、32:9 或 16:10）时，3D 场景按实际视野比例铺满，2D 界面、HUD、菜单与 CG 影片保持居中 16:9 并在两侧或上下留黑边。关闭则始终按 16:9 渲染。重启后生效。",
+                        "When the display or window is wider or taller than 16:9 (e.g. 21:9, 32:9 or 16:10), 3D scenes fill the active aspect ratio while 2D UI, HUD, menus and CG movies stay centered at 16:9 with black bars. Off forces 16:9. Takes effect after a restart.",
+                        &uwi, kUwZh, kUwEn, 2, true)) {
+            p.edit.game3d.ultrawide = (uwi == 1) ? "off" : "auto";
             mark(p);
         }
     }
@@ -970,9 +1014,9 @@ void tab_display(const LiveStatus& live, Page& p, float bottom_h) {
         }
     }
 
-    if (card_toggle("keep_ar", "保持 16:9 画面比例", "Keep 16:9 aspect ratio",
-                    "在非 16:9 屏幕上两侧/上下留黑边，避免画面拉伸变形。点击应用后实时生效。",
-                    "Letterbox / pillarbox on non-16:9 displays instead of stretching. Applies live.", &d.keep_aspect)) {
+    if (card_toggle("keep_ar", "保持画面比例", "Keep aspect ratio",
+                    "按当前输出比例居中显示（超宽屏或 16:10 下保持实际画面比例，16:9 模式下保留黑边），避免窗口缩放导致拉伸变形。点击应用后实时生效。",
+                    "Letterbox / pillarbox to preserve the active output aspect ratio instead of stretching. Applies live.", &d.keep_aspect)) {
         mark(p);
     }
 

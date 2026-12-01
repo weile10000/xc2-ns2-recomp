@@ -36,6 +36,26 @@ void prewarm_hwdec_async() {
 }
 }  // namespace nxrt::gfx
 
+namespace nxrt::media {
+// [media] hwdec_backend = auto: the order the render GPU's vendor tries hardware backends in, best first. Every step is
+// FFmpeg's own hwaccel (handover 63 §232-§233: hand-rolling nvcuvid was a dead end - "let FFmpeg's hwaccel handle packet
+// framing, DPB and vendor quirks").
+//   NVIDIA leads with Vulkan Video because that is what shipped and what works on the cards we could actually test: an
+//   RTX 4060 laptop decoded 4K AV1 through it (3da072e, 2026-11-21). Some NVIDIA machines are not fine - every cutscene
+//   report that ends in a dead process is NVIDIA (RTX 4090 twice, RTX 5090 - #142, #152, #160), and the one full log
+//   prints "hwdec_backend = 'auto'" and then never names a device, so it stalls or dies inside av_hwdevice_ctx_create
+//   while the game's own Vulkan device is live. Those machines move down to CUDA, which is FFmpeg's NVDEC hwaccel and a
+//   different code path. Flipping every NVIDIA card to CUDA instead would have taken the working ones off the path that
+//   is known to work, which is not a trade worth making when no NVIDIA machine is left here to test on.
+//   AMD keeps Vulkan Video: D3D11VA hands back mosaic frames at 4K under load on an RX 6800 XT (2026-11-21).
+//   Others get D3D11VA, the long-standing path; Intel's Vulkan Video crashes outright (igvkMedia64, #63/#87).
+std::vector<HwDecBackend> hwdec_ladder(uint32_t vendor_id) {
+    if (vendor_id == 0x10DEu) return {HwDecBackend::Vulkan, HwDecBackend::Cuda, HwDecBackend::D3D11VA};
+    if (vendor_id == 0x1002u) return {HwDecBackend::Vulkan, HwDecBackend::D3D11VA};
+    return {HwDecBackend::D3D11VA};
+}
+}  // namespace nxrt::media
+
 #if NXRT_HAVE_FFMPEG
 #include <windows.h>
 
@@ -45,8 +65,10 @@ extern "C" {
 #include <libavutil/imgutils.h>
 }
 
+#include <algorithm>
 #include <chrono>
 #include <cstring>
+#include <filesystem>
 #include <mutex>
 #include <string>
 
@@ -59,6 +81,23 @@ namespace {
 constexpr const char* kTag = "ffdec";
 unsigned long long s_calls = 0, s_pics = 0;   // for the "packets N, pictures M" line every 30 packets
 
+AVHWDeviceType to_av_type(HwDecBackend b) {
+    switch (b) {
+        case HwDecBackend::Cuda: return AV_HWDEVICE_TYPE_CUDA;
+        case HwDecBackend::Vulkan: return AV_HWDEVICE_TYPE_VULKAN;
+        default: return AV_HWDEVICE_TYPE_D3D11VA;
+    }
+}
+
+const char* backend_name(AVHWDeviceType t) {
+    switch (t) {
+        case AV_HWDEVICE_TYPE_CUDA: return "CUDA (FFmpeg NVDEC)";
+        case AV_HWDEVICE_TYPE_VULKAN: return "Vulkan Video";
+        case AV_HWDEVICE_TYPE_D3D11VA: return "D3D11VA";
+        default: return "none";
+    }
+}
+
 AVCodecID codec_id(int codec) {
     switch (codec) {
         case 9: return AV_CODEC_ID_VP9;
@@ -67,10 +106,11 @@ AVCodecID codec_id(int codec) {
     }
 }
 // [media] hwdec_backend: which hardware decode the film uses. d3d11va is the long-standing path; vulkan goes through
-// FFmpeg's Vulkan Video decode, which on AMD avoids whatever makes D3D11VA hand back mosaic frames at 4K (2026-11-21).
-// Both end in the same av_hwframe_transfer_data -> NV12 copy; the CPU decoders stay the fallback for everything.
+// FFmpeg's Vulkan Video decode, which on AMD avoids whatever makes D3D11VA hand back mosaic frames at 4K (2026-11-21);
+// cuda is FFmpeg's NVDEC hwaccel. They all end in the same av_hwframe_transfer_data -> NV12 copy, and the CPU decoders
+// stay the fallback for everything.
 struct HwBackendPref {
-    AVHWDeviceType type = AV_HWDEVICE_TYPE_VULKAN;
+    HwDecBackend backend = HwDecBackend::Auto;
     bool explicit_choice = false;
 };
 
@@ -82,21 +122,60 @@ HwBackendPref hw_device_pref() {
         for (char& c : b)
             if (c >= 'A' && c <= 'Z') c = static_cast<char>(c - 'A' + 'a');
         if (b == "d3d11va" || b == "d3d11") {
-            p.type = AV_HWDEVICE_TYPE_D3D11VA;
+            p.backend = HwDecBackend::D3D11VA;
             p.explicit_choice = true;
         } else if (b == "vulkan") {
-            p.type = AV_HWDEVICE_TYPE_VULKAN;
+            p.backend = HwDecBackend::Vulkan;
+            p.explicit_choice = true;
+        } else if (b == "cuda" || b == "nvdec") {
+            p.backend = HwDecBackend::Cuda;
             p.explicit_choice = true;
         } else {
-            p.type = AV_HWDEVICE_TYPE_VULKAN;   // auto: Vulkan Video first, D3D11VA fallback
+            p.backend = HwDecBackend::Auto;   // auto: the render GPU's vendor picks the ladder (hwdec_ladder)
             p.explicit_choice = false;
         }
         return p;
     }();
     return pref;
 }
-// What was actually created: auto starts with Vulkan Video and falls back to D3D11VA, and the logs should say which one ran.
+// What was actually created, for ffdec_hw_name().
 AVHWDeviceType g_used_type = AV_HWDEVICE_TYPE_NONE;
+
+// [media] hwdec_guard: how far down the ladder the last start got, in a file beside nxrt.ini. It is written BEFORE a
+// backend is created and cleared the moment one succeeds, so a start that dies inside av_hwdevice_ctx_create comes back
+// one rung lower instead of dying in the same place - which is the only thing that helps a machine where the driver takes
+// the process down and no error can be caught (#142, #152, #160). Deleting the file is the way back to the top.
+std::string hwdec_guard_path() {
+    // config_file_path() is whatever the runtime was given, often the bare 'nxrt.ini', so resolve it first: the guard has
+    // to land beside the ini no matter which directory the game was started from.
+    std::error_code ec;
+    std::filesystem::path ini = std::filesystem::absolute(config_file_path(), ec);
+    if (ec) ini = std::filesystem::path(config_file_path());
+    return (ini.has_parent_path() ? ini.parent_path() / "hwdec.guard" : std::filesystem::path("hwdec.guard")).string();
+}
+
+int hwdec_guard_read() {
+    if (FILE* f = std::fopen(hwdec_guard_path().c_str(), "rb")) {
+        int v = 0;
+        const int got = std::fscanf(f, "%d", &v);
+        std::fclose(f);
+        if (got == 1 && v > 0) return v;
+    }
+    return 0;
+}
+
+void hwdec_guard_write(int v) {
+    const std::string path = hwdec_guard_path();
+    if (path.empty()) return;
+    if (v <= 0) {
+        std::remove(path.c_str());
+        return;
+    }
+    if (FILE* f = std::fopen(path.c_str(), "wb")) {
+        std::fprintf(f, "%d\n", v);
+        std::fclose(f);
+    }
+}
 
 // One hardware decode device for the whole process. Creating it is the expensive part of the first frame: on 0.1.4 the
 // presenting thread sat 183 ms inside a 213 ms frame at the start of a film, waiting for the first picture while the
@@ -108,44 +187,56 @@ AVBufferRef* g_dev = nullptr;
 AVBufferRef* shared_device() {
     std::lock_guard<std::mutex> lk(g_dev_mu);
     if (g_dev) return g_dev;
-    AVBufferRef* hw = nullptr;
     const auto t0 = std::chrono::steady_clock::now();
     const HwBackendPref pref = hw_device_pref();
-    AVHWDeviceType t = pref.type;
     const gfx::RenderGpuInfo rgpu = gfx::render_gpu_info();
 
-    // Intel Vulkan Video (igvkMedia64.dll) crashes with 0xC0000005 on 4K AV1 cutscenes (#63, #87).
-    // On auto, skip Vulkan Video when the render GPU itself is Intel; on dual-GPU laptops, pass the
-    // render GPU's Vulkan device index so FFmpeg never silently picks GPU 0 (the Intel iGPU).
-    if (t == AV_HWDEVICE_TYPE_VULKAN && !pref.explicit_choice && rgpu.vendor_id == 0x8086u) {
-        NXLOG_I(kTag, "Intel render GPU (%s): skipping Vulkan Video (igvkMedia64 crash, #63/#87); trying D3D11VA",
-                rgpu.name[0] ? rgpu.name : "0x8086");
-        t = AV_HWDEVICE_TYPE_D3D11VA;
+    // auto walks the vendor's ladder; an explicit hwdec_backend is a ladder of one.
+    const std::vector<HwDecBackend> ladder =
+        pref.explicit_choice ? std::vector<HwDecBackend>{pref.backend} : hwdec_ladder(rgpu.vendor_id);
+    const int steps = static_cast<int>(ladder.size());
+    const int start = std::max(0, std::min(hwdec_guard_read(), steps));
+    if (start > 0 && start < steps) {
+        NXLOG_W(kTag, "hardware decode: the last start did not finish creating %s (hwdec.guard = %d), so this one starts at step %d of %d. Delete %s to try from the top again",
+                backend_name(to_av_type(ladder[start - 1])), start, start + 1, steps, hwdec_guard_path().c_str());
+    } else if (start >= steps) {
+        NXLOG_W(kTag, "hardware decode: every backend in the ladder died on a previous start (hwdec.guard = %d), so the CPU decodes. Delete %s to try the hardware again",
+                start, hwdec_guard_path().c_str());
+        return nullptr;
     }
+    NXLOG_I(kTag, "hardware decode: %s first (%s; render GPU 0x%04x %s, %d backend(s) in the ladder)", backend_name(to_av_type(ladder[start])),
+            pref.explicit_choice ? "hwdec_backend names it" : "auto, by vendor", rgpu.vendor_id, rgpu.name[0] ? rgpu.name : "?", steps);
 
-    const std::string vk_dev_arg =
-        (t == AV_HWDEVICE_TYPE_VULKAN && rgpu.vulkan_index >= 0) ? std::to_string(rgpu.vulkan_index) : std::string();
-    const char* dev_cstr = vk_dev_arg.empty() ? nullptr : vk_dev_arg.c_str();
-
-    if (av_hwdevice_ctx_create(&hw, t, dev_cstr, nullptr, 0) < 0) {
-        if (t != AV_HWDEVICE_TYPE_VULKAN) return nullptr;
-        // No Vulkan Video on the render GPU or driver: fall back to D3D11VA (never retry Vulkan with nullptr,
-        // which would silently land on GPU 0 / Intel iGPU on Optimus laptops).
-        t = AV_HWDEVICE_TYPE_D3D11VA;
-        if (av_hwdevice_ctx_create(&hw, t, nullptr, nullptr, 0) < 0) return nullptr;
-        NXLOG_I(kTag, "Vulkan Video is not available on GPU %d; using D3D11VA", rgpu.vulkan_index);
+    for (int i = start; i < steps; ++i) {
+        const AVHWDeviceType t = to_av_type(ladder[i]);
+        // On dual-GPU laptops the render GPU's Vulkan device index is passed below, so FFmpeg never silently picks GPU 0
+        // (the Intel iGPU), which is what #63/#87 were. CUDA takes the default device: the render GPU is the NVIDIA one.
+        const std::string vk_dev_arg =
+            (t == AV_HWDEVICE_TYPE_VULKAN && rgpu.vulkan_index >= 0) ? std::to_string(rgpu.vulkan_index) : std::string();
+        const char* dev_cstr = vk_dev_arg.empty() ? nullptr : vk_dev_arg.c_str();
+        // Name the NEXT step before trying this one: if the driver takes the process down in here, the next start reads
+        // that number and skips past this backend instead of dying the same way.
+        hwdec_guard_write(i + 1);
+        AVBufferRef* hw = nullptr;
+        if (av_hwdevice_ctx_create(&hw, t, dev_cstr, nullptr, 0) < 0) {
+            NXLOG_I(kTag, "%s could not be created on this GPU; trying the next backend", backend_name(t));
+            continue;
+        }
+        hwdec_guard_write(0);
+        g_used_type = t;
+        g_dev = hw;   // process lifetime: each decoder holds its own reference to it
+        const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - t0).count();
+        if (t == AV_HWDEVICE_TYPE_VULKAN && rgpu.vulkan_index >= 0) {
+            NXLOG_I(kTag, "%s device (GPU %d: %s) in %lld ms (shared by every stream)", backend_name(t), rgpu.vulkan_index,
+                    rgpu.name[0] ? rgpu.name : "?", static_cast<long long>(ms));
+        } else {
+            NXLOG_I(kTag, "%s device in %lld ms (shared by every stream)", backend_name(t), static_cast<long long>(ms));
+        }
+        return g_dev;
     }
-    g_used_type = t;
-    g_dev = hw;   // process lifetime: each decoder holds its own reference to it
-    const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - t0).count();
-    if (t == AV_HWDEVICE_TYPE_VULKAN && rgpu.vulkan_index >= 0) {
-        NXLOG_I(kTag, "Vulkan Video device (GPU %d: %s) in %lld ms (shared by every stream)",
-                rgpu.vulkan_index, rgpu.name[0] ? rgpu.name : "?", static_cast<long long>(ms));
-    } else {
-        NXLOG_I(kTag, "%s device in %lld ms (shared by every stream)", t == AV_HWDEVICE_TYPE_VULKAN ? "Vulkan Video" : "D3D11VA",
-                static_cast<long long>(ms));
-    }
-    return g_dev;
+    // The whole ladder declined cleanly. Nothing died, so the next start may try from the top.
+    hwdec_guard_write(0);
+    return nullptr;
 }
 
 enum AVPixelFormat pick_fmt(AVCodecContext*, const enum AVPixelFormat* fmts) {
@@ -209,7 +300,7 @@ FfDec* ffdec_create(int codec, std::string* why) {
 }
 
 bool ffdec_prewarm() { return shared_device() != nullptr; }
-const char* ffdec_hw_name() { return g_used_type == AV_HWDEVICE_TYPE_VULKAN ? "Vulkan Video" : "D3D11VA"; }
+const char* ffdec_hw_name() { return backend_name(g_used_type); }
 
 bool ffdec_decode(FfDec* d, const uint8_t* data, size_t size, int64_t pts, std::vector<FfDecPicture>* out) {
     if (!d || d->failed || !out) return false;

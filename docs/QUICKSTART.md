@@ -50,16 +50,17 @@ xc2\game\xc2ns301\   main, sdk, subsdk0, subsdk1, subsdk2, subsdk3, rtld, main.n
 
 The romfs stays wherever you keep it; the launcher reads it from `NXRT_FS_ROMFS`.
 
-## 3. Build the runtime (once)
+## 3. Source dependencies (once)
 
-Two source dependencies first (the graphics shell links an ASTC transcoder):
+The graphics shell links an ASTC transcoder:
 
 ```powershell
 pwsh -File third_party\fefw-recomp\tools\textures\scripts\fetch_third_party.ps1
 ```
 
-Then the two builds. Pass the compilers explicitly, or a `clang.exe` on `PATH` wins over `clang-cl` and the build
-dies on MSVC-only flags.
+Nothing else is configured by hand: the link step in section 4 configures its own CMake project. The two runtime
+builds below are only for the runtime's tests and for `build-census.ps1` - skip them if all you want is to play.
+Pass the compilers explicitly, or a `clang.exe` on `PATH` wins over `clang-cl` and the build dies on MSVC-only flags.
 
 ```powershell
 cmake -S third_party/fefw-recomp/runtime -B third_party/fefw-recomp/build/runtime-gfx `
@@ -75,20 +76,21 @@ cmake --build third_party/fefw-recomp/build/xc2-game-probe `
       --target nxrt_game_xc2ns2_core nxrt_game_xc2ns2_data
 ```
 
-`-DNXRT_BUILD_GAMES=ON` is required for the second configure: without it CMake builds only the built-in test game
-and `build-boot.ps1` finds no `nxrt_game_xc2ns2_core.lib`.
+`-DNXRT_BUILD_GAMES=ON` is required for the second configure: without it CMake builds only the built-in test game.
 
-## 4. Lift, compile, link
+## 4. Lift, then link the release split
 
 ```powershell
-.\tools\build\build.ps1 -Exefs xc2\game\xc2ns301 -Run:$false `
+.\tools\build\build.ps1 -Exefs xc2\game\xc2ns301 -Run:$false -LiftOnly `
     -Modules 'main,sdk,subsdk0,subsdk1,subsdk2,subsdk3,rtld' `
     -LiftDir xc2\build\301\lift -ObjDir xc2\build\301\obj -LibDir xc2\build\301\lib
-.\tools\build\build-boot.ps1 -Exefs xc2\game\xc2ns301 -OutDir xc2\build\301\boot `
-    -LibDir xc2\build\301\lib -MainLib xc2\build\301\lib\main.lib -Defines XC2_MODULES_7
+.\tools\build\build-release.ps1
 ```
 
-The `link failed` at the end of `build.ps1` is expected: that is the stub link, `build-boot.ps1` does the real one.
+`build-release.ps1` writes `xc2\build\release`: `xc2_rt.dll` (the runtime), the Zig-linked `xc2_boot.exe`, the DLL's
+linker map and the guest-name sidecar. Zig must be on `PATH` or in `%XC2_ZIG%`, and `VCPKG_ROOT` must point at a vcpkg
+with `libvpx` and `libvorbis` - the build refuses to produce a DLL without them, because a runtime without vorbis
+freezes the second cutscene of a pair (2026-11-30).
 
 ## 5. Play
 

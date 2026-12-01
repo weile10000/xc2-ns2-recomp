@@ -7,15 +7,14 @@ in `../third_party/nxrecomp` (clone it there yourself, it is not vendored).
 ## Build
 
 ```powershell
-# lift the seven 3.0.1 modules and compile them (from the checkout root)
-.\tools\build\build.ps1 -Exefs xc2\game\xc2ns301 -Run:$false -Modules main,sdk,subsdk0,subsdk1,subsdk2,subsdk3,rtld
+# lift the seven 3.0.1 modules (from the checkout root)
+.\tools\build\build.ps1 -Exefs xc2\game\xc2ns301 -Run:$false -LiftOnly -Modules main,sdk,subsdk0,subsdk1,subsdk2,subsdk3,rtld
 
-# link the executable the launcher runs
-.\tools\build\build-boot.ps1 -Exefs xc2\game\xc2ns301 -OutDir xc2\build\301\boot -LibDir xc2\build\lib `
-    -MainLib build\lib\main.lib -Defines XC2_MODULES_7
+# link the release split the launcher runs: xc2_rt.dll + the Zig-linked xc2_boot.exe
+.\tools\build\build-release.ps1
 ```
 
-The stub link at the end of `build.ps1` always fails; that is expected. See `../docs/BUILD.md`.
+See `../docs/BUILD.md`.
 
 ## Layout
 

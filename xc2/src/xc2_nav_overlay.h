@@ -16,6 +16,8 @@ void shutdown();
 
 // Cycle display mode live (F3 hotkey): 2 = Beacons + Ground Guide Line, 1 = Beacons Only, 0 = Off.
 void toggle();
+// Cycle ribbon color scheme live (Shift+F3 hotkey): crimson (XC3) -> auto -> cyan.
+void cycle_color();
 bool enabled();
 
 // Per-frame HUD draw callback registered with nxrt::play::set_hud_callback().

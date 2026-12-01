@@ -14,6 +14,10 @@ param(
     [string]$Exefs = $(if ($env:XC2_EXEFS) { $env:XC2_EXEFS } else { Join-Path (Split-Path -Parent (Split-Path -Parent $PSScriptRoot)) 'xc2\game\xc2ns2' }),
     [string[]]$Modules = @('main', 'sdk', 'subsdk0', 'rtld'),   # accepts -Modules main,sdk and -Modules 'main,sdk'
     [switch]$SkipLift,
+    # Stop after the lift (and the guest-name sidecar). The install path links the release split with Zig, which compiles
+    # the lift itself: the clang-cl objects and libraries below are not used by it, so a source user pays one compile
+    # instead of two - and never meets the stub link that fails by design at the end of this script.
+    [switch]$LiftOnly,
     [switch]$Clean,
     [switch]$Run = $true,
     [int]$Jobs = 10,
@@ -147,6 +151,19 @@ if (-not $SkipLift) {
     } finally { Pop-Location }
 }
 
+# ---- 1b. lift only ---------------------------------------------------------------------------------------
+if ($LiftOnly) {
+    $namesFile = Join-Path $libDir 'guest-symbols.names'
+    try {
+        & (Join-Path $PSScriptRoot 'guest-symbols.ps1') -LiftDir $liftDir -OutFile $namesFile
+        if ($LASTEXITCODE -ne 0) { throw "guest-symbols.ps1 exited $LASTEXITCODE" }
+    } catch {
+        Write-Warning ("guest names not written: {0}. Thread dumps will show f_<VA> for lifted frames." -f $_.Exception.Message)
+    }
+    Write-Host ("lift only: {0} (the release link compiles the objects)" -f $liftDir)
+    exit 0
+}
+
 # ---- 2. compile ----------------------------------------------------------------------------------------
 $inc = Join-Path $nx 'include'
 $ccJobs = @()
@@ -204,7 +221,7 @@ foreach ($m in $mods) {
 
 # ---- 3b. guest names: the dynsym tables of the lift, for the runtime's symbolisation -------------------
 # The map names every lifted function "f_<guest VA>"; this sidecar turns those into the names the lift exported
-# (movie::MediaDecoder::Stop). build-boot.ps1 copies it next to the exe. Best effort: a missing names file only
+# (movie::MediaDecoder::Stop). build-release.ps1 and build-boot.ps1 copy it next to the exe. Best effort: a missing names file only
 # means dumps keep the f_ names, so a lifter/sidecar problem must not fail the build.
 $namesFile = Join-Path $libDir 'guest-symbols.names'
 try {

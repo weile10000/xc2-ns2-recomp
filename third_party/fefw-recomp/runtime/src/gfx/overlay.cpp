@@ -366,11 +366,13 @@ struct Overlay::Impl {
     std::atomic<int> picker_tab_delta{0};
     bool picker_restore_relative = false;
     char picker_filter[128] = {};
-    int picker_tab = 0;  // 0=All, 1=Landmarks, 2=NPCs
+    int picker_tab = 0;  // 0=All, 1=Landmarks, 2=NPCs, 3=Treasure Chests
+    bool picker_hide_opened = true;
     std::vector<PickerItem> picker_items;
     bool picker_has_pin = false;
     std::string picker_pin_name;
     double picker_last_refresh_s = -1e9;
+    std::atomic<bool> picker_needs_refresh{true};
     std::atomic<bool> want_hide{false};   // request_hide: applied at the start of the next draw (the menu runs with mu held)
 
     // The pad for the menu (set_menu_pad, on the thread that polls the pads)
@@ -860,7 +862,7 @@ std::unique_ptr<Overlay> Overlay::create(const Context& ctx, std::string* error)
     ii.Device = ctx.device->device();
     ii.QueueFamily = ctx.device->queue_family();
     ii.Queue = ctx.device->queue();
-    ii.DescriptorPoolSize = 16;
+    ii.DescriptorPoolSize = 256;
     ii.MinImageCount = 2;
     ii.ImageCount = std::max(2u, ctx.renderer->image_count());
     ii.UseDynamicRendering = true;
@@ -2038,15 +2040,17 @@ void Overlay::draw(const FrameInfo& f) {
     if (p_open && !kb_on) {
         PickerCallbacks pcb;
         { std::lock_guard<std::mutex> plk(s.picker_mu); pcb = s.picker_cb; }
+        const PickerStrings& ps = pcb.strings;
         const int td = s.picker_tab_delta.exchange(0, std::memory_order_relaxed);
-        if (td != 0) s.picker_tab = ((s.picker_tab + td) % 3 + 3) % 3;
+        if (td != 0) s.picker_tab = ((s.picker_tab + td) % 4 + 4) % 4;
         if (s.want_picker_clear.exchange(false, std::memory_order_relaxed) && s.picker_has_pin) {
             if (pcb.clear) pcb.clear();
             s.picker_has_pin = false;
             s.picker_pin_name.clear();
             s.want_picker_close.store(true);
         }
-        if (pcb.query && (now_s - s.picker_last_refresh_s > 0.35 || s.picker_items.empty())) {
+        if (pcb.query && (s.picker_needs_refresh.exchange(false, std::memory_order_relaxed) ||
+                          (s.picker_items.empty() && now_s - s.picker_last_refresh_s > 1.0))) {
             s.picker_items.clear();
             pcb.query(s.picker_items, s.picker_has_pin, s.picker_pin_name);
             s.picker_last_refresh_s = now_s;
@@ -2066,13 +2070,14 @@ void Overlay::draw(const FrameInfo& f) {
         ImGui::PushStyleColor(ImGuiCol_HeaderHovered, ImVec4(0.337f, 0.784f, 0.980f, 0.35f));
         ImGui::PushStyleColor(ImGuiCol_HeaderActive, ImVec4(0.337f, 0.784f, 0.980f, 0.55f));
         bool open_flag = true;
-        if (ImGui::Begin("3D 导航目标选择  [F4 / ZL+R3]", &open_flag, ImGuiWindowFlags_NoCollapse)) {
+        const std::string win_title = ps.title + "###nav_picker";
+        if (ImGui::Begin(win_title.c_str(), &open_flag, ImGuiWindowFlags_NoCollapse)) {
             if (s.picker_has_pin) {
                 ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(0.55f, 0.88f, 1.0f, 1.0f));
-                ImGui::Text("◆ 当前自定义导航：%s", s.picker_pin_name.c_str());
+                ImGui::Text("◆ %s %s", ps.active_pin_prefix.c_str(), s.picker_pin_name.c_str());
                 ImGui::PopStyleColor();
                 ImGui::SameLine();
-                if (ImGui::SmallButton("[X] 恢复自动追踪任务")) {
+                if (ImGui::SmallButton(ps.clear_pin_btn.c_str())) {
                     if (pcb.clear) pcb.clear();
                     s.picker_has_pin = false;
                     s.picker_pin_name.clear();
@@ -2081,7 +2086,7 @@ void Overlay::draw(const FrameInfo& f) {
                 ImGui::Separator();
             }
             ImGui::SetNextItemWidth(-1.f);
-            ImGui::InputTextWithHint("##nav_filter", "输入关键词搜索地标 / 传送点 / NPC...", s.picker_filter, sizeof s.picker_filter);
+            ImGui::InputTextWithHint("##nav_filter", ps.search_hint.c_str(), s.picker_filter, sizeof s.picker_filter);
             auto tab_btn = [&](const char* label, int idx) {
                 const bool sel = (s.picker_tab == idx);
                 if (sel) {
@@ -2094,13 +2099,23 @@ void Overlay::draw(const FrameInfo& f) {
                 if (ImGui::Button(label)) s.picker_tab = idx;
                 ImGui::PopStyleColor(2);
             };
-            tab_btn("全部", 0);
+            tab_btn(ps.tab_all.c_str(), 0);
             ImGui::SameLine();
-            tab_btn("地标 / 传送点", 1);
+            tab_btn(ps.tab_landmarks.c_str(), 1);
             ImGui::SameLine();
-            tab_btn("NPC", 2);
+            tab_btn(ps.tab_npcs.c_str(), 2);
             ImGui::SameLine();
-            ImGui::TextDisabled("  [L / R 切换]");
+            tab_btn(ps.tab_chests.c_str(), 3);
+            ImGui::SameLine();
+            ImGui::TextDisabled("%s", ps.tab_switch_hint.c_str());
+
+            bool has_chests = false;
+            for (const auto& it : s.picker_items) {
+                if (it.group == 2) { has_chests = true; break; }
+            }
+            if (s.picker_tab == 3 || has_chests) {
+                ImGui::Checkbox(ps.hide_opened_chests.c_str(), &s.picker_hide_opened);
+            }
             ImGui::Separator();
 
             std::string flt = s.picker_filter;
@@ -2111,6 +2126,8 @@ void Overlay::draw(const FrameInfo& f) {
                 for (const auto& it : s.picker_items) {
                     if (s.picker_tab == 1 && it.group != 0) continue;
                     if (s.picker_tab == 2 && it.group != 1) continue;
+                    if (s.picker_tab == 3 && it.group != 2) continue;
+                    if (it.group == 2 && s.picker_hide_opened && it.status == 2) continue;
                     if (!flt.empty()) {
                         std::string nl = it.name;
                         for (char& ch : nl) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
@@ -2118,12 +2135,20 @@ void Overlay::draw(const FrameInfo& f) {
                     }
                     ++shown;
                     ImGui::PushID(static_cast<int>(it.id & 0x7FFFFFFFu));
-                    const char* badge = (it.group == 0) ? "◆ " : "● ";
-                    const std::string row_label = std::string(badge) + it.name;
+                    const char* badge = (it.group == 0) ? "◆ " : (it.group == 1) ? "● " : "★ ";
+                    std::string row_label = std::string(badge) + it.name;
+                    if (it.group == 2) {
+                        if (it.status == 2) row_label += "  [" + ps.status_opened + "]";
+                        else if (it.status == 3) row_label += "  [" + ps.status_unknown + "]";
+                        else if (it.status == 1 && !s.picker_hide_opened) row_label += "  [" + ps.status_unopened + "]";
+                    }
+                    const bool dimmed = (it.group == 2 && it.status == 2);
+                    if (dimmed) ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(0.65f, 0.72f, 0.78f, 0.58f));
                     if (ImGui::Selectable(row_label.c_str(), false, ImGuiSelectableFlags_SpanAllColumns)) {
                         if (pcb.select) pcb.select(it.id);
                         s.want_picker_close.store(true);
                     }
+                    if (dimmed) ImGui::PopStyleColor();
                     if (!it.detail.empty()) {
                         const float dw = ImGui::CalcTextSize(it.detail.c_str()).x;
                         ImGui::SameLine(std::max(10.f, ImGui::GetContentRegionAvail().x + ImGui::GetCursorPosX() - dw - 8.f));
@@ -2131,11 +2156,11 @@ void Overlay::draw(const FrameInfo& f) {
                     }
                     ImGui::PopID();
                 }
-                if (shown == 0) ImGui::TextDisabled("当前地图没有匹配的地标或 NPC");
+                if (shown == 0) ImGui::TextDisabled("%s", ps.empty_list.c_str());
             }
             ImGui::EndChild();
             ImGui::Separator();
-            ImGui::TextDisabled("[A/Enter] 导航   [L/R] 切换分类   [X] 清除自定义   [B/Esc/ZL+R3] 关闭");
+            ImGui::TextDisabled("%s", ps.footer_hint.c_str());
         }
         ImGui::End();
         ImGui::PopStyleColor(7);
@@ -2234,6 +2259,7 @@ void Overlay::toggle_picker() {
     const bool now_open = !s.picker_open.load(std::memory_order_relaxed);
     s.picker_open.store(now_open, std::memory_order_relaxed);
     if (now_open) {
+        s.picker_needs_refresh.store(true, std::memory_order_relaxed);
         s.picker_last_refresh_s = -1e9;
         s.picker_restore_relative = platform::has_window() && platform::relative_mouse();
         if (s.picker_restore_relative) platform::set_relative_mouse(false);

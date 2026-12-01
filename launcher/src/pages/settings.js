@@ -41,12 +41,22 @@ const SECTIONS = [
   {
     title: 'settings.sec.picture', icon: 'monitor', file: 'game',
     fields: [
-      // [am] resolution is "WxH"; empty means the console's own default for the operation mode (1920x1080 docked,
-      // 1280x720 handheld). Baseline installs default to explicit 1920x1080 docked.
+      // [am] resolution is "WxH"; empty lets the runtime match the active display/window size and aspect (16:9, 16:10, 21:9, 32:9).
+      // Baseline installs default to explicit 1920x1080 docked.
       { id: 'resolution', type: 'select', label: 'settings.resolution.label', sec: 'am', key: 'resolution', def: '1920x1080',
-        options: [['', 'settings.resolution.auto'], ['1280x720', '720p'], ['1920x1080', '1080p'],
-          ['2560x1440', '1440p'], ['3840x2160', '2160p (4K)']],
+        options: [['', 'settings.resolution.auto'], ['1280x720', '720p (16:9)'], ['1920x1080', '1080p (16:9)'],
+          ['2560x1440', '1440p (16:9)'], ['3840x2160', '2160p (4K 16:9)'],
+          ['1920x1200', '1920 x 1200 (16:10)'], ['2560x1600', '2560 x 1600 (16:10)'],
+          ['2560x1080', '2560 x 1080 (21:9)'], ['3440x1440', '3440 x 1440 (21:9)'],
+          ['3840x1600', '3840 x 1600 (24:10)'], ['5120x1440', 'settings.output.uw5120']],
         hint: 'settings.resolution.hint' },
+      { id: 'ultrawide', type: 'select', label: 'settings.ultrawide.label', sec: 'xc2', key: 'ultrawide', def: 'auto',
+        options: [['auto', 'settings.ultrawide.auto'], ['off', 'settings.ultrawide.off']],
+        normalize: (v) => {
+          const s = String(v).trim().toLowerCase();
+          return (s === 'off' || s === '0' || s === 'false') ? 'off' : 'auto';
+        },
+        hint: 'settings.ultrawide.hint' },
       { id: 'operation_mode', type: 'select', label: 'settings.opMode.label', sec: 'am', key: 'operation_mode', def: 'docked',
         options: [['docked', 'settings.opMode.docked'], ['handheld', 'settings.opMode.handheld']],
         hint: 'settings.opMode.hint' },
@@ -140,6 +150,16 @@ const SECTIONS = [
   {
     title: 'settings.sec.enhancements', icon: 'sparkles', file: 'game',
     fields: [
+      { id: 'nav_overlay', type: 'toggle', label: 'settings.navOverlay.label', sec: 'xc2', key: 'nav_overlay', def: '1',
+        hint: 'settings.navOverlay.hint' },
+      { id: 'nav_color', type: 'select', label: 'settings.navColor.label', sec: 'xc2', key: 'nav_color', def: 'aegis',
+        options: [['aegis', 'settings.navColor.aegis'], ['crimson', 'settings.navColor.crimson'], ['auto', 'settings.navColor.auto'], ['cyan', 'settings.navColor.cyan']],
+        normalize: (v) => {
+          const s = String(v).trim().toLowerCase();
+          if (s === 'crimson' || s === 'auto' || s === 'cyan') return s;
+          return 'aegis';
+        },
+        hint: 'settings.navColor.hint' },
       { id: 'voice_subtitles', type: 'toggle', label: 'settings.voiceSubtitles.label', sec: 'xc2', key: 'voice_subtitles', def: '1',
         hint: 'settings.voiceSubtitles.hint' },
       { id: 'voice_density', type: 'select', label: 'settings.voiceDensity.label', sec: 'xc2', key: 'voice_density', def: 'full',

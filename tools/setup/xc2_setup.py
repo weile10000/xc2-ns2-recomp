@@ -9,7 +9,7 @@ Steps, each skipped when its artifact is already there:
     sources  nxrecomp tarball (deps.lock.json) + fetch_third_party.ps1
     runtime  the two cmake configures and builds (BUILD.md 4.1)
     lift     the seven modules to .lib (the repo's tools/build/build.ps1 does the same)
-    link     the boot exe (repo: tools/build/build-boot.ps1)
+    link     the release split (repo: tools/build/build-release.ps1)
     ingest   a .nup, or a folder that already holds the modules
     done     setup_state.tsv, exefs/ and romfs/ under --install
 
@@ -476,9 +476,15 @@ def step_lift(r, repo, install, jobs=0):
     started = r.step("lift")
     exefs_dir = prepare_patched_exefs(r, repo, install)
     lib = repo / "xc2" / "build" / "301" / "lib"
-    if all((lib / (m + ".lib")).is_file() for m in MODULES):
-        return r.end_step("lift", started, True, "the libraries are already there")
-    argv = pwsh(repo / "tools" / "build" / "build.ps1", "-Exefs", exefs_dir, "-Run:$false",
+    # The lift, not the libraries: the link below compiles the lifted C++ itself, so -LiftOnly never produces the .lib
+    # files this used to look for (and looking for them would re-run the lift on every setup).
+    lift = repo / "xc2" / "build" / "301" / "lift"
+    if all((lift / m / ("module_%s.cpp" % m)).is_file() for m in MODULES):
+        return r.end_step("lift", started, True, "the lifted code is already there")
+    # -LiftOnly: the link below builds the release split with Zig, which compiles the lift itself. The clang-cl objects
+    # this script would produce are not used by it (and the stub link at its end fails by design), so the lift is all a
+    # checkout needs from here.
+    argv = pwsh(repo / "tools" / "build" / "build.ps1", "-Exefs", exefs_dir, "-Run:$false", "-LiftOnly",
                 "-Modules", ",".join(MODULES), "-LiftDir", repo / "xc2" / "build" / "301" / "lift",
                 "-ObjDir", repo / "xc2" / "build" / "301" / "obj", "-LibDir", lib)
     if jobs > 0:
@@ -488,28 +494,27 @@ def step_lift(r, repo, install, jobs=0):
         r.log("  jobs: %d" % jobs)
         argv += ["-Jobs", str(jobs)]
     rc = r.run(argv, cwd=repo, on_line=build_progress(r, "lift"))
-    return r.end_step("lift", started, rc == 0, "" if rc == 0 else "build.ps1 failed (its stub link is expected to fail)")
+    return r.end_step("lift", started, rc == 0, "" if rc == 0 else "build.ps1 failed")
 
 
 def step_link(r, repo, install):
+    """Link the release split: xc2_rt.dll plus the Zig-linked xc2_boot.exe.
+
+    The details live in tools/build/build-release.ps1 - the DLL, the Zig link, the linker map, the guest names and the
+    FFmpeg libraries beside the exe - so a checkout install and a package install are the same program. That is the
+    point: the checkout used to link a monolithic exe no player ever ran, and a runtime bug that only existed on one
+    side of that split cost a night (HANDOVER 131, section 539).
+    """
     started = r.step("link")
-    exe = repo / "xc2" / "build" / "301" / "boot" / "xc2_boot.exe"
-    lib = repo / "xc2" / "build" / "301" / "lib"
-    # The exe is the lifted game code linked against the runtime headers, so it is stale as soon as one of those
-    # libraries is newer. Checking only that the file exists kept an old exe across a runtime change, and the mixed
-    # pair showed up as rendering faults that a fresh build fixed (a comment on the 0.2.1 video).
-    newest_lib = max((p.stat().st_mtime for p in lib.glob("*.lib")), default=0.0)
-    if exe.is_file() and exe.stat().st_mtime >= newest_lib:
-        return r.end_step("link", started, True, "the boot exe is already there")
-    patched = install / "build" / "exefs-patched"
-    exefs_dir = patched if (patched / "m3_state.json").is_file() and (patched / "main").is_file() else install / "exefs"
-    rc = r.run(pwsh(repo / "tools" / "build" / "build-boot.ps1", "-Exefs", exefs_dir,
-                    "-OutDir", repo / "xc2" / "build" / "301" / "boot", "-LibDir", repo / "xc2" / "build" / "301" / "lib",
-                    "-MainLib", repo / "xc2" / "build" / "301" / "lib" / "main.lib", "-Defines", "XC2_MODULES_7"), cwd=repo,
-                on_line=build_progress(r, "link"))
+    argv = pwsh(repo / "tools" / "build" / "build-release.ps1", "-SkipHarness", "-SkipPython")
+    rc = r.run(argv, cwd=repo, on_line=build_progress(r, "link"))
     if rc == 0:
         finalize_m3_state(r, install)
-    return r.end_step("link", started, rc == 0, "" if rc == 0 else "build-boot.ps1 failed")
+    # The build script's own error is in setup.log (its output is streamed there, and only ninja progress reaches the
+    # console), so name the two prerequisites a source user is most likely missing instead of one bare word.
+    note = "" if rc == 0 else ("build-release.ps1 failed - it needs zig on PATH or in %XC2_ZIG%, and VCPKG_ROOT "
+                               "with libvpx + libvorbis; the error itself is in setup.log")
+    return r.end_step("link", started, rc == 0, note)
 
 
 # ---- package mode ---------------------------------------------------------------------------------------------
@@ -1461,6 +1466,83 @@ def check_package_manifest(repo, install, cpu_var=None, seed_legacy=False, packa
     }
 
 
+
+# The lift writes the game's dynsym table into each module_<module>.cpp as C++ entries:
+#   { "_ZN5movie12MediaDecoder4StopEv", 0x760001be70ULL, 0 },
+# 0x0 means "imported, defined elsewhere" and is skipped. Same source and same format tools/build/guest-symbols.ps1 reads
+# on a checkout; a package has no PowerShell, so the engine writes the sidecar itself.
+GUEST_ENTRY_RE = re.compile(r'^\s*\{\s*"((?:[^"\\]|\\.)*)",\s*0x([0-9a-fA-F]+)ULL,\s*(\d+)\s*\},?\s*$')
+
+
+def write_guest_names(r, repo, install, lift):
+    """Write <install>/xc2_boot.names: the lift's dynsym tables, one "0x<guest VA> TAB <module> TAB <name>" line per
+    exported symbol, ascending by address (the runtime binary-searches it, runtime/src/diag/symbols.cpp).
+
+    A thread dump then reads "subsdk0!movie::MediaDecoder::Stop" instead of "f_760001be70". These names are the game's
+    own, which is why the file is generated here, from the player's dump, and never shipped in a package.
+    """
+    entries = []
+    seen = set()
+    for m in MODULES:
+        src = lift / m / ("module_%s.cpp" % m)
+        if not src.is_file():
+            continue
+        n = 0
+        with open(src, "r", encoding="utf-8", errors="replace") as fh:
+            for line in fh:
+                mt = GUEST_ENTRY_RE.match(line)
+                if not mt:
+                    continue
+                addr = int(mt.group(2), 16)
+                name = mt.group(1)
+                if addr == 0 or not name:
+                    continue
+                key = (addr, name)
+                if key in seen:
+                    continue
+                seen.add(key)
+                entries.append((addr, m, name))
+                n += 1
+        if n:
+            r.log("  guest names %-8s %d" % (m, n))
+    if not entries:
+        r.log("  guest names: no dynsym entries under %s (a dump will show f_<VA>)" % lift)
+        return 0
+    entries.sort()
+    # Demangle in one batch, exactly as tools/build/guest-symbols.ps1 does on a checkout: llvm-cxxfilt --no-params keeps
+    # "movie::MediaDecoder::Stop" and drops the parameter list, which is what a dump line has room for. Without the tool
+    # the names stay mangled - still searchable, still better than f_<VA>.
+    shown = {}
+    mangled = sorted({name for _, _, name in entries if name.startswith("_Z")})
+    cxxfilt = repo / "tools" / "cxxfilt" / "llvm-cxxfilt.exe"
+    if mangled and cxxfilt.is_file():
+        try:
+            proc = subprocess.run([str(cxxfilt), "--no-params"], input="\n".join(mangled), capture_output=True,
+                                  text=True, timeout=300)
+            lines = proc.stdout.splitlines()
+            if proc.returncode == 0 and len(lines) == len(mangled):
+                shown = dict(zip(mangled, (x.strip() for x in lines)))
+            else:
+                r.log("  guest names: llvm-cxxfilt answered %d lines for %d names; keeping mangled"
+                      % (len(lines), len(mangled)))
+        except (OSError, subprocess.SubprocessError) as e:
+            r.log("  guest names: llvm-cxxfilt failed (%s); keeping mangled" % e)
+    elif mangled:
+        r.log("  guest names: no tools/cxxfilt/llvm-cxxfilt.exe; keeping mangled names")
+    if r.dry:
+        return len(entries)
+    dest = install / "xc2_boot.names"
+    tmp = install / "xc2_boot.names.tmp"
+    with open(tmp, "w", encoding="ascii", errors="replace", newline="\n") as fh:
+        for addr, m, name in entries:
+            text = shown.get(name, name)
+            text = text.replace("\t", " ").replace("\r", " ").replace("\n", " ")
+            fh.write("0x%016x\t%s\t%s\n" % (addr, m, text))
+    os.replace(tmp, dest)
+    r.log("  guest names: %d in %s" % (len(entries), dest.name))
+    return len(entries)
+
+
 def step_lift_package(r, repo, install, py, jobs):
     started = r.step("lift")
     exefs_dir = prepare_patched_exefs(r, repo, install)
@@ -1478,6 +1560,7 @@ def step_lift_package(r, repo, install, py, jobs):
         r.log("  manifest: seeded lift from existing build/lift (legacy install)")
         manifest["lift"] = want_lift
         save_install_manifest(install, manifest, dry=r.dry)
+        write_guest_names(r, repo, install, lift)
         return r.end_step("lift", started, True, "the lifted code is already there")
     if isinstance(prev_lift, dict) and prev_lift != want_lift:
         tool_changed = prev_lift.get("tool") != want_lift.get("tool")
@@ -1542,6 +1625,7 @@ def step_lift_package(r, repo, install, py, jobs):
                 return r.end_step("lift", started, False, "the lifter failed")
     manifest["lift"] = want_lift
     save_install_manifest(install, manifest, dry=r.dry)
+    write_guest_names(r, repo, install, lift)
     return r.end_step("lift", started, True)
 
 
@@ -1553,7 +1637,11 @@ def copy_runtime_dlls(r, runtime_dir, install, prev_dlls=None):
     then says "built without FFmpeg" and decodes films on the CPU.
 
     When `prev_dlls` (previously shipped runtime DLL names from install-manifest.json) is given, any obsolete shipped
-    DLL no longer present in `runtime_dir` is removed beside the exe; player-added DLLs are never touched."""
+    DLL no longer present in `runtime_dir` is removed beside the exe; player-added DLLs are never touched.
+
+    The runtime's linker map travels with it the same way (xc2_rt.map): the crash report's host frames are inside the
+    DLL, and the runtime only reads a map whose "Timestamp is" line is this DLL's, so a map left behind by an older
+    build is refused rather than believed."""
     cur_paths = sorted(Path(runtime_dir).glob("*.dll"))
     cur_lower = {dll.name.lower() for dll in cur_paths}
     n = 0
@@ -1561,6 +1649,10 @@ def copy_runtime_dlls(r, runtime_dir, install, prev_dlls=None):
         if not r.dry:
             shutil.copy2(str(dll), str(Path(install) / dll.name))
         n += 1
+    maps = sorted(Path(runtime_dir).glob("*.map"))
+    for m in maps:
+        if not r.dry:
+            shutil.copy2(str(m), str(Path(install) / m.name))
     removed = []
     if isinstance(prev_dlls, list):
         for old_name in prev_dlls:
@@ -1578,6 +1670,8 @@ def copy_runtime_dlls(r, runtime_dir, install, prev_dlls=None):
         r.log("  runtime DLLs: %d beside the exe (removed obsolete: %s)" % (n, ", ".join(removed)))
     else:
         r.log("  runtime DLLs: %d beside the exe" % n)
+    if maps:
+        r.log("  runtime maps: %s beside the exe" % ", ".join(m.name for m in maps))
     return n
 
 
@@ -2352,7 +2446,8 @@ def prefill_stderr_reason(path):
     return ""
 
 
-def prefill_package(r, repo, install, py, harness, spirv, seconds=40, jobs=0):
+# Give cold driver pipeline builds time to finish before ending discovery.
+def prefill_package(r, repo, install, py, harness, spirv, seconds=120, jobs=0):
     """Run the game headless once and translate whatever the archive scan could not name.
 
     A handful of blocks in 3.0.1 are in no file at all - the game builds them at run time - so scanning the archive
@@ -2380,7 +2475,8 @@ def prefill_package(r, repo, install, py, harness, spirv, seconds=40, jobs=0):
         "NXRT_FS_SAVE_DIR": str(install / "save"),
         # The prefill is a real game run, only without a window: it initialises the audio device too, and the title
         # music then plays out of a "setup" that the player did not start (issue #105). Nothing here listens to it.
-        "NXRT_AUDIO_SINK": "null",
+        # The clock-paced sink is silent but still paces audio callbacks.
+        "NXRT_AUDIO_SINK": "paced",
     }
     log = install / "setup" / "prefill.log"
     errlog = install / "setup" / "prefill.err.txt"
@@ -2457,7 +2553,8 @@ def prefill_package(r, repo, install, py, harness, spirv, seconds=40, jobs=0):
         # switches went unnoticed. The failure is the case the reports called "stuck at the prefill step" - the reason
         # is in the run's own log, and the page used to show only an exit code.
         reason, short, hint = prefill_failure(log)
-        if not reason:
+        # stderr also contains regular warnings while a healthy run is still active.
+        if not reason and not killed and finished != 0:
             reason = prefill_stderr_reason(errlog)
         if reason or hint or (not killed and finished != 0):
             r.log("  prefill: the headless run named no block - the cache stays as the archive left it")

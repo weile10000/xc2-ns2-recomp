@@ -20,7 +20,7 @@ Each one is skipped when its artifact is already there, so a second run is nearl
 | `runtime` | the two cmake configures and their builds | `third_party/fefw-recomp/build/*` |
 | `ingest` | a `.nup`, or a folder that already holds the modules | `<install>/exefs`, `<install>/romfs` |
 | `lift` | `tools/build/build.ps1`, seven modules | `xc2/build/301/lib/*.lib` |
-| `link` | `tools/build/build-boot.ps1` | `xc2/build/301/boot/xc2_boot.exe` |
+| `link` | `tools/build/build-release.ps1` | `xc2/build/release/xc2_boot.exe` (the release split a package ships) |
 | `done` | `setup_state.tsv` and the romfs link | — |
 
 Measured on a bare export with every build artifact removed: **8 min 13 s**, exit 0

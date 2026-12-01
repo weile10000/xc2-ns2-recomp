@@ -110,9 +110,9 @@ The scale is `raw = PFM / 2.78`; a tonemapped PNG is not a number.
 
 | file | what |
 |---|---|
-| `build.ps1` | lift + compile the modules (the lift is the long part) |
-| `build-boot.ps1` | link `xc2_boot.exe` against the lifted libraries |
-| `build-release.ps1` | the release split: `xc2_rt.dll` plus a Zig-linked exe |
+| `build.ps1` | lift the modules (`-LiftOnly` stops before the clang-cl compile the install path does not use) |
+| `build-release.ps1` | the release split the install path links: `xc2_rt.dll` plus a Zig-linked exe |
+| `build-boot.ps1` | the monolithic exe: `build-census.ps1` builds on it, and its map covers lifted code |
 | `build-census.ps1` | the frame-counter census build, in directories of its own |
 | `build-shaders.ps1` | make the shader cache and the preload pack complete (`-Check` reports only) |
 | `patch-shaders.ps1` | check or install the hand-patched modules (`-Check` exits 0 when the cache is consistent) |

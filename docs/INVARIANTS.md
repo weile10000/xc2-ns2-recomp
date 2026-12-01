@@ -37,6 +37,15 @@ the alternative is worse: without them the lifter emits no hook at all, every `h
 `xc2_boot.cpp` silently does nothing, and a fresh clone builds a binary that runs but cannot be diagnosed or
 tuned.
 
+### Where that rule has an edge: the runtime's linker map
+
+`xc2_rt.map` ships in a package even though it is 18 MB of symbol names, because nearly every frame of a freeze
+report is inside `xc2_rt.dll` and the exe is Zig-linked with no map of its own: without it a player's report is a list
+of offsets. It is the symbol table of our own binary, and the line is the one the hook tables use — names and addresses
+of code we ship anyway, no game bytes. Checked before it was added (2026-12-01, handover 134): 125,613 symbol rows,
+1,217 object files and **no path in any of them**, no `f_<VA>` lifted function names, no dump identifiers; the only
+game-related strings are the title strings that are already inside `xc2_rt.dll` itself.
+
 The line is **bytes**. An `entryhook` or `midhook` line is an address and a name — no game bytes. A `patch`
 line carries the instruction word it expects and the one it writes, which is the game's own code, so those
 belong in the untracked `xc2/build/sites-<module>.txt`. The shipped file states this itself

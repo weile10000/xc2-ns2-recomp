@@ -62,7 +62,7 @@ $logs = Resolve-Under (Get-Cfg 'run/logs')
 $gf = if ($Headless) { 'headless' } else { Get-Cfg 'run/gfx' 'window' }
 $fps = if ($Fps -gt 0) { $Fps } else { [int](Get-Cfg 'run/fps' '60') }
 $hz = [int](Get-Cfg 'run/hz' '60')
-if (-not (Test-Path -LiteralPath $exe)) { throw "no exe at $exe (build it first: tools\\build\\build-boot.ps1)" }
+if (-not (Test-Path -LiteralPath $exe)) { throw "no exe at $exe (build it first: tools\build\build-release.ps1; the monolithic diagnostic exe is tools\build\build-boot.ps1)" }
 if (-not (Test-Path -LiteralPath $cwd)) { throw "no working directory at $cwd" }
 foreach ($d in $logs, $missing, $save) { if ($d) { New-Item -ItemType Directory -Force -Path $d | Out-Null } }
 

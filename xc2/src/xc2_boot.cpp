@@ -544,7 +544,10 @@ void LiveInput::live(nxrt::hid::InputSnapshot &out) {
         }
         f12_was_down = f12;
         const bool f3 = down(VK_F3) || tapped(VK_F3);
-        if (f3 && !f3_was_down) xc2::nav::toggle();
+        if (f3 && !f3_was_down) {
+            if (down(VK_SHIFT)) xc2::nav::cycle_color();
+            else                xc2::nav::toggle();
+        }
         f3_was_down = f3;
         static bool f4_was_down = false;
         const bool f4 = down(VK_F4) || tapped(VK_F4);
@@ -1410,11 +1413,17 @@ static void arm_frame_rate(uint64_t main_base) {
     }).detach();
 }
 
+static int32_t g_boot_win_w = 0;
+static int32_t g_boot_win_h = 0;
+
 struct Xc2RenderIntent {
     int64_t mode = 0;
     int64_t rcls = 0;
     int32_t w = 2560;
     int32_t h = 1440;
+    bool ultrawide = false;
+    int32_t uw_base_w = 0;
+    int32_t uw_base_h = 0;
     bool from_quality = false;
     const char* quality_key = "";
 };
@@ -1440,13 +1449,31 @@ static Xc2RenderIntent resolve_xc2_render_intent() {
             }
             return false;
         }();
-        const int64_t explicit_mode = nxrt::config_get_int("xc2", "native_res", 0);
-        const int64_t explicit_rcls = nxrt::config_get_int("xc2", "res_class", 0);
+        int64_t explicit_mode = nxrt::config_get_int("xc2", "native_res", 0);
+        int64_t explicit_rcls = nxrt::config_get_int("xc2", "res_class", 0);
+        const std::string uw_cfg = nxrt::config_get_str("xc2", "ultrawide", "auto");
+        const bool uw_off = (uw_cfg == "off" || uw_cfg == "0" || uw_cfg == "false" || uw_cfg == "OFF" || uw_cfg == "FALSE");
+        if (!uw_off && g_boot_win_w >= 1280 && g_boot_win_h >= 720) {
+            const double asp = static_cast<double>(g_boot_win_w) / static_cast<double>(g_boot_win_h);
+            if (asp > 1.85 || asp < 1.72) {
+                double tw = static_cast<double>(g_boot_win_w);
+                double th = static_cast<double>(g_boot_win_h);
+                if (tw > 3840.0) { th *= 3840.0 / tw; tw = 3840.0; }
+                if (th > 2160.0) { tw *= 2160.0 / th; th = 2160.0; }
+                int32_t uw_w = std::clamp<int32_t>((static_cast<int32_t>(std::llround(tw)) + 8) & ~15, 640, 3840);
+                int32_t uw_h = std::clamp<int32_t>((static_cast<int32_t>(std::llround(th)) + 4) & ~7, 360, 2160);
+                r.ultrawide = true;
+                r.uw_base_w = uw_w;
+                r.uw_base_h = uw_h;
+                if (explicit_mode <= 0) explicit_mode = 2;
+                explicit_rcls = 4;
+            }
+        }
         if (explicit_mode > 0) {
             r.mode = explicit_mode;
             r.rcls = explicit_rcls;
-            const int32_t def_w = have_am_res ? am_w : 2560;
-            const int32_t def_h = have_am_res ? am_h : 1440;
+            const int32_t def_w = r.ultrawide ? r.uw_base_w : (have_am_res ? am_w : 2560);
+            const int32_t def_h = r.ultrawide ? r.uw_base_h : (have_am_res ? am_h : 1440);
             const int64_t cw = nxrt::config_get_int("xc2", "native_w", 0);
             const int64_t ch = nxrt::config_get_int("xc2", "native_h", 0);
             const std::string q_key = nxrt::config_get_str("upscale", "render_quality", "");
@@ -1591,17 +1618,20 @@ static void arm_native_res(uint64_t main_base) {
         int64_t effective_rcls = rcls;
         if (rcls == 1) {
             effective_rcls = 0;
-        } else if (rcls == 3) {
+        } else if (rcls == 3 || rcls == 4) {
             effective_rcls = 2;
+            const uint32_t target_w = (rcls == 4) ? static_cast<uint32_t>(ri.uw_base_w) : 1920u;
+            const uint32_t target_h = (rcls == 4) ? static_cast<uint32_t>(ri.uw_base_h) : 1080u;
             const uint64_t dim_addr = main_base + 0xc346ccULL;
             if (nxrt::mem::is_mapped(dim_addr, 8)) {
                 uint32_t cur[2] = {};
                 std::memcpy(cur, reinterpret_cast<const void*>(dim_addr), 8);
                 if (cur[0] == 2560 && cur[1] == 1440) {
                     nxrt::mem::protect(dim_addr, 8, nxrt::mem::Prot::RW);
-                    const uint32_t target_1080[2] = {1920, 1080};
-                    std::memcpy(reinterpret_cast<void*>(dim_addr), target_1080, 8);
-                    NXLOG_I("xc2", "native_res: patched docked mode 5 base dimensions 2560x1440 -> 1920x1080");
+                    const uint32_t target_dims[2] = {target_w, target_h};
+                    std::memcpy(reinterpret_cast<void*>(dim_addr), target_dims, 8);
+                    NXLOG_I("xc2", "native_res: %spatched docked mode 5 base dimensions 2560x1440 -> %ux%u",
+                            (rcls == 4) ? "ultrawide " : "", target_w, target_h);
                 }
             }
         }
@@ -1797,6 +1827,31 @@ static void arm_native_res(uint64_t main_base) {
                 static_cast<long long>(mode), ri.quality_key, g_nat_w, g_nat_h, static_cast<long long>(rcls));
     } else {
         NXLOG_I("xc2", "native_res: armed mode %lld (target %dx%d)", static_cast<long long>(mode), g_nat_w, g_nat_h);
+    }
+    if (ri.ultrawide) {
+        static float g_uw_aspect = 16.0f / 9.0f;
+        g_uw_aspect = static_cast<float>(ri.uw_base_w) / static_cast<float>(ri.uw_base_h);
+        nxrt::hook_add_entry(main_base + 0xbbb0c0, [](::Ctx* c, uint64_t, void*) -> int {
+            static std::atomic<bool> logged{false};
+            const uint64_t cam = c->x[0];
+            if (cam) {
+                for (const uint64_t off : {0x80ULL, 0x78ULL}) {
+                    if (!nxrt::mem::is_mapped(cam + off, 8)) continue;
+                    uint64_t info = 0;
+                    std::memcpy(&info, reinterpret_cast<const void*>(cam + off), 8);
+                    if (!info || !nxrt::mem::is_mapped(info + 0x200, 4)) continue;
+                    float asp = 0.0f;
+                    std::memcpy(&asp, reinterpret_cast<const void*>(info + 0x200), 4);
+                    if (asp >= 1.70f && asp <= 1.85f) {
+                        std::memcpy(reinterpret_cast<void*>(info + 0x200), &g_uw_aspect, 4);
+                        if (!logged.exchange(true, std::memory_order_relaxed)) {
+                            NXLOG_I("xc2", "ultrawide: patched ScnObjCam aspect %.4f -> %.4f", asp, g_uw_aspect);
+                        }
+                    }
+                }
+            }
+            return 0;
+        });
     }
 }
 
@@ -2088,6 +2143,22 @@ static void arm_period_probe(uint64_t main_base) {
             last = c;
         }
     }).detach();
+}
+
+// [xc2] frame_boundary = 1 (default true): drive play-mode frame pacing and low-latency markers
+// from retail 3.0.1 ml::DevGraphNx::renderSyncSys (main+0xb8eaa0; 60 Hz, 1:1 with present).
+static void arm_frame_boundary(uint64_t main_base) {
+    if (!nxrt::config_get_bool("xc2", "frame_boundary", true)) return;
+    static std::atomic<bool> first{false};
+    const uint32_t h = nxrt::hook_add_entry(main_base + 0xb8eaa0, [](Ctx *c, uint64_t, void *) -> int {
+        if (!first.exchange(true, std::memory_order_relaxed)) {
+            NXLOG_I("xc2", "frame_boundary: first boundary tick at main+0xb8eaa0 (lr=0x%llx)",
+                    static_cast<unsigned long long>(c->x[30]));
+        }
+        nxrt::play::frame_boundary_tick();
+        return 0;
+    });
+    NXLOG_I("xc2", "frame_boundary = 1: armed at main+0xb8eaa0 (hook %u)", h);
 }
 
 // ---- graphics object scan (diagnostic, HANDOVER 57) ---------------------------------------------------------------------------
@@ -3130,6 +3201,8 @@ int main(int argc, char **argv) {
         }
         wd.width = win_w;
         wd.height = win_h;
+        g_boot_win_w = win_w;
+        g_boot_win_h = win_h;
         NXLOG_I("boot", "window %dx%d (%s, %s)", win_w, win_h, play_disp.window_mode.c_str(), size_src);
         if (!nxrt::platform::create_window(wd)) die("cannot create the window");
         // Paint the window background black immediately and apply a custom local .ico (if present) for the
@@ -3180,6 +3253,13 @@ int main(int argc, char **argv) {
                 ::FillRect(hdc, &rc, static_cast<HBRUSH>(::GetStockObject(BLACK_BRUSH)));
                 ::ReleaseDC(hwnd, hdc);
             }
+        }
+    } else {
+        const int hw = static_cast<int>(nxrt::config_get_int("gfx", "window_width", 0));
+        const int hh = static_cast<int>(nxrt::config_get_int("gfx", "window_height", 0));
+        if (hw >= 1280 && hh >= 720) {
+            g_boot_win_w = hw;
+            g_boot_win_h = hh;
         }
     }
     {
@@ -3238,6 +3318,7 @@ int main(int argc, char **argv) {
         po.renderer = gfx_renderer.get();
         po.window = !headless;
         po.overlay = !headless;
+        po.external_frame_boundary = nxrt::config_get_bool("xc2", "frame_boundary", true);
         nxrt::play::start(po);
         if (!headless) {
             xc2::nav::init(kMainBase);
@@ -3429,6 +3510,7 @@ int main(int argc, char **argv) {
     }
     arm_delta_scan(main_base);
     arm_period_probe(main_base);
+    arm_frame_boundary(main_base);
     arm_obj_scan(main_base);
     arm_ns1_probe(main_base);
     arm_ns2_mem_probe(main_base);

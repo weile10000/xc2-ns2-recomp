@@ -27,6 +27,7 @@
 #include "extras/framegen.h"
 #include "extras/hdr_nvn.h"
 #include "nvn_framegen.h"
+#include "nvn_hudless.h"
 #include "extras/taau.h"
 #include "extras/temporal.h"
 #include "nvn_format.h"
@@ -838,6 +839,7 @@ void dlss_replay(gpu::Frame& f, Obj* o) {
             g_in_use.store(static_cast<int>(u), std::memory_order_relaxed);
             maybe_dump(f, n, *e, c, rm, n.sdk[3].img, out, ro);
             feed_framegen(f, n, prep, in_img, tf.jitter, sdk_reset, tf.depth_inverted, true);
+            gpu::hudless_note_scene_drawn();
             return;
         }
         static bool told = false;
@@ -885,6 +887,7 @@ void dlss_replay(gpu::Frame& f, Obj* o) {
     gpu::counters().dispatches.fetch_add(1, std::memory_order_relaxed);
     maybe_dump(f, n, *e, c, rm, dst.img, out, ro);
     feed_framegen(f, n, prep, in_img, tf.jitter, reset, tf.depth_inverted, false);
+    gpu::hudless_note_scene_drawn();
     if (n.evals % 1800 == 0)
         NXLOG_I(kTag, "network %u: %llu evaluations, %llu history resets, %s %ux%u -> %ux%u", net.id, static_cast<unsigned long long>(n.evals),
                 static_cast<unsigned long long>(n.resets), upscaler_name(active), in_img.width, in_img.height, out_img.width, out_img.height);

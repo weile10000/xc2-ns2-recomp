@@ -3,7 +3,7 @@
 # "subsdk0 movie::MediaDecoder::Stop" instead of "f_760001be70".
 #
 #   tools\build\build.ps1     writes <LibDir>\guest-symbols.names from <LiftDir>
-#   tools\build\build-boot.ps1 copies it next to the exe as xc2_boot.names
+#   tools\build\build-release.ps1 copies it next to the exe as xc2_boot.names (build-boot.ps1 does the same)
 #   runtime\src\diag\symbols.cpp reads it: the linker map already carries one entry per lifted function, named
 #   f_<guest VA>; the sidecar gives that same address a real name, so host frames and guest chains both get one.
 #
