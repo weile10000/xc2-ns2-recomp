@@ -291,7 +291,7 @@ export const zh = {
     'settings.navOverlay.hint': '启用 3D 任务信标、地面导航线与目标选择器（游戏内按 F3 切换显示模式，按 F4 选择目标）。',
     'settings.navColor.label': '导航光带配色',
     'settings.navColor.hint': '选择 3D 悬浮导航光带的配色方案（游戏内按 Shift+F3 实时切换）。',
-    'settings.navColor.aegis': '圣杯共鸣 · 焰→光→灵魂（默认）',
+    'settings.navColor.aegis': '异度2 · 圣杯共鸣（默认）',
     'settings.navColor.crimson': '异度3绯红（Crimson）',
     'settings.navColor.auto': '按目标类型自动配色（Auto）',
     'settings.navColor.cyan': '天之圣杯苍蓝（Cyan）',

@@ -3,6 +3,8 @@
 // for a title with game::Info::movie_video_decoder. [media] movies = host (default) | skip (every movie fails to open, core/switch2.cpp).
 #pragma once
 
+#include <cstdint>
+
 struct Ctx;
 
 namespace nxrt::media {
@@ -14,6 +16,13 @@ bool install_movie_decoder_hle();
 // Registers the host AudioDecoder (Vorbis) as well. The player decodes a movie's sound through that object and waits for its frames,
 // so without it the picture stops as soon as the movie's audio starts. Called from install_movie_decoder_hle().
 bool install_audio_decoder_hle();
+
+// Test seams for the burst-delivery shape behind handover 80 §368 (runtime/tests/test_media_vcodec.cpp). A burst puts two frames
+// into `ready` with one AutoClear signal, and the client wakes once per AcquireAudioFrame: unless the acquire re-signals while
+// `ready` still holds a frame, the one carrying the end flag is stranded and the film waits out its 35 s timeout.
+// Not used by the runtime.
+void adec_test_seed_ready(uint64_t guest_decoder, int frames);
+bool adec_test_take_output_signal(uint64_t guest_decoder);
 
 // Hooks the SDK's own movie::Decoder inside subsdk0 (by address) so the library's VideoDecoder/AudioDecoder can run unchanged: the
 // layer the player's contract is written against. [media] video_decoder = library installs it and leaves VideoDecoder to the game.

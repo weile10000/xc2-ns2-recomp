@@ -1567,13 +1567,11 @@ void release_output(::Ctx* c) {   // (dec, index, pre-fence)
     if (auto d = dec_of(A(0))) {
         size_t n_pend = 0, n_fifo = 0;
         uint64_t gen = 0;
-        bool had_eos = false;   // the client is giving back the end-of-stream output without acting on it
         {
             std::lock_guard<std::mutex> lk(d->mu);
             const uint32_t i = static_cast<uint32_t>(A(1));
             if (i < d->slot.size() && d->slot[i].reg) {
                 Decoder::Slot& s = d->slot[i];
-                had_eos = s.eos;
                 s.gen++;                 // the next picture written here signals this generation
                 s.filled = false;
                 if (d->pend.size() < 32) d->pend.push_back(i);
@@ -1591,25 +1589,6 @@ void release_output(::Ctx* c) {   // (dec, index, pre-fence)
             if (k < 32)
                 NXLOG_I("vcodec", "release #%u: decoder %u index %u gen %llu -> pend %zu fifo %zu", k, d->id,
                         static_cast<uint32_t>(A(1)), static_cast<unsigned long long>(gen), n_pend, n_fifo);
-        }
-        // If this is the end-of-stream output coming back, the client did not treat it as the end: say so with its caller, and
-        // write down where the player's threads are. Without the stack this reads as "the film ended and the player ignored
-        // it", which says nothing about what the player is waiting for (measured on a 4060 Laptop, 2026-11-22: the second
-        // film's end was delivered and released, then the player sent message 1 nine times and stopped).
-        if (had_eos) {
-            static std::atomic<uint32_t> n_unhandled{0};
-            NXLOG_W("vcodec", "decoder %u: the client released the end-of-stream buffer %u without acting on it, lr 0x%llx", d->id,
-                    static_cast<uint32_t>(A(1)), (unsigned long long)c->x[30]);
-            if (n_unhandled.fetch_add(1, std::memory_order_relaxed) < 4) {
-                media_dump_state("eos-unhandled");
-                const std::string dump = nxrt::diag_thread_dump();
-                std::ofstream f("eos_unhandled.txt", std::ios::binary | std::ios::trunc);
-                if (f) {
-                    f << "end of stream released unhandled by decoder " << d->id << ", lr 0x" << std::hex
-                      << static_cast<unsigned long long>(c->x[30]) << std::dec << "\n" << dump;
-                }
-                NXLOG_W("vcodec", "eos_unhandled.txt written (%zu bytes)", dump.size());
-            }
         }
     }
     RET(0);

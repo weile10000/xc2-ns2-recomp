@@ -26,7 +26,7 @@
 #define MINIZ_NO_ARCHIVE_WRITING_APIS
 #define MINIZ_NO_ZLIB_COMPATIBLE_NAMES
 #define MINIZ_NO_DEFLATE_APIS
-#include "../../third_party/nxrecomp/tools/setup/third_party/miniz/miniz.c"
+#include "../../third_party/miniz/miniz.c"
 
 namespace xc2::nav {
 namespace {

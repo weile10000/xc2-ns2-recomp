@@ -1,6 +1,6 @@
 [package]
 name = "xc2-launcher"
-version = "0.3.3"
+version = "0.3.4"
 description = "Launcher for the Xenoblade Chronicles 2 NS2 static recompilation: set up from your own dump, build, configure and play"
 edition = "2021"
 authors = ["Goldoire"]

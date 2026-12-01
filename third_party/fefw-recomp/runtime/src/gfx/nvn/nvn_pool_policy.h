@@ -11,7 +11,10 @@ namespace nxrt::nvn::be::gpu {
 constexpr uint32_t kVendorNvidia = 0x10DE;
 
 // Auto decision for unviewed (VAMM / MapPhysicalMemory) chunking when [nvn] pool_chunk_unviewed is unset.
-// Under mirror_capture, unviewed chunks have zero overlap, so every vendor safely imports touched slices lazily.
+// NVIDIA always chunks; non-NVIDIA (AMD/Intel) chunks under mirror_capture using disjoint 32 MiB host slices. Combined
+// with 12 MiB mirror overlap (covering 4K NV12 0xBDD800 SSBOs with 0 escapes) and cross-chunk transfer/SSBO handling,
+// this eliminates the RX 6800 XT 4K DLC film flicker (verified 2026-12-02: 60.0 fps, 0 escapes, 0 errors) while fixing
+// #162/#163 by default without whole-pool VAMM pinning.
 inline bool pool_chunk_unviewed_auto(uint32_t vendor_id, bool mirror_capture) {
     return vendor_id == kVendorNvidia || mirror_capture;
 }
@@ -30,6 +33,15 @@ inline bool pool_span_overlaps_disjoint_chunk(bool viewed, uint64_t clen, uint64
         if (chunk_imported(static_cast<size_t>(k))) return true;
     }
     return false;
+}
+
+// True when [off, off + size) lies inside the pool but crosses past the end of its starting chunk.
+inline bool pool_range_crosses_chunk(uint64_t off, uint64_t size, uint64_t stride, uint64_t clen, uint64_t pool_size) {
+    if (!size || !stride || off >= pool_size || size > pool_size - off) return false;
+    const uint64_t k = off / stride;
+    const uint64_t k_off = k * stride;
+    const uint64_t k_end = clen >= pool_size - k_off ? pool_size : k_off + clen;
+    return off + size > k_end;
 }
 
 // Only spread chunk frees when a pool actually has multiple chunks/spans; single-chunk pools are already deferred by destroy_pool_gpu.

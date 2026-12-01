@@ -100,11 +100,12 @@ void free_page_aligned(void* p) {
 
 }  // namespace
 
-NXTEST(chunk_unviewed_auto_enables_amd_under_mirror_capture) {
+NXTEST(chunk_unviewed_auto_enables_for_nvidia_and_mirror_capture) {
     // NVIDIA always allows unviewed chunking (even without mirror_capture).
     CHECK(gpu::pool_chunk_unviewed_auto(0x10DE, false));
     CHECK(gpu::pool_chunk_unviewed_auto(0x10DE, true));
-    // Non-NVIDIA (AMD 0x1002, Intel 0x8086) chunk unviewed VAMM pools when mirror_capture keeps slices disjoint.
+    // Non-NVIDIA (AMD 0x1002, Intel 0x8086) enables disjoint unviewed chunking when mirror_capture is active,
+    // staying whole-pool when mirror_capture is off.
     CHECK(!gpu::pool_chunk_unviewed_auto(0x1002, false));
     CHECK(gpu::pool_chunk_unviewed_auto(0x1002, true));
     CHECK(!gpu::pool_chunk_unviewed_auto(0x8086, false));
@@ -137,6 +138,31 @@ NXTEST(destroy_spread_skips_single_chunk_pool) {
     CHECK(gpu::pool_destroy_should_spread(false, true, 1, 1));
     CHECK(!gpu::pool_destroy_should_spread(true, true, 4, 2));
     CHECK(!gpu::pool_destroy_should_spread(false, false, 4, 2));
+}
+
+NXTEST(range_crosses_chunk_detects_disjoint_and_film_boundaries) {
+    const uint64_t stride = 32 * MiB;
+    const uint64_t overlap = 8 * MiB;
+    const uint64_t pool_size = 1024 * MiB;
+
+    // Wholly inside chunk 0 or fitting inside the 8 MiB overlap tail when chunks overlap.
+    CHECK(!gpu::pool_range_crosses_chunk(0, 16 * MiB, stride, stride, pool_size));
+    CHECK(!gpu::pool_range_crosses_chunk(stride - 4096, 4096, stride, stride, pool_size));
+    CHECK(!gpu::pool_range_crosses_chunk(stride - 4 * MiB, 8 * MiB, stride, stride + overlap, pool_size));
+    // Longer than the 8 MiB overlap crosses even with overlapping chunks.
+    CHECK(gpu::pool_range_crosses_chunk(stride - 4 * MiB, 16 * MiB, stride, stride + overlap, pool_size));
+
+    // Disjoint chunks (clen == stride): crossing the 32 MiB boundary is detected, including XC2's 3840x2160
+    // RGBA8 film texture storage at offset 0x0AB5A000 (+0x01FE0000 -> 0x0CB3A000 across 0x0C000000).
+    CHECK(gpu::pool_range_crosses_chunk(stride - 4096, 8192, stride, stride, pool_size));
+    CHECK(gpu::pool_range_crosses_chunk(0x0AB5A000ull, 0x01FE0000ull, stride, stride, pool_size));
+    CHECK(!gpu::pool_range_crosses_chunk(0x0A000000ull, 0x01FE0000ull, stride, stride, pool_size));
+
+    // Zero size, zero stride, or out-of-bounds ranges return false (handled as unresolved elsewhere).
+    CHECK(!gpu::pool_range_crosses_chunk(0, 0, stride, stride, pool_size));
+    CHECK(!gpu::pool_range_crosses_chunk(0, 4096, 0, 0, pool_size));
+    CHECK(!gpu::pool_range_crosses_chunk(pool_size, 4096, stride, stride, pool_size));
+    CHECK(!gpu::pool_range_crosses_chunk(pool_size - 4096, 8192, stride, stride, pool_size));
 }
 
 NXTEST(flush_deferred_destroys_drains_chained_closures_and_is_noop_off_render_thread) {

@@ -37,7 +37,7 @@ set(NXRT_BUILD_GFX ON CACHE BOOL "" FORCE)
 set(NXRT_BUILD_GAMES ON CACHE BOOL "" FORCE)
 set(NXRT_GAMES "xc2ns2" CACHE STRING "" FORCE)
 set(NXRT_TEST_GAME "xc2ns2" CACHE STRING "" FORCE)
-set(NXRT_RECOMP_INCLUDE "${XC2_ROOT}/third_party/nxrecomp/recomp/include" CACHE PATH "")
+set(NXRT_RECOMP_INCLUDE "${FEFW}/recomp/include" CACHE PATH "")
 
 # libvorbis (BSD-3): the movie player's sound (movie::AudioDecoder). The detection lives in the runtime's own
 # runtime/cmake/media_deps.cmake and nowhere else, so every tree that builds the runtime - this release project and the
@@ -75,7 +75,7 @@ add_library(xc2_rt SHARED
     "${XC2_ROOT}/xc2/src/voice/xc2_voice_overlay.cpp"
     src/xc2_rt.def)
 target_include_directories(xc2_rt PRIVATE
-    "${XC2_ROOT}/third_party/nxrecomp/recomp/include"
+    "${NXRT_RECOMP_INCLUDE}"
     "${FEFW}/runtime/include"
     "${FEFW}/runtime/games"
     # play_types.h (the binding engine's vocabulary) lives beside the play sources, not in include/: xc2_boot.cpp

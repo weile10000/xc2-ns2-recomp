@@ -3079,6 +3079,35 @@ VkDescriptorSet build_set(const ProgLayout& pl, uint32_t set, PushSet0* out_push
                             ro_logged = true;
                             NXLOG_I("nvn", "gfx_ssbo_readonly: first read-only storage buffer bind (binding %u, stage %d)", b.binding, int(d.nvn_stage));
                         }
+                        if (!br.ok && read_only_gfx && bind.size > 0 && br.buffer && br.buffer != dummy_buffer()) {
+                            // Cross-chunk read-only graphics SSBO fallback: assemble into a temporary GPU buffer in the prologue
+                            // so disjoint chunks never silently truncate a read-only SSBO binding.
+                            gfx::Buffer tmp;
+                            if (device().create_buffer(bind.size, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+                                                       gfx::MemoryUse::GpuOnly, &tmp, "nvn cross-chunk ro ssbo") == VK_SUCCESS) {
+                                VkCommandBuffer pc = F->prologue();
+                                const VkBuffer dummy = dummy_buffer();
+                                uint64_t done = 0;
+                                if (pc) {
+                                    while (done < bind.size) {
+                                        const uint64_t rem = bind.size - done;
+                                        const BufRef ss = (done == 0) ? br : resolve_buffer(bind.addr + done, rem);
+                                        const uint64_t take = std::min<uint64_t>(rem, ss.avail);
+                                        if (!ss.buffer || ss.buffer == dummy || !take) break;
+                                        const VkBufferCopy cp{ss.offset, done, take};
+                                        vkCmdCopyBuffer(pc, ss.buffer, tmp.buffer, 1, &cp);
+                                        done += take;
+                                    }
+                                }
+                                if (done == bind.size) {
+                                    memory_barrier(pc);
+                                    bi = {tmp.buffer, 0, bind.size};
+                                    F->defer([tmp]() mutable { device().destroy_buffer(tmp); });
+                                } else {
+                                    device().destroy_buffer(tmp);
+                                }
+                            }
+                        }
                         if (br.ok && !read_only_gfx) gpu_wrote(bind.addr, bi.range, kWriteStorage);      // a storage buffer may be written by the shader
                     }
                     break;
@@ -6675,6 +6704,40 @@ void do_copy_buffer_texture(const P_CopyBufTex& p, bool to_texture) {
     if (!to_texture) compute_out_guard(p.address, buf_bytes, kOutBufferWrite);     // written: held results there go back first
     BufRef br = to_texture ? held_or_pool(p.address, buf_bytes, kOutBufferRead, true) : resolve_buffer(p.address, buf_bytes);
     c.bufferOffset = br.offset;
+    gfx::Buffer tmp;
+    if (!br.ok) {
+        const VkBuffer dummy = dummy_buffer();
+        if (!br.buffer || br.buffer == dummy || !buf_bytes) {
+            log_once("copy-buf-tex-unmapped", "CopyBufferToTexture/CopyTextureToBuffer skipped: buffer is not in an importable pool");
+            return;
+        }
+        if (device().create_buffer(buf_bytes, VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+                                   gfx::MemoryUse::GpuOnly, &tmp, "nvn cross-chunk tex copy") != VK_SUCCESS) {
+            NXLOG_W(kTag, "cross-chunk texture copy buffer (%llu bytes) allocation failed", static_cast<unsigned long long>(buf_bytes));
+            return;
+        }
+        if (to_texture) {
+            uint64_t done = 0;
+            while (done < buf_bytes) {
+                const uint64_t rem = buf_bytes - done;
+                const BufRef ss = (done == 0) ? br : held_or_pool(p.address + done, rem, kOutBufferRead, true);
+                const uint64_t take = std::min<uint64_t>(rem, ss.avail);
+                if (!ss.buffer || ss.buffer == dummy || !take) break;
+                const VkBufferCopy cp{ss.offset, done, take};
+                vkCmdCopyBuffer(F->cb, ss.buffer, tmp.buffer, 1, &cp);
+                done += take;
+            }
+            if (done < buf_bytes) {
+                device().destroy_buffer(tmp);
+                NXLOG_W(kTag, "cross-chunk CopyBufferToTexture aborted: resolved %llu of %llu bytes",
+                        static_cast<unsigned long long>(done), static_cast<unsigned long long>(buf_bytes));
+                return;
+            }
+            memory_barrier(F->cb);
+        }
+        br.buffer = tmp.buffer;
+        c.bufferOffset = 0;
+    }
     if (to_texture) {
         tex_ensure_current(t, *F);
         tex_transition(t, *F, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
@@ -6686,8 +6749,25 @@ void do_copy_buffer_texture(const P_CopyBufTex& p, bool to_texture) {
         tex_ensure_current(t, *F);
         tex_transition(t, *F, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
         vkCmdCopyImageToBuffer(F->cb, tex_image(t), VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, br.buffer, 1, &c);
-        gpu_wrote(p.address, stride * ((rh + bh - 1) / bh) * rd, kWriteImageCopy);
+        if (tmp.buffer) {
+            memory_barrier(F->cb);
+            const VkBuffer dummy = dummy_buffer();
+            uint64_t done = 0;
+            while (done < buf_bytes) {
+                const uint64_t rem = buf_bytes - done;
+                const BufRef dd = resolve_buffer(p.address + done, rem);
+                const uint64_t take = std::min<uint64_t>(rem, dd.avail);
+                if (!dd.buffer || dd.buffer == dummy || !take) break;
+                const VkBufferCopy cp{done, dd.offset, take};
+                vkCmdCopyBuffer(F->cb, tmp.buffer, dd.buffer, 1, &cp);
+                done += take;
+            }
+            if (done) gpu_wrote(p.address, done, kWriteImageCopy);
+        } else {
+            gpu_wrote(p.address, buf_bytes, kWriteImageCopy);
+        }
     }
+    if (tmp.buffer) F->defer([tmp]() mutable { device().destroy_buffer(tmp); });
     memory_barrier(F->cb);
     counters().copies.fetch_add(1, std::memory_order_relaxed);
     gstamp(to_texture ? "copy buffer->texture" : "copy texture->buffer");
@@ -6808,10 +6888,27 @@ void do_write_memory(uint64_t gpu_addr, const void* data, uint32_t size) {
     }
     tsr_cache_clear();
     BufRef b = resolve_buffer(gpu_addr, size);
-    if (!b.ok) return;
-    gpu_wrote(gpu_addr, size, kWriteUpdate);
-    vkCmdUpdateBuffer(F->cb, b.buffer, b.offset, size, data);
-    mirror_capture_update(F->cb, gpu_addr, data, size);   // [nvn] mirror_capture: the same bytes into the copy
+    if (b.ok) {
+        gpu_wrote(gpu_addr, size, kWriteUpdate);
+        vkCmdUpdateBuffer(F->cb, b.buffer, b.offset, size, data);
+        mirror_capture_update(F->cb, gpu_addr, data, size);   // [nvn] mirror_capture: the same bytes into the copy
+    } else {
+        const VkBuffer dummy = dummy_buffer();
+        if (!b.buffer || b.buffer == dummy) return;
+        uint32_t done = 0;
+        const auto* bytes = static_cast<const uint8_t*>(data);
+        while (done < size) {
+            const uint32_t rem = size - done;
+            const BufRef s = (done == 0) ? b : resolve_buffer(gpu_addr + done, rem);
+            const uint32_t take = static_cast<uint32_t>(std::min<uint64_t>(rem, s.avail)) & ~3u;
+            if (!s.buffer || s.buffer == dummy || !take) break;
+            vkCmdUpdateBuffer(F->cb, s.buffer, s.offset, take, bytes + done);
+            done += take;
+        }
+        if (!done) return;
+        gpu_wrote(gpu_addr, done, kWriteUpdate);
+        mirror_capture_update(F->cb, gpu_addr, data, done);
+    }
     for (uint16_t& m : g_ubo_dirty_mask) m = 0xFFFF;
     if (!mirror_capture_on()) g_dirty |= kDescUbo;
     g_pending_write_mem = true;
@@ -7406,12 +7503,32 @@ void run_list(const CmdList& list, int depth) {
                 end_pass();
                 tsr_cache_clear();
                 BufRef b = resolve_buffer(p.address, p.size);
-                if (b.ok) vkCmdFillBuffer(F->cb, b.buffer, b.offset, p.size & ~3ull, p.value);
-                if (b.ok) gpu_wrote(p.address, p.size, kWriteFill);
+                const uint64_t total = p.size & ~3ull;
+                uint64_t done = 0;
+                if (b.ok) {
+                    if (total) {
+                        vkCmdFillBuffer(F->cb, b.buffer, b.offset, total, p.value);
+                        gpu_wrote(p.address, p.size, kWriteFill);
+                    }
+                    done = total;
+                } else {
+                    const VkBuffer dummy = dummy_buffer();
+                    if (b.buffer && b.buffer != dummy) {
+                        while (done < total) {
+                            const uint64_t rem = total - done;
+                            const BufRef s = (done == 0) ? b : resolve_buffer(p.address + done, rem);
+                            const uint64_t take = std::min<uint64_t>(rem, s.avail) & ~3ull;
+                            if (!s.buffer || s.buffer == dummy || !take) break;
+                            vkCmdFillBuffer(F->cb, s.buffer, s.offset, take, p.value);
+                            done += take;
+                        }
+                        if (done) gpu_wrote(p.address, done, kWriteFill);
+                    }
+                }
                 // [nvn] trace: where a fill / copy lands. The light list's vertex shader multiplies its cube by the block bound
                 // at slot 4 (HANDOVER 42.15); if the game updates that block on the GPU, this is the line that says so.
                 if (g_trace) TRACE("fill buffer %llx size %llu value %x%s", static_cast<unsigned long long>(p.address),
-                                   static_cast<unsigned long long>(p.size), p.value, b.ok ? "" : " (not resolvable)");
+                                   static_cast<unsigned long long>(p.size), p.value, (b.ok || done == total) ? "" : " (not resolvable)");
                 memory_barrier(F->cb);
                 counters().clears.fetch_add(1);
                 gstamp("fill buffer");
@@ -7422,14 +7539,31 @@ void run_list(const CmdList& list, int depth) {
                 end_pass();
                 tsr_cache_clear();
                 BufRef s = held_or_pool(p.src, p.size, kOutBufferRead, true), d = resolve_buffer(p.dst, p.size);
+                uint64_t done = 0;
                 if (s.ok && d.ok) {
                     VkBufferCopy c = {s.offset, d.offset, p.size};
                     vkCmdCopyBuffer(F->cb, s.buffer, d.buffer, 1, &c);
                     gpu_wrote(p.dst, p.size, kWriteCopy);
+                    done = p.size;
+                } else if (p.size) {
+                    const VkBuffer dummy = dummy_buffer();
+                    if (s.buffer && s.buffer != dummy && d.buffer && d.buffer != dummy) {
+                        while (done < p.size) {
+                            const uint64_t rem = p.size - done;
+                            const BufRef ss = (done == 0) ? s : held_or_pool(p.src + done, rem, kOutBufferRead, true);
+                            const BufRef dd = (done == 0) ? d : resolve_buffer(p.dst + done, rem);
+                            const uint64_t take = std::min<uint64_t>({rem, ss.avail, dd.avail});
+                            if (!ss.buffer || ss.buffer == dummy || !dd.buffer || dd.buffer == dummy || !take) break;
+                            const VkBufferCopy c{ss.offset, dd.offset, take};
+                            vkCmdCopyBuffer(F->cb, ss.buffer, dd.buffer, 1, &c);
+                            done += take;
+                        }
+                        if (done) gpu_wrote(p.dst, done, kWriteCopy);
+                    }
                 }
                 if (g_trace) TRACE("copy buffer %llx -> %llx size %llu%s", static_cast<unsigned long long>(p.src),
                                    static_cast<unsigned long long>(p.dst), static_cast<unsigned long long>(p.size),
-                                   s.ok && d.ok ? "" : " (not resolvable)");
+                                   ((s.ok && d.ok) || done == p.size) ? "" : " (not resolvable)");
                 memory_barrier(F->cb);
                 counters().copies.fetch_add(1);
                 gstamp("copy buffer");

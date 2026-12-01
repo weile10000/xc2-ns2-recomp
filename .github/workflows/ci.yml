@@ -3,6 +3,7 @@ name: repository checks
 on:
   push:
   pull_request:
+  workflow_dispatch:
 
 jobs:
   tree-hygiene:
@@ -98,3 +99,126 @@ jobs:
             echo "game files under xc2/game:"; echo "$bad"; exit 1
           fi
           echo "ok: no game files"
+
+  # Compiles the C++ runtime, pure-CPU nxrt_tests, and xc2_rt.dll with no game data: tree-hygiene cannot tell whether
+  # a commit or PR breaks C++ compilation or runtime unit tests. Not a required check so a failure never blocks merges
+  # while still catching regressions early. Reverts cleanly by removing this job.
+  cpp-build:
+    if: github.event_name == 'workflow_dispatch' || github.event_name == 'pull_request' || github.ref == 'refs/heads/main'
+    runs-on: windows-2022
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 2
+          submodules: recursive
+
+      - name: Detect C++ or CMake changes
+        id: changes
+        shell: pwsh
+        run: |
+          if ('${{ github.event_name }}' -eq 'workflow_dispatch') {
+            "run=true" >> $env:GITHUB_OUTPUT
+            exit 0
+          }
+          $changed = $null
+          if ('${{ github.event_name }}' -eq 'pull_request') {
+            $changed = git diff --name-only HEAD^1 HEAD 2>$null
+          } else {
+            $before = '${{ github.event.before }}'
+            if ($before -and $before -ne '0000000000000000000000000000000000000000') {
+              $changed = git diff --name-only $before HEAD 2>$null
+            }
+            if (-not $changed) {
+              $changed = git diff --name-only HEAD^1 HEAD 2>$null
+            }
+          }
+          if ($LASTEXITCODE -ne 0 -or -not $changed) {
+            "run=true" >> $env:GITHUB_OUTPUT
+            exit 0
+          }
+          $hit = $changed | Where-Object {
+            $_ -match '^(third_party/fefw-recomp/runtime/|xc2/src/|xc2/release/|\.github/workflows/ci\.yml)'
+          }
+          if ($hit) {
+            Write-Host "C++/CMake changes detected:"; $hit | ForEach-Object { Write-Host "  $_" }
+            "run=true" >> $env:GITHUB_OUTPUT
+          } else {
+            Write-Host "No C++/CMake changes; skipping C++ build."
+            "run=false" >> $env:GITHUB_OUTPUT
+          }
+
+      - name: Activate MSVC developer environment
+        if: steps.changes.outputs.run == 'true'
+        uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: x64
+
+      # Vulkan headers and volk are fetched by cmake itself (cmake/gfx_deps.cmake), so no Vulkan SDK is needed here. The
+      # only external dependency is the vcpkg triplet the media layer links against: libvpx and libvorbis (which pulls ogg).
+      - name: Cache the vcpkg ports
+        if: steps.changes.outputs.run == 'true'
+        uses: actions/cache@v4
+        with:
+          path: C:\vcpkg\installed
+          key: vcpkg-x64-windows-static-vpx-vorbis-v1
+
+      - name: Cache FetchContent sources
+        if: steps.changes.outputs.run == 'true'
+        uses: actions/cache@v4
+        with:
+          path: third_party/fefw-recomp/build/runtime-gfx/_deps
+          key: fetchcontent-runtime-gfx-v1
+
+      - name: Install the vcpkg ports
+        if: steps.changes.outputs.run == 'true'
+        shell: pwsh
+        run: |
+          & "$env:VCPKG_INSTALLATION_ROOT\vcpkg.exe" install libvpx:x64-windows-static libvorbis:x64-windows-static --clean-after-build
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Configure runtime and tests
+        if: steps.changes.outputs.run == 'true'
+        shell: pwsh
+        run: |
+          $deps = "${{ github.workspace }}/third_party/fefw-recomp/build/runtime-gfx/_deps" -replace '\\','/'
+          cmake -S third_party/fefw-recomp/runtime -B build/ci -G Ninja `
+            -DCMAKE_BUILD_TYPE=Release -DCMAKE_C_COMPILER=clang-cl -DCMAKE_CXX_COMPILER=clang-cl `
+            -DNXRT_BUILD_TESTS=ON -DNXRT_ASTC2BC7=OFF "-DFETCHCONTENT_BASE_DIR=$deps" `
+            "-DNXRT_VORBIS_ROOT=C:/vcpkg/installed/x64-windows-static" `
+            "-DNXRT_LIBVPX_ROOT=C:/vcpkg/installed/x64-windows-static"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Build runtime and nxrt_tests
+        if: steps.changes.outputs.run == 'true'
+        shell: pwsh
+        run: |
+          cmake --build build/ci --target nxrt_tests
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Run pure-CPU runtime unit tests (nxrt_tests)
+        if: steps.changes.outputs.run == 'true'
+        shell: pwsh
+        run: |
+          & build/ci/nxrt_tests.exe
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Configure xc2_rt (release DLL)
+        if: steps.changes.outputs.run == 'true'
+        shell: pwsh
+        run: |
+          $deps = "${{ github.workspace }}/third_party/fefw-recomp/build/runtime-gfx/_deps" -replace '\\','/'
+          cmake -S xc2/release -B build/ci-xc2-rt -G Ninja `
+            -DCMAKE_BUILD_TYPE=Release -DCMAKE_C_COMPILER=clang-cl -DCMAKE_CXX_COMPILER=clang-cl `
+            -DNXRT_ASTC2BC7=OFF "-DFETCHCONTENT_BASE_DIR=$deps" `
+            "-DNXRT_VORBIS_ROOT=C:/vcpkg/installed/x64-windows-static" `
+            "-DNXRT_LIBVPX_ROOT=C:/vcpkg/installed/x64-windows-static"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Build xc2_rt
+        if: steps.changes.outputs.run == 'true'
+        shell: pwsh
+        run: |
+          cmake --build build/ci-xc2-rt --target xc2_rt
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+

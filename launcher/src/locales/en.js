@@ -294,7 +294,7 @@ export const en = {
     'settings.navOverlay.hint': 'Enable 3D objective beacons, ground guide ribbon, and destination picker (press F3 in-game to cycle modes, F4 to pick targets).',
     'settings.navColor.label': 'Navigation ribbon color',
     'settings.navColor.hint': 'Choose the color scheme for the floating 3D guide ribbon (press Shift+F3 in-game to cycle live).',
-    'settings.navColor.aegis': 'Aegis Resonance · Pyra → Mythra → Pneuma (Default)',
+    'settings.navColor.aegis': 'XC2 · Aegis Resonance (Default)',
     'settings.navColor.crimson': 'XC3 Crimson',
     'settings.navColor.auto': 'Auto by target type',
     'settings.navColor.cyan': 'Aegis Sky Cyan',

@@ -163,6 +163,7 @@ void signal_output_ready(AudioDecoder& d) {
     kernel::signal_system_event(reinterpret_cast<uint64_t>(d.out_ev));
 }
 
+
 void adec_ctor(::Ctx* c) {
     if (A(0)) { wr64(A(0), 0); wr64(A(0) + 8, 0); }
 }
@@ -713,6 +714,31 @@ const Import kImports[] = {
 };
 
 }  // namespace
+
+// Test seams (runtime/tests/test_media_vcodec.cpp, handover 80 §368). A burst delivery lands several frames in `ready` while the
+// AutoClear event can only hold one pending signal, so the client's next AcquireAudioFrame has to re-signal or the trailing frame -
+// the one that carries the end flag when the audio track ends before the picture - is never picked up.
+void adec_test_seed_ready(uint64_t guest_decoder, int frames) {
+    AudioDecoder* d = adec_of(guest_decoder);
+    if (!d) return;
+    std::lock_guard<std::mutex> lk(d->mu);
+    for (int i = 0; i < frames && !d->free_.empty(); ++i) {
+        d->ready.push_back(d->free_.front());
+        d->free_.erase(d->free_.begin());
+    }
+    signal_output_ready(*d);
+}
+
+bool adec_test_take_output_signal(uint64_t guest_decoder) {
+    AudioDecoder* d = adec_of(guest_decoder);
+    if (!d) return false;
+    std::lock_guard<std::mutex> lk(d->mu);
+    // +0x10 is the byte nn::os::SignalSystemEvent sets and an AutoClear wait clears (kernel_sync.cpp, signal_system_event).
+    uint8_t& word = d->out_ev[0x10];
+    const bool was = word != 0;
+    word = 0;
+    return was;
+}
 
 bool install_audio_decoder_hle() {
     static std::once_flag once;
