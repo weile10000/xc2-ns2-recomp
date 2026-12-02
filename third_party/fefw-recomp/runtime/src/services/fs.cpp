@@ -188,6 +188,13 @@ uint32_t create_save(const SaveAttr& a, int64_t size, int64_t journal, uint64_t 
     return 0;
 }
 
+// Player progress (account and device saves) gets backups; cache, temporary and system saves do not.
+bool backs_up(const std::string& key) {
+    std::string k = key;
+    if (k.rfind("app", 0) == 0 && k.size() > 20 && k[19] == '/') k = k.substr(20);
+    return k.rfind("account/", 0) == 0 || k == "device";
+}
+
 std::shared_ptr<Volume> open_save_volume(const std::string& key, bool read_only) {
     std::lock_guard<std::mutex> lk(st().mu);
     auto it = st().saves.find(key);
@@ -196,6 +203,7 @@ std::shared_ptr<Volume> open_save_volume(const std::string& key, bool read_only)
     const SaveMeta m = read_meta(key);
     auto v = std::make_shared<Volume>(root_of(key).string(), true, read_only, static_cast<uint64_t>(m.size));
     if (!v->ok()) return nullptr;
+    if (!read_only && backs_up(key)) v->set_backup(save_dir());
     if (!read_only) st().saves[key] = v;
     st().ids[save_id_of(key)] = key;
     return v;

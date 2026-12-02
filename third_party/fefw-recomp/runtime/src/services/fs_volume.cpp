@@ -17,6 +17,7 @@
 
 #include "nxrt/log.h"
 #include "nxrt/write_watch.h"
+#include "save_backup.h"
 
 namespace stdfs = std::filesystem;
 
@@ -246,7 +247,7 @@ bool normalize_path(const char* raw, size_t max_len, std::string* out, uint32_t*
 // ---- Volume ----------------------------------------------------------------------------------------------------------------------
 
 struct Volume::Impl {
-    stdfs::path root, work, marker, journal_file;
+    stdfs::path root, work, marker, journal_file, save_root;
     std::mutex mu;
     std::set<std::string> tomb;   // committed paths deleted since the last commit (journalled volumes)
     bool journal = false, ro = false, ok = false;
@@ -402,6 +403,11 @@ Volume::~Volume() {
 }
 
 bool Volume::ok() const { return p_->ok; }
+
+void Volume::set_backup(const std::string& save_root) {
+    std::lock_guard<std::mutex> lk(p_->mu);
+    p_->save_root = save_root.empty() ? stdfs::path() : u8(save_root);
+}
 
 void Volume::set_crash_point_for_tests(int point) { g_crash_point = point; }
 
@@ -632,6 +638,16 @@ uint32_t Volume::commit() {
     for (const std::string& d : dirs) body += "M " + d + "\n";
     for (const std::string& f : files) body += "F " + f + "\n";
     changes += static_cast<int>(dirs.size() + files.size());
+    if (!s.save_root.empty() && backup::enabled()) {
+        try {   // a backup problem never touches or stops the save
+            std::vector<std::string> deleted;
+            for (const std::string& t : s.tomb) deleted.push_back(rel_of(t));
+            backup::before_commit(s.root, s.work, files, deleted, s.save_root, backup::backup_root_for(s.save_root), std::string(),
+                                  backup::policy());
+        } catch (...) {
+            NXLOG_W("fs", "save backup skipped: unexpected error");
+        }
+    }
     {
         std::ofstream j(s.journal_file, std::ios::binary | std::ios::trunc);
         j << body;

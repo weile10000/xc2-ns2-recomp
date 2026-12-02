@@ -1690,6 +1690,22 @@ void tab_gameplay(const LiveStatus& live, Page& p, float bottom_h) {
                            false);
             }
         }
+
+        bool backups = config_get_bool("fs", "save_backups", true);
+        if (card_toggle("save_bak", "自动备份存档", "Save backups",
+                        "每次存档前，把整个存档文件夹复制到旁边的 save_backups 里一个以日期时间命名的文件夹：保留最近 10 份，以及最近 7 个游玩日每天一份。"
+                        "要回到某份存档，把其中一个文件夹里的全部内容复制到 save 文件夹并覆盖。写入 [fs] save_backups，实时生效。",
+                        "Before each save, the save folder as it was is copied to a folder named by date and time, in save_backups next "
+                        "to it: the last 10, plus one for each of the last 7 days you played. To go back, copy everything inside one "
+                        "of those folders into the save folder and replace. Writes [fs] save_backups; applies live.",
+                        &backups, false, true)) {
+            std::string err;
+            if (!config_write("fs", "save_backups", backups ? "true" : "false", &err)) {
+                set_notice(p, tr("无法写入 save_backups：", "Could not save save_backups: ") + err, true);
+            } else {
+                set_notice(p, backups ? tr("自动备份存档已开启", "Save backups on") : tr("自动备份存档已关闭", "Save backups off"), false);
+            }
+        }
     }
 
     pane_end(live);

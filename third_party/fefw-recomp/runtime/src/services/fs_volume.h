@@ -76,6 +76,8 @@ public:
     uint64_t used_bytes();                              // files in the visible tree
     uint64_t capacity() const { return capacity_; }
     void set_capacity(uint64_t c) { capacity_ = c; }
+    // Journalled volumes: back up the save folder `save_root` (UTF-8) before a commit changes this save (save_backup.h). Empty: none.
+    void set_backup(const std::string& save_root);
     bool journalled() const { return journal_; }
     bool read_only() const { return read_only_; }
 

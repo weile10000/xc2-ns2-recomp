@@ -379,3 +379,11 @@ git log --oneline 6f1d964..HEAD -- third_party/fefw-recomp
 
 - **2026-11-30 (voice subtitle packs: any language code):**
   - `runtime/docs/CONFIG.md`: regenerated from `config/keys.tsv`. The `[xc2] voice_lang` row now says the value is used verbatim as `<code>.json`, so `fr`, `de`, `ko`, `ar` or a custom tag all load, and that only `en`, `ja` and the `zh` codes change the overlay's own label language.
+
+- **2026-12-01 (save backups, on by default):**
+  - `runtime/src/services/save_backup.{h,cpp}` (new): before a save commit changes the save, the save folder as it was (account and device saves with their `.meta` files; no work folders, journals, cache, temporary or system saves) is copied to `<save_dir>_backups\<YYYY-MM-DD_HH-MM-SS>\`, laid out exactly like the save folder and named by when that save was made. Restoring is copying one dated folder's contents into the save folder. It is copied under `.partial` and renamed, so a dated folder is always complete. Kept: the newest 10 folders, plus the newest of each of the last 7 days that have one. A commit that changes nothing copies nothing. A `HOW TO RESTORE.txt` is written next to the folders. The backups sit beside the save folder, not in it, so `collect_saves` never finds their `.meta` files. The backup only reads the save and only writes under `<save_dir>_backups`; a backup folder that overlaps the save folder is refused, and any error is logged and the save goes ahead.
+  - `runtime/src/services/fs_volume.{h,cpp}`: `Volume::set_backup`; `commit()` calls the backup before phase 1, inside `try`, so the commit itself is unchanged.
+  - `runtime/src/services/fs.cpp`: account and device saves get backups; cache, temporary, system and bcat saves do not.
+  - `runtime/src/gfx/play/play_ui.cpp`: F1 > Gameplay "Save backups" toggle, writes `[fs] save_backups`, live.
+  - `runtime/tests/test_svc_save_backup.cpp`: folder names and scope, keep policy, dated folders that mirror the save folder with the save byte-identical to a volume without backups, restoring by copying a folder back, a failing backup, a backup folder inside the save, deletions, a leftover partial folder, and an optional run on a copy of a real save folder (`NXRT_TEST_REAL_SAVE`).
+  - `runtime/docs/CONFIG.md`: `[fs] save_backups`, `save_backups_recent`, `save_backups_days`, generated from `config/keys.tsv`.
