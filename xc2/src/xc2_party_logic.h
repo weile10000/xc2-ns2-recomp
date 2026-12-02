@@ -145,7 +145,8 @@ struct BladeCyclePlan {
 struct LeaderSafetyInput {
     uint32_t drivers[3] = {};
     int active_count = 0;
-    uint16_t raw_blades[3] = {0, 0, 0};
+    uint16_t raw_blades[3] = {0, 0, 0};   // the slot-0 Driver's Blades
+    uint16_t slot_blades[3][3] = {};      // every slot's Blades (slot_blades[0] == raw_blades)
     uint32_t cur_leader_type = kLeaderTypeDriver;
     uint32_t cur_leader_id = 0;
 };
@@ -153,6 +154,9 @@ struct LeaderSafetyInput {
 struct LeaderSafetyPlan {
     bool needs_repair = false;
     int rex_slot = -1;             // index of Rex in drivers[], or -1 if absent
+    int lead_slot = 0;             // party slot whose Driver goes to the front
+    bool keep_blade = false;       // the same Blade keeps the lead (its Driver goes to the front)
+    uint32_t blade_index = 0;      // that Blade's index in its Driver's list
     const char* reason = nullptr;  // stable literal for logs
 };
 
@@ -181,7 +185,21 @@ inline LeaderSafetyPlan plan_leader_safety_repair(const LeaderSafetyInput& in) {
     if (in.cur_leader_type == kLeaderTypeBlade) {
         if (in.cur_leader_id != 0u && !blade_equipped(in.raw_blades, in.cur_leader_id)) {
             out.needs_repair = true;
-            out.reason = "leading blade not in equipped party";
+            // After a battle switch the leading Blade's Driver is no longer in front: bring that Driver back, same Blade leads.
+            for (int s = 1; s < in.active_count && s < 3; ++s) {
+                for (int b = 0; b < 3; ++b) {
+                    if (static_cast<uint32_t>(in.slot_blades[s][b]) == in.cur_leader_id) {
+                        out.reason = "leading blade's driver not in front";
+                        out.lead_slot = s;
+                        out.keep_blade = true;
+                        out.blade_index = static_cast<uint32_t>(b);
+                        return out;
+                    }
+                }
+            }
+            // No Driver holds it (the story swapped it out): Rex leads as a Driver.
+            out.reason = "leading blade not in the party";
+            out.lead_slot = out.rex_slot >= 0 ? out.rex_slot : 0;
         }
     } else if (in.cur_leader_type == kLeaderTypeDriver) {
         // Driver leader_id 0 means "whoever is in party slot 0" after fill/normalize, which is always in the party.
@@ -189,6 +207,74 @@ inline LeaderSafetyPlan plan_leader_safety_repair(const LeaderSafetyInput& in) {
             find_driver_slot(in.drivers, in.active_count, in.cur_leader_id) < 0) {
             out.needs_repair = true;
             out.reason = "leading driver not in active party";
+            out.lead_slot = out.rex_slot >= 0 ? out.rex_slot : 0;
+        }
+    }
+    return out;
+}
+
+// Who led in the field before a battle, so the same character leads again after it.
+struct PreBattleLeader {
+    bool valid = false;
+    uint32_t type = kLeaderTypeDriver;
+    uint32_t id = 0;  // the leading Driver's or Blade's character id
+    uint32_t drivers[3] = {};
+    int active_count = 0;
+};
+
+inline PreBattleLeader snapshot_leader(const LeaderSafetyInput& in) {
+    PreBattleLeader p;
+    p.type = in.cur_leader_type;
+    p.id = (in.cur_leader_type == kLeaderTypeDriver && in.cur_leader_id == 0u) ? in.drivers[0] : in.cur_leader_id;
+    p.active_count = in.active_count;
+    for (int i = 0; i < 3; ++i) p.drivers[i] = in.drivers[i];
+    p.valid = in.active_count > 0 && p.id != 0u && (p.type == kLeaderTypeDriver || p.type == kLeaderTypeBlade);
+    return p;
+}
+
+// The same Drivers as before the battle, in any order: a battle switch reorders them, a story battle may change them.
+inline bool same_drivers(const PreBattleLeader& pre, const LeaderSafetyInput& now) {
+    if (pre.active_count != now.active_count) return false;
+    for (int i = 0; i < pre.active_count && i < 3; ++i)
+        if (find_driver_slot(now.drivers, now.active_count, pre.drivers[i]) < 0) return false;
+    return true;
+}
+
+struct AfterBattlePlan {
+    bool act = false;
+    int front_slot = 0;                       // party slot to bring to the front
+    uint32_t leader_type = kLeaderTypeDriver;
+    uint32_t leader_id = 0;                   // 0 for a Driver: whoever is in front
+    bool set_blade_index = false;
+    uint32_t blade_index = 0;                 // the leading Blade's index in its Driver's list
+};
+
+// After a battle, the character who led into it leads again, whoever the player switched to during it. Nothing when the party
+// changed, or when the leading Blade is no longer held by anyone (the orphan guard handles that).
+inline AfterBattlePlan plan_after_battle(const PreBattleLeader& pre, const LeaderSafetyInput& now) {
+    AfterBattlePlan out{};
+    if (!pre.valid || !same_drivers(pre, now)) return out;
+    if (pre.type == kLeaderTypeDriver) {
+        const int s = find_driver_slot(now.drivers, now.active_count, pre.id);
+        if (s < 0) return out;
+        const bool leads = s == 0 && now.cur_leader_type == kLeaderTypeDriver &&
+                           (now.cur_leader_id == 0u || now.cur_leader_id == pre.id);
+        if (leads) return out;
+        out.act = true;
+        out.front_slot = s;
+        return out;
+    }
+    for (int s = 0; s < now.active_count && s < 3; ++s) {
+        for (int b = 0; b < 3; ++b) {
+            if (static_cast<uint32_t>(now.slot_blades[s][b]) != pre.id) continue;
+            if (s == 0 && now.cur_leader_type == kLeaderTypeBlade && now.cur_leader_id == pre.id) return out;
+            out.act = true;
+            out.front_slot = s;
+            out.leader_type = kLeaderTypeBlade;
+            out.leader_id = pre.id;
+            out.set_blade_index = true;
+            out.blade_index = static_cast<uint32_t>(b);
+            return out;
         }
     }
     return out;

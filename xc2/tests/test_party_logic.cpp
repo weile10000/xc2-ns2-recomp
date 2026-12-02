@@ -211,7 +211,47 @@ void test_leader_safety_repair_to_rex() {
     LeaderSafetyPlan p = plan_leader_safety_repair(in);
     EXPECT_TRUE(p.needs_repair);
     EXPECT_EQ(p.rex_slot, 0);
+    EXPECT_EQ(p.lead_slot, 0);  // story swap: Rex leads as a Driver
+    EXPECT_TRUE(!p.keep_blade);
     EXPECT_TRUE(p.reason != nullptr);
+
+    // Pyra led into battle and the player switched to Nia: Nia is in front and the game restores Pyra as leader.
+    // Rex (who holds Pyra) comes back to the front and Pyra keeps the lead.
+    {
+        LeaderSafetyInput b{};
+        b.drivers[0] = kDriverNiaId;
+        b.drivers[1] = 4u;
+        b.drivers[2] = kDriverRexId;
+        b.active_count = 3;
+        const uint16_t nia[3] = {static_cast<uint16_t>(kBladeDromarchId), 1038u, 1015u};
+        const uint16_t tora[3] = {1005u, 0u, 0u};
+        const uint16_t rex[3] = {1001u, 1027u, 1028u};
+        std::memcpy(b.raw_blades, nia, sizeof(nia));
+        std::memcpy(b.slot_blades[0], nia, sizeof(nia));
+        std::memcpy(b.slot_blades[1], tora, sizeof(tora));
+        std::memcpy(b.slot_blades[2], rex, sizeof(rex));
+        b.cur_leader_type = kLeaderTypeBlade;
+        b.cur_leader_id = 1001u;
+        LeaderSafetyPlan bp = plan_leader_safety_repair(b);
+        EXPECT_TRUE(bp.needs_repair);
+        EXPECT_TRUE(bp.keep_blade);
+        EXPECT_EQ(bp.lead_slot, 2);
+        EXPECT_EQ(bp.blade_index, 0u);
+
+        // Rex's third Blade leading: the same, with its index.
+        b.cur_leader_id = 1028u;
+        bp = plan_leader_safety_repair(b);
+        EXPECT_TRUE(bp.keep_blade);
+        EXPECT_EQ(bp.lead_slot, 2);
+        EXPECT_EQ(bp.blade_index, 2u);
+
+        // A Blade nobody holds (story swap while Nia is in front): Rex leads as a Driver.
+        b.cur_leader_id = 1002u;
+        bp = plan_leader_safety_repair(b);
+        EXPECT_TRUE(bp.needs_repair);
+        EXPECT_TRUE(!bp.keep_blade);
+        EXPECT_EQ(bp.lead_slot, 2);
+    }
 
     // Mythra leading while Mythra is equipped: separately leadable, no repair.
     in.cur_leader_id = 1002u;
@@ -233,6 +273,7 @@ void test_leader_safety_repair_to_rex() {
     p = plan_leader_safety_repair(in);
     EXPECT_TRUE(p.needs_repair);
     EXPECT_EQ(p.rex_slot, 2);
+    EXPECT_EQ(p.lead_slot, 2);
 
     // Driver leader_id 0 (slot 0) is always considered in-party.
     in.cur_leader_id = 0u;
@@ -518,6 +559,97 @@ void test_field_switch_hud_and_portraits() {
 
 }  // namespace
 
+namespace {
+LeaderSafetyInput party_rex_nia_tora(uint32_t front) {
+    // Rex holds Pyra/Poppi/Roc, Nia holds Dromarch/.., Tora holds Poppi-like 1005. `front` is the Driver in slot 0.
+    const uint32_t order[3][3] = {{kDriverRexId, kDriverNiaId, 4u}, {kDriverNiaId, 4u, kDriverRexId}, {4u, kDriverRexId, kDriverNiaId}};
+    const int row = front == kDriverRexId ? 0 : (front == kDriverNiaId ? 1 : 2);
+    LeaderSafetyInput in{};
+    in.active_count = 3;
+    for (int i = 0; i < 3; ++i) {
+        in.drivers[i] = order[row][i];
+        const uint16_t rex[3] = {1001u, 1027u, 1028u}, nia[3] = {static_cast<uint16_t>(kBladeDromarchId), 1038u, 1015u},
+                       tora[3] = {1005u, 0u, 0u};
+        const uint16_t* b = in.drivers[i] == kDriverRexId ? rex : (in.drivers[i] == kDriverNiaId ? nia : tora);
+        std::memcpy(in.slot_blades[i], b, sizeof(in.slot_blades[i]));
+    }
+    std::memcpy(in.raw_blades, in.slot_blades[0], sizeof(in.raw_blades));
+    return in;
+}
+}  // namespace
+
+void test_after_battle_restores_who_started_it() {
+    // Rex leads (as a Driver) into battle, the player switches to Tora: Rex leads again.
+    LeaderSafetyInput field = party_rex_nia_tora(kDriverRexId);
+    field.cur_leader_type = kLeaderTypeDriver;
+    field.cur_leader_id = 0u;
+    PreBattleLeader pre = snapshot_leader(field);
+    EXPECT_TRUE(pre.valid);
+    EXPECT_EQ(pre.id, kDriverRexId);
+    LeaderSafetyInput after = party_rex_nia_tora(4u);
+    after.cur_leader_type = kLeaderTypeDriver;
+    after.cur_leader_id = 0u;
+    AfterBattlePlan a = plan_after_battle(pre, after);
+    EXPECT_TRUE(a.act);
+    EXPECT_EQ(a.front_slot, 1);   // Rex is slot 1 in [Tora, Rex, Nia]
+    EXPECT_EQ(a.leader_type, kLeaderTypeDriver);
+    EXPECT_EQ(a.leader_id, 0u);
+    EXPECT_TRUE(!a.set_blade_index);
+
+    // No switch during the battle: nothing to do.
+    a = plan_after_battle(pre, field);
+    EXPECT_TRUE(!a.act);
+
+    // Pyra leads into battle, the player switches to Nia: Rex back in front, Pyra leads, engaged as Rex's Blade 0.
+    field.cur_leader_type = kLeaderTypeBlade;
+    field.cur_leader_id = 1001u;
+    pre = snapshot_leader(field);
+    after = party_rex_nia_tora(kDriverNiaId);
+    after.cur_leader_type = kLeaderTypeBlade;
+    after.cur_leader_id = 1001u;
+    a = plan_after_battle(pre, after);
+    EXPECT_TRUE(a.act);
+    EXPECT_EQ(a.front_slot, 2);   // Rex is slot 2 in [Nia, Tora, Rex]
+    EXPECT_EQ(a.leader_type, kLeaderTypeBlade);
+    EXPECT_EQ(a.leader_id, 1001u);
+    EXPECT_TRUE(a.set_blade_index);
+    EXPECT_EQ(a.blade_index, 0u);
+
+    // Rex's third Blade led in: the same, with its index, even when the game put a Driver in the lead.
+    field.cur_leader_id = 1028u;
+    pre = snapshot_leader(field);
+    after.cur_leader_type = kLeaderTypeDriver;
+    after.cur_leader_id = 0u;
+    a = plan_after_battle(pre, after);
+    EXPECT_TRUE(a.act);
+    EXPECT_EQ(a.front_slot, 2);
+    EXPECT_EQ(a.leader_id, 1028u);
+    EXPECT_EQ(a.blade_index, 2u);
+
+    // Pyra already leading with Rex in front: nothing to do.
+    field.cur_leader_id = 1001u;
+    pre = snapshot_leader(field);
+    a = plan_after_battle(pre, field);
+    EXPECT_TRUE(!a.act);
+
+    // The story changed the party during the battle: leave it alone.
+    LeaderSafetyInput changed = party_rex_nia_tora(kDriverNiaId);
+    changed.drivers[1] = 5u;
+    changed.cur_leader_type = kLeaderTypeDriver;
+    a = plan_after_battle(pre, changed);
+    EXPECT_TRUE(!a.act);
+
+    // The leading Blade is no longer held by anyone (story swap): left to the orphan guard.
+    after = party_rex_nia_tora(kDriverNiaId);
+    after.slot_blades[2][0] = 1002u;
+    a = plan_after_battle(pre, after);
+    EXPECT_TRUE(!a.act);
+
+    // No snapshot (just changed the lead, or the menu was open): nothing.
+    a = plan_after_battle(PreBattleLeader{}, after);
+    EXPECT_TRUE(!a.act);
+}
+
 int main() {
     test_special_hud_bijection();
     test_select_next_alive_driver();
@@ -532,6 +664,7 @@ int main() {
     test_poll_leader_chord();
     test_battle_switch_hud_preview();
     test_field_switch_hud_and_portraits();
+    test_after_battle_restores_who_started_it();
 
     if (g_failures != 0) {
         std::fprintf(stderr, "party_logic tests: %d failure(s)\n", g_failures);

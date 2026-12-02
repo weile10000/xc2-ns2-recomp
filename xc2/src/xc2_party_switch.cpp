@@ -32,6 +32,8 @@ std::atomic<uint64_t> g_hud_ids_packed{0};
 int g_suppress_tm_reset_frames = 0;
 bool g_arts_palette_hidden = false;
 int g_orphan_check_countdown = 0;
+PreBattleLeader g_pre_battle;   // the field leader, refreshed every check outside battle
+bool g_battle_seen = false;     // a battle was seen since the last field check
 bool g_was_enabled = false;
 std::atomic<bool> g_restore_pending{false};  // turned off while a Blade may still lead; cleared once stock state is back
 
@@ -694,6 +696,8 @@ LeaderSafetyInput read_leader_safety_input(uint64_t req, int active) {
     for (int i = 0; i < active && i < 3; ++i) {
         std::memcpy(&in.drivers[i], slots + i * kPartySlotBytes, sizeof(uint32_t));
     }
+    for (int i = 0; i < active && i < 3; ++i)
+        std::memcpy(in.slot_blades[i], slots + i * kPartySlotBytes + 8, sizeof(in.slot_blades[i]));
     std::memcpy(in.raw_blades, slots + 8, sizeof(in.raw_blades));
     read_guest(req + 260ull, in.cur_leader_type);
     read_guest(req + 264ull, in.cur_leader_id);
@@ -727,29 +731,54 @@ GameMode query_game_mode(::Ctx* c) {
     return m;
 }
 
-uint32_t lead_with_stock_driver(::Ctx* c, uint64_t req, const LeaderSafetyInput& in) {
-    const int slot = stock_lead_slot(in);
+uint32_t lead_with_driver_slot(::Ctx* c, uint64_t req, const LeaderSafetyInput& in, int slot) {
     if (slot > 0) rotate_party_slots(reinterpret_cast<uint8_t*>(req), in.active_count, slot);
     return enqueue_party_change_leader(c, req, kLeaderTypeDriver, 0u);
 }
 
-// A leader who is no longer in the party leaves the next scene standing still, so hand the lead to Rex (or the slot-0
-// Driver when the story has taken Rex out). True when it repaired: the caller then drops the step it was about to take.
+uint32_t lead_with_stock_driver(::Ctx* c, uint64_t req, const LeaderSafetyInput& in) {
+    return lead_with_driver_slot(c, req, in, stock_lead_slot(in));
+}
+
+// A leading Blade whose Driver left the front (a battle switch) gets that Driver back in front and keeps the lead; a leader
+// who is no longer in the party at all leaves the next scene standing still, so Rex takes over as a Driver.
+// True when it repaired: the caller then drops the step it was about to take.
 bool repair_orphan_leader(::Ctx* c, uint64_t req, int active) {
     const LeaderSafetyInput in = read_leader_safety_input(req, active);
     const LeaderSafetyPlan plan = plan_leader_safety_repair(in);
     if (!plan.needs_repair) return false;
-    const uint32_t task_id = lead_with_stock_driver(c, req, in);
-    NXLOG_W("party", "leader safety: %s (type=%u id=%u, blades=[%u,%u,%u], drivers=[%u,%u,%u]) -> %s as Driver (task=%u)",
-            plan.reason ? plan.reason : "orphan leader", in.cur_leader_type, in.cur_leader_id,
-            in.raw_blades[0], in.raw_blades[1], in.raw_blades[2], in.drivers[0], in.drivers[1], in.drivers[2],
-            plan.rex_slot >= 0 ? "Rex" : "slot-0 Driver", task_id);
+    const uint32_t lead_id = plan.lead_slot >= 0 && plan.lead_slot < 3 ? in.drivers[plan.lead_slot] : 0u;
+    uint32_t task_id = 0;
+    if (plan.keep_blade) {
+        auto* slots = reinterpret_cast<uint8_t*>(req);
+        rotate_party_slots(slots, in.active_count, plan.lead_slot);
+        std::memcpy(slots + 4, &plan.blade_index, sizeof(uint32_t));   // that Blade is the engaged one
+        task_id = enqueue_party_change_leader(c, req, kLeaderTypeBlade, in.cur_leader_id);
+    } else {
+        task_id = lead_with_driver_slot(c, req, in, plan.lead_slot);
+    }
+    NXLOG_W("party", "leader safety: %s (type=%u id=%u, drivers=[%u,%u,%u]) -> driver %u in front, %s (task=%u)",
+            plan.reason ? plan.reason : "orphan leader", in.cur_leader_type, in.cur_leader_id, in.drivers[0], in.drivers[1],
+            in.drivers[2], lead_id, plan.keep_blade ? "same blade leads" : "driver leads", task_id);
     return true;
 }
 
-// The story can take the leading Blade out of the party with no keypress (Pyra and Mythra swap around the ch.2 boss),
-// so check on a timer rather than only when the player cycles. Blade leaders only: stock play never has one, and a
-// Driver orphan is left to the keypress path.
+// After a battle, put the character who led into it back in the lead. True when it queued that change.
+bool restore_pre_battle_leader(::Ctx* c, uint64_t req, const LeaderSafetyInput& in) {
+    const AfterBattlePlan plan = plan_after_battle(g_pre_battle, in);
+    if (!plan.act) return false;
+    auto* slots = reinterpret_cast<uint8_t*>(req);
+    rotate_party_slots(slots, in.active_count, plan.front_slot);
+    if (plan.set_blade_index) std::memcpy(slots + 4, &plan.blade_index, sizeof(uint32_t));
+    const uint32_t task_id = enqueue_party_change_leader(c, req, plan.leader_type, plan.leader_id);
+    NXLOG_I("party", "after battle: %s %u leads again, as before the battle (task=%u)",
+            plan.leader_type == kLeaderTypeBlade ? "blade" : "driver", g_pre_battle.id, task_id);
+    return true;
+}
+
+// Runs on a timer outside battle. After a battle it restores the pre-battle leader. It also repairs a leading Blade the story
+// took out of the party with no keypress (Pyra and Mythra swap around the ch.2 boss); Blade leaders only, since stock play
+// never has one and a Driver orphan is left to the keypress path.
 void guard_orphan_blade_leader(::Ctx* c) {
     if (--g_orphan_check_countdown > 0) return;
     g_orphan_check_countdown = 30;
@@ -760,11 +789,19 @@ void guard_orphan_blade_leader(::Ctx* c) {
     const ::Ctx saved = *c;
     c->x[31] = req;
     const GameMode mode = query_game_mode(c);
-    if (!mode.ira && !mode.in_battle) {
+    if (mode.ira) {
+        g_pre_battle.valid = false;
+    } else if (mode.in_battle) {
+        g_battle_seen = true;
+    } else {
         const int active = init_party_change_request(c, req);
-        uint32_t leader_type = 0;
-        read_guest(req + 260ull, leader_type);
-        if (leader_type == kLeaderTypeBlade) repair_orphan_leader(c, req, active);
+        const LeaderSafetyInput in = read_leader_safety_input(req, active);
+        bool acted = false;
+        if (g_battle_seen) acted = restore_pre_battle_leader(c, req, in);
+        g_battle_seen = false;
+        if (!acted && in.cur_leader_type == kLeaderTypeBlade) acted = repair_orphan_leader(c, req, active);
+        if (acted) g_pre_battle.valid = false;   // refreshed once the change has gone through
+        else g_pre_battle = snapshot_leader(in);
     }
     *c = saved;
 }
@@ -845,6 +882,7 @@ void try_cycle_leader(::Ctx* c, CycleMode mode) {
     }
     if (is_blade_mode) cycle_field_blade(c, mode, req);
     else cycle_field_driver(c, mode, req, active);
+    g_pre_battle.valid = false;   // the new leader is remembered at the next check
     *c = saved;
 }
 
@@ -916,6 +954,7 @@ void update_game_menu_state(::Ctx* c) {
     *c = saved;
     if (open != g_game_menu_open) {
         g_game_menu_open = open;
+        g_pre_battle.valid = false;   // the menu can change the party
         NXLOG_I("party", "main menu %s: leader switching %s", open ? "open" : "closed", open ? "blocked" : "allowed");
     }
 }
