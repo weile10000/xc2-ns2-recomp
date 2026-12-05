@@ -612,6 +612,7 @@ struct Mirror {
     std::vector<uint64_t> want;         // bitmap: a draw wanted the page while it was not valid
     std::vector<uint32_t> copied_at;    // present count of the last copy (0: never)
     std::vector<uint64_t> used;         // bitmap: a draw read the page from the copy since it was copied
+    std::vector<uint64_t> touched;      // clock-sweep bitmap: page was bound while valid since last copy/sweep
     std::vector<uint8_t> score;         // copies in a row that the CPU overwrote before any draw read them
     std::vector<uint8_t> backoff;       // how often the page has been hot in a row (the hold doubles each time)
     std::vector<uint32_t> hot_until;    // present count until which the page is not copied
@@ -823,13 +824,20 @@ inline void bit_set_range(std::vector<uint64_t>& v, uint64_t first, uint64_t las
     if (w0 == w1) {
         const uint64_t cnt = last - first + 1;
         const uint64_t mask = (cnt == 64) ? ~uint64_t{0} : (((uint64_t{1} << cnt) - 1) << (first & 63));
-        v[static_cast<size_t>(w0)] |= mask;
+        uint64_t& w = v[static_cast<size_t>(w0)];
+        if ((w & mask) != mask) w |= mask;
         return;
     }
-    v[static_cast<size_t>(w0)] |= (~uint64_t{0}) << (first & 63);
-    for (uint64_t w = w0 + 1; w < w1; ++w) v[static_cast<size_t>(w)] = ~uint64_t{0};
+    const uint64_t lo_mask = (~uint64_t{0}) << (first & 63);
+    uint64_t& w_first = v[static_cast<size_t>(w0)];
+    if ((w_first & lo_mask) != lo_mask) w_first |= lo_mask;
+    for (uint64_t w = w0 + 1; w < w1; ++w) {
+        if (v[static_cast<size_t>(w)] != ~uint64_t{0}) v[static_cast<size_t>(w)] = ~uint64_t{0};
+    }
     const uint64_t hi = last & 63;
-    v[static_cast<size_t>(w1)] |= (hi == 63) ? ~uint64_t{0} : ((uint64_t{1} << (hi + 1)) - 1);
+    const uint64_t hi_mask = (hi == 63) ? ~uint64_t{0} : ((uint64_t{1} << (hi + 1)) - 1);
+    uint64_t& w_last = v[static_cast<size_t>(w1)];
+    if ((w_last & hi_mask) != hi_mask) w_last |= hi_mask;
 }
 
 bool page_valid(const Mirror& m, uint64_t p) { return mem::ww::page_valid(m.ww, p); }
@@ -877,6 +885,7 @@ Mirror* mirror_for(PoolGpu* pg, MemoryPool* mp) {
     m->want.assign(words, 0);
     m->copied_at.assign(static_cast<size_t>(m->npages), 0);
     m->used.assign(words, 0);
+    m->touched.assign(words, 0);
     m->score.assign(static_cast<size_t>(m->npages), 0);
     m->backoff.assign(static_cast<size_t>(m->npages), 0);
     m->hot_until.assign(static_cast<size_t>(m->npages), 0);
@@ -936,7 +945,6 @@ bool copyable(const Mirror& m, uint64_t i, uint32_t now) {
 // frame rate fell from 60 to 36 (issue #115, measured over 113 minutes: "valid" went 201 MiB -> 1068 MiB with the mirror count flat at
 // 15, so it was not a leak). Releasing a page costs nothing but one copy the next time a draw binds it, so the armed set follows the
 // working set instead of everything ever touched. The sweep is bounded per submission so a big pool cannot stall one frame.
-constexpr int64_t kSweepBudgetNs = 1000000;    // 1 ms of releases per sweep: each is a VirtualProtect, and this runs at a submit
 
 uint32_t valid_age_presents() {
     static const uint32_t v = [] {
@@ -951,16 +959,19 @@ void sweep_stale_pages(uint32_t now) {
     const uint32_t age = valid_age_presents();
     if (!age) return;
     static uint32_t last = 0;
-    if (now - last < 60) return;                   // once a second at 60 fps: a millisecond at a time drains a big pool in minutes
+    if (now - last < 15) return;
     last = now;
-    const auto t0 = std::chrono::steady_clock::now();
-    uint64_t released = 0, scanned = 0, old = 0, valid = 0, used = 0;
-    std::lock_guard<std::mutex> lk(g_cap_mu);      // a game-thread capture holds this while it names pages
     const size_t nm = g_mirrors.size();
     if (!nm) return;
+    constexpr uint64_t kSweepScanBudget = 16384;
+    constexpr size_t kSweepReleaseCap = 256;
     static size_t s_mi = 0;
     static uint64_t s_pi = 0;
     if (s_mi >= nm) { s_mi = 0; s_pi = 0; }
+    static std::vector<std::pair<Mirror*, uint64_t>> to_release;
+    to_release.clear();
+    uint64_t released = 0, scanned = 0, old = 0, valid = 0, used = 0;
+    const uint32_t touch_stamp = now ? now : 1;
     bool budget_hit = false;
     for (size_t step = 0; step < nm && !budget_hit; ++step) {
         Mirror& m = *g_mirrors[s_mi];
@@ -969,18 +980,29 @@ void sweep_stale_pages(uint32_t now) {
             for (; p < m.npages; ++p) {
                 ++scanned;
                 const uint32_t c = m.copied_at[static_cast<size_t>(p)];
-                if (!c || now - c <= age) continue;
-                ++old;
-                if (!page_valid(m, p)) continue;        // the CPU wrote it: already not valid
-                ++valid;
-                if (!bit_get(m.used, p)) continue;      // never read from the copy: the normal path already handles it
-                ++used;
-                mem::ww::release_written(m.ww, p);      // not armed, not valid, written: the next bind copies it once more
-                m.copied_at[static_cast<size_t>(p)] = 0;
-                bit_put(m.used, p, false);
-                ++released;
-                if (std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - t0).count() >= kSweepBudgetNs) {
-                    s_pi = p + 1;
+                if (c && now - c > age) {
+                    ++old;
+                    if (!page_valid(m, p)) {
+                        m.copied_at[static_cast<size_t>(p)] = 0;
+                        bit_put(m.touched, p, false);
+                    } else {
+                        ++valid;
+                        if (bit_get(m.touched, p)) {
+                            bit_put(m.touched, p, false);
+                            m.copied_at[static_cast<size_t>(p)] = touch_stamp;
+                        } else if (bit_get(m.used, p)) {
+                            ++used;
+                            to_release.emplace_back(&m, p);
+                        }
+                    }
+                }
+                if (to_release.size() >= kSweepReleaseCap || scanned >= kSweepScanBudget) {
+                    if (p + 1 >= m.npages) {
+                        s_mi = (s_mi + 1) % nm;
+                        s_pi = 0;
+                    } else {
+                        s_pi = p + 1;
+                    }
                     budget_hit = true;
                     break;
                 }
@@ -989,6 +1011,18 @@ void sweep_stale_pages(uint32_t now) {
         }
         s_mi = (s_mi + 1) % nm;
         s_pi = 0;
+    }
+    if (!to_release.empty()) {
+        std::lock_guard<std::mutex> lk(g_cap_mu);      // a game-thread capture holds this while it names pages
+        for (const auto& [mp, p] : to_release) {
+            if (page_valid(*mp, p)) {
+                mem::ww::release_written(mp->ww, p);   // not armed, not valid, written: the next bind copies it once more
+                ++released;
+            }
+            mp->copied_at[static_cast<size_t>(p)] = 0;
+            bit_put(mp->touched, p, false);
+            bit_put(mp->used, p, false);
+        }
     }
     if (released || std::getenv("NXRT_MIRROR_SWEEP_DIAG")) {
         NXLOG_I(kTag, "pool sweep: mirrors %zu, scanned %llu, older %llu, valid %llu, used %llu, released %llu (age %u presents)",
@@ -1226,7 +1260,10 @@ void cap_log() {
 // the next poll), then read now and copied in the part's prologue, which runs before every command of the part.
 bool cap_ensure_slow(Mirror& m, uint64_t first, uint64_t last);
 bool cap_ensure(Mirror& m, uint64_t first, uint64_t last) {
-    if (range_valid(m, first, last - first + 1)) return true;
+    if (range_valid(m, first, last - first + 1)) {
+        bit_set_range(m.touched, first, last);
+        return true;
+    }
     const auto t0 = std::chrono::steady_clock::now();
     const bool ok = cap_ensure_slow(m, first, last);
     g_cap_ensure_ns += std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - t0).count();
@@ -1262,6 +1299,7 @@ bool cap_ensure_slow(Mirror& m, uint64_t first, uint64_t last) {
         const uint32_t stamp = now_p ? now_p : 1;
         for (uint64_t i = p; i < q; ++i) {   // diag: [nvn] mirror_capture reuses `used` as "was in the copy once", st_* as page counts
             m.copied_at[static_cast<size_t>(i)] = stamp;
+            bit_put(m.touched, i, false);
             if (bit_get(m.used, i)) { g_cap_again += static_cast<int64_t>(kPageBytes); ++m.st_copied; }
             else { bit_put(m.used, i, true); ++m.st_written; }
         }
@@ -1306,20 +1344,28 @@ bool gfx_subpage_enabled() {
 
 void cap_note_vb(Mirror* m, uint64_t lo, uint64_t hi) {
     if (lo >= hi || (hi - lo) > kVbMaxBytes) return;
-    struct SeenKey { uint64_t cap_id, lo, hi; };
-    static uint64_t seen_ser = 0;
-    static std::vector<SeenKey> seen;
+    struct SeenSlot { uint64_t ser = 0, cap_id = 0, lo = 0, hi = 0; };
+    constexpr size_t kSeenSlots = 4096;
+    static SeenSlot seen_tbl[kSeenSlots];
     const uint64_t ser = current_serial();
-    if (ser != seen_ser) { seen_ser = ser; seen.clear(); }
-    for (const SeenKey& k : seen)
-        if (k.cap_id == m->cap_id && k.lo == lo && k.hi == hi) return;
-    seen.push_back({m->cap_id, lo, hi});
+    uint64_t h = m->cap_id * 0x9e3779b97f4a7c15ull ^ (lo * 0xbf58476d1ce4e5b9ull) ^ (hi * 0x94d049bb133111ebull);
+    h ^= h >> 30; h *= 0xbf58476d1ce4e5b9ull; h ^= h >> 27;
+    const size_t idx = static_cast<size_t>(h) & (kSeenSlots - 1);
+    for (size_t probe = 0; probe < 8; ++probe) {
+        SeenSlot& s = seen_tbl[(idx + probe) & (kSeenSlots - 1)];
+        if (s.ser == ser) {
+            if (s.cap_id == m->cap_id && s.lo == lo && s.hi == hi) return;
+        } else {
+            s = {ser, m->cap_id, lo, hi};
+            break;
+        }
+    }
 
     const uint64_t b_first = lo >> kVbBucketShift, b_last = (hi - 1) >> kVbBucketShift;
     const uint64_t cutoff = ser > kVbStaleSerials ? ser - kVbStaleSerials : 0;
     for (uint64_t b = b_first; b <= b_last; ++b) {
         auto& vec = m->vb_by_mb[b];
-        if (cutoff) {
+        if (cutoff && vec.size() > 8) {
             vec.erase(std::remove_if(vec.begin(), vec.end(),
                 [cutoff](const VbRange& r) { return r.last_seen < cutoff; }), vec.end());
         }
@@ -1785,6 +1831,7 @@ BufRef resolve_read(uint64_t gpu_address, uint64_t size, int use) {
         out.avail = std::min<uint64_t>(granule_bytes(), m->pool_bytes - (first / chunk_pages) * granule_bytes()) - out.offset;
         out.snapped = true;
         bit_set_range(m->used, first, last);
+        bit_set_range(m->touched, first, last);
         ++g_sub_dev_binds;
         g_use_dev[use % 3]++;
         return out;

@@ -257,7 +257,7 @@ void present_on_render_thread(Window* w, int index, bool again) {
     // the frame's own submissions go first: in the present's submission ([nvn] submit_batch = frame), or on their own before it
     static thread_local std::vector<VkCommandBuffer> cmds;
     gfx::Renderer::SubmitPrefix pre;
-    const bool merged = take_batch_for_present(&cmds, &pre);
+    const bool merged = take_batch_for_present(&cmds, &pre, tex_image(t));
     extras::framegen_present_begin(fi.cmd, fi.extent, VkExtent2D{e.width, e.height}, crop, keep_aspect(), again);
     {
         int dmode = 0;
@@ -281,7 +281,7 @@ void present_on_render_thread(Window* w, int index, bool again) {
     // pre carries the wait for the frame's own submission when it was not merged (see take_batch_for_present)
     { NXFT("present.end"); nxrt::HitchTimer ht(nxrt::kHpRenderPresentEnd); rend->end_frame(&pre); }
     extras::framegen_present_end();
-    if (merged) present_batch_done(pre);
+    present_batch_done(pre, merged);
     if (!again) frame_csv_line(static_cast<int64_t>(counters().presents.load()), frame_start, FrameLimiter::now_ns(), frame_wait, frame_rate);
 }
 

@@ -23,6 +23,7 @@
 #include <new>
 #include <string>
 #include <thread>
+#include <unordered_map>
 
 #include "nxrt/config.h"
 #include "nxrt/diag.h"
@@ -45,7 +46,7 @@ constexpr const char* kTag = "nvn.gpu";
 constexpr uint32_t kSlots = 72;                  // about six frames of submissions (the game submits ~11 times a frame): with fewer, recording waits on
                                                  // the GPU for a submission of a recent frame and the CPU cannot get frames ahead. 36 wrapped on XC2 NS2's
                                                  // heavy frames (texture streaming): slot.acquire waited 22 ms for the GPU in the middle of a replay
-constexpr uint32_t kGpMax = 1024;      // GPU pass profiler: timestamps per submission
+constexpr uint32_t kGpMax = 8192;      // GPU pass profiler: timestamps per submission
 constexpr VkDeviceSize kUploadBytes = 16ull << 20;  // per slot; larger uploads get their own staging buffer (made and freed per submission: the
                                                     // replay-time snapshots of [nvn] mirror_cpu_snapshot / snapshot_instances need 10-25 MiB a frame)
 
@@ -91,6 +92,11 @@ struct Gpu {
     bool installed_entry_points = false;
     VkSemaphore timeline = VK_NULL_HANDLE;
     std::atomic<uint64_t> completed{0};
+    VkSemaphore present_timeline = VK_NULL_HANDLE;
+    uint64_t present_seq = 0;
+    uint64_t present_completed = 0;
+    uint64_t batch_wait_present = 0;
+    std::unordered_map<VkImage, uint64_t> present_img_seq;
     uint64_t submitted = 0;               // render thread: last serial recorded (handed to vkQueueSubmit2, or waiting in `batch`)
     uint64_t flushed = 0;                 // render thread: last serial handed to vkQueueSubmit2
     // [nvn] submit_batch: recorded submissions wait here and go to the GPU in one vkQueueSubmit2 (flush_batch). Render thread.
@@ -166,6 +172,14 @@ uint64_t read_completed() {
     }
     if (v > g->completed.load()) g->completed.store(v);
     return g->completed.load();
+}
+
+uint64_t read_present_completed() {
+    if (!g || !g->present_timeline || g->dev->device_lost()) return g ? g->present_completed : 0;
+    uint64_t v = 0;
+    if (vkGetSemaphoreCounterValue(g->dev->device(), g->present_timeline, &v) == VK_SUCCESS && v > g->present_completed)
+        g->present_completed = v;
+    return g->present_completed;
 }
 
 void drain_pending_destroy() {
@@ -356,9 +370,19 @@ void flush_batch() {
     sig.semaphore = g->timeline;
     sig.value = serial;
     sig.stageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
+    VkSemaphoreSubmitInfo wait_p = {VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO};
+    bool need_wait_p = false;
+    if (g->present_timeline && g->batch_wait_present > g->present_completed && g->batch_wait_present > read_present_completed()) {
+        wait_p.semaphore = g->present_timeline;
+        wait_p.value = g->batch_wait_present;
+        wait_p.stageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
+        need_wait_p = true;
+    }
     VkSubmitInfo2 si = {VK_STRUCTURE_TYPE_SUBMIT_INFO_2};
     si.commandBufferInfoCount = static_cast<uint32_t>(cbi.size());
     si.pCommandBufferInfos = cbi.data();
+    si.waitSemaphoreInfoCount = need_wait_p ? 1u : 0u;
+    si.pWaitSemaphoreInfos = need_wait_p ? &wait_p : nullptr;
     si.signalSemaphoreInfoCount = 1;
     si.pSignalSemaphoreInfos = &sig;
     VkResult r = g->dev->device_lost() ? VK_ERROR_DEVICE_LOST : VK_SUCCESS;
@@ -388,6 +412,7 @@ void flush_batch() {
     g->flushed_pub.store(serial);
     after_flush(serial);
     g->batch.clear();
+    g->batch_wait_present = 0;
     g->ctr.submits.fetch_add(1);
 }
 
@@ -444,10 +469,11 @@ Slot& acquire_slot() {
         }
     }
     if (s.gp_n >= 2 && g->gpool) {      // GPU pass profiler: one event per interval between two timestamps, named gp:<label>, arg = draws
-        uint64_t ts[kGpMax];
+        static std::vector<uint64_t> ts;
         const uint32_t n = std::min(s.gp_n, kGpMax);
+        ts.resize(n);
         const uint32_t base = static_cast<uint32_t>(&s - g->slots) * kGpMax;
-        if (vkGetQueryPoolResults(g->dev->device(), g->gpool, base, n, sizeof(uint64_t) * n, ts, sizeof(uint64_t), VK_QUERY_RESULT_64_BIT) == VK_SUCCESS) {
+        if (vkGetQueryPoolResults(g->dev->device(), g->gpool, base, n, sizeof(uint64_t) * n, ts.data(), sizeof(uint64_t), VK_QUERY_RESULT_64_BIT) == VK_SUCCESS) {
             static std::map<std::string, uint16_t> zones;
             const double period = g->dev->properties().limits.timestampPeriod;
             uint64_t t = s.cpu_t0;
@@ -796,6 +822,12 @@ void set_narrow_barriers(bool on) { g_narrow_barriers.store(on, std::memory_orde
 
 void image_barrier(VkCommandBuffer cb, VkImage image, VkImageLayout from, VkImageLayout to, VkImageAspectFlags aspect, uint32_t base_level,
                    uint32_t level_count, uint32_t base_layer, uint32_t layer_count) {
+    if (g && g->present_timeline && on_render_thread() && g->recording != 0 && !g->present_img_seq.empty()) {
+        auto it = g->present_img_seq.find(image);
+        if (it != g->present_img_seq.end() && it->second > g->present_completed && it->second > read_present_completed()) {
+            g->batch_wait_present = std::max(g->batch_wait_present, it->second);
+        }
+    }
     g_gauge_barriers_img.add(1);
     VkImageMemoryBarrier2 b = {VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2};
     b.srcStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
@@ -1009,15 +1041,26 @@ bool split_flush(Frame& f) {
     uint32_t ncb = 0;
     if (pro) cbis[ncb++].commandBuffer = pro;
     cbis[ncb++].commandBuffer = old;
+    VkSemaphoreSubmitInfo wait_p = {VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO};
+    bool need_wait_p = false;
+    if (g->present_timeline && g->batch_wait_present > g->present_completed && g->batch_wait_present > read_present_completed()) {
+        wait_p.semaphore = g->present_timeline;
+        wait_p.value = g->batch_wait_present;
+        wait_p.stageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
+        need_wait_p = true;
+    }
     VkSubmitInfo2 si = {VK_STRUCTURE_TYPE_SUBMIT_INFO_2};
     si.commandBufferInfoCount = ncb;
     si.pCommandBufferInfos = cbis;
+    si.waitSemaphoreInfoCount = need_wait_p ? 1u : 0u;
+    si.pWaitSemaphoreInfos = need_wait_p ? &wait_p : nullptr;
     VkResult r;
     {
         nxrt::HitchTimer ht(nxrt::kHpRenderSubmit);
         std::lock_guard<std::mutex> lk(g->dev->queue_mutex());
         r = vkQueueSubmit2(g->dev->queue(), 1, &si, VK_NULL_HANDLE);
     }
+    g->batch_wait_present = 0;
     if (r != VK_SUCCESS) {
         g->dev->note_device_lost(r, "nvn split_flush(vkQueueSubmit2)");
         NXLOG_E(kTag, "split submit failed (%d): the frame stays in one command buffer", static_cast<int>(r));
@@ -1051,28 +1094,49 @@ void submit_recorded() {
     if (g) flush_batch();
 }
 
-bool take_batch_for_present(std::vector<VkCommandBuffer>* cmds, gfx::Renderer::SubmitPrefix* p) {
-    if (!g || !g->frame_batch || g->batch.empty()) {
+bool take_batch_for_present(std::vector<VkCommandBuffer>* cmds, gfx::Renderer::SubmitPrefix* p, VkImage present_img) {
+    const bool merged = g && g->frame_batch && !g->batch.empty();
+    if (!merged) {
         // The frame's draws go to the GPU on their own submission here. The present then copies the window texture they
         // write, and nothing on the queue orders the two: hand the timeline value the flush signalled to the present, so
         // its submit waits for the draws (issue: N card stripes/flicker, the copy overtaking the frame).
         submit_recorded();
         if (g) { p->wait = g->timeline; p->wait_value = g->flushed; }
-        return false;
+    } else {
+        cmds->clear();
+        for (Slot* s : g->batch) {
+            if (s->pro_final) cmds->push_back(s->pro_final);
+            cmds->push_back(s->cb);
+        }
+        p->cmds = cmds->data();
+        p->count = static_cast<uint32_t>(cmds->size());
+        p->timeline = g->timeline;
+        p->value = g->batch.back()->serial;
+        if (g->present_timeline && g->batch_wait_present > g->present_completed && g->batch_wait_present > read_present_completed()) {
+            p->extra_wait = g->present_timeline;
+            p->extra_wait_value = g->batch_wait_present;
+        }
+        g->batch_wait_present = 0;
     }
-    cmds->clear();
-    for (Slot* s : g->batch) {
-        if (s->pro_final) cmds->push_back(s->pro_final);
-        cmds->push_back(s->cb);
+    if (g && g->present_timeline) {
+        const uint64_t pseq = ++g->present_seq;
+        p->extra_signal = g->present_timeline;
+        p->extra_signal_value = pseq;
+        if (present_img != VK_NULL_HANDLE) g->present_img_seq[present_img] = pseq;
     }
-    p->cmds = cmds->data();
-    p->count = static_cast<uint32_t>(cmds->size());
-    p->timeline = g->timeline;
-    p->value = g->batch.back()->serial;
-    return true;
+    return merged;
 }
 
-void present_batch_done(const gfx::Renderer::SubmitPrefix& p) {
+void present_batch_done(const gfx::Renderer::SubmitPrefix& p, bool merged) {
+    if (!g) return;
+    if (!p.submitted && p.extra_signal && !g->dev->device_lost()) {
+        VkSemaphoreSignalInfo ssi = {VK_STRUCTURE_TYPE_SEMAPHORE_SIGNAL_INFO};
+        ssi.semaphore = p.extra_signal;
+        ssi.value = p.extra_signal_value;
+        const VkResult sr = vkSignalSemaphore(g->dev->device(), &ssi);
+        g->dev->note_device_lost(sr, "nvn present_batch_done(present_timeline)");
+    }
+    if (!merged) return;
     if (!p.submitted && !g->dev->device_lost()) {   // keep the timeline moving if submit failed transiently without device loss
         VkSemaphoreSignalInfo ssi = {VK_STRUCTURE_TYPE_SEMAPHORE_SIGNAL_INFO};
         ssi.semaphore = g->timeline;
@@ -1084,6 +1148,7 @@ void present_batch_done(const gfx::Renderer::SubmitPrefix& p) {
     g->flushed_pub.store(p.value);
     after_flush(p.value);
     g->batch.clear();
+    g->batch_wait_present = 0;
     g->ctr.submits.fetch_add(1);
 }
 
@@ -1483,6 +1548,14 @@ bool bring_up(gfx::Device& dev, gfx::Renderer* rend, FrameLimiter* limiter, bool
         return false;
     }
     vk_gauge_semaphores().add(1);
+    if (vkCreateSemaphore(dev.device(), &sci, nullptr, &gp->present_timeline) != VK_SUCCESS) {
+        vkDestroySemaphore(dev.device(), gp->timeline, nullptr);
+        vk_gauge_semaphores().sub(1);
+        g = nullptr;
+        delete gp;
+        return false;
+    }
+    vk_gauge_semaphores().add(1);
     for (Slot& s : gp->slots)
         if (!create_slot(s)) {
             NXLOG_E(kTag, "creating a submission slot failed");
@@ -1615,6 +1688,7 @@ void tear_down() {
     if (gp->qpool) { vkDestroyQueryPool(d.device(), gp->qpool, nullptr); vk_gauge_query_pools().sub(1); }
     if (gp->gpool) { vkDestroyQueryPool(d.device(), gp->gpool, nullptr); vk_gauge_query_pools().sub(1); }
     if (gp->timeline) { vkDestroySemaphore(d.device(), gp->timeline, nullptr); vk_gauge_semaphores().sub(1); }
+    if (gp->present_timeline) { vkDestroySemaphore(d.device(), gp->present_timeline, nullptr); vk_gauge_semaphores().sub(1); }
     g = nullptr;
     delete gp;
 }

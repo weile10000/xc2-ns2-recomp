@@ -79,7 +79,7 @@ struct GfxFastSlot {
     VkPipeline pipe = VK_NULL_HANDLE;
     GraphicsKey key;
 };
-constexpr size_t kGfxFastSlots = 256;
+constexpr size_t kGfxFastSlots = 2048;
 GfxFastSlot g_gfx_fast[kGfxFastSlots];
 uint64_t g_gfx_fast_gen = 1;
 uint32_t g_gfx_fast_hits = 0;
@@ -670,6 +670,7 @@ const ProgLayout* prog_layout(const ShaderInfo* const stages[6]) {
         for (size_t i = 0; i < s->refl.bindings.size(); ++i) {
             const DescriptorBinding& b = s->refl.bindings[i];
             if (!b.used || (b.set > 3 && b.set != kPoolSet)) continue;
+            pl.uses_support_buffer |= (b.nvn.source == NvnSource::SupportBuffer);
             const auto k = std::make_pair(b.set, b.binding);
             auto f = index.find(k);
             if (f == index.end()) {

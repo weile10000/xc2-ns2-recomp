@@ -319,6 +319,12 @@ public:
         // window texture could start while the draws that fill it were still running.
         VkSemaphore wait = VK_NULL_HANDLE;
         uint64_t wait_value = 0;
+        // Present-timeline ordering: waits for the last present of a reused window texture before the frame overwrites it,
+        // and signals this present's completion on the present timeline.
+        VkSemaphore extra_wait = VK_NULL_HANDLE;
+        uint64_t extra_wait_value = 0;
+        VkSemaphore extra_signal = VK_NULL_HANDLE;
+        uint64_t extra_signal_value = 0;
     };
     // Runs the overlay hook, finishes and submits the command buffer (GPU timestamp 1), saves a requested screenshot and
     // presents.
