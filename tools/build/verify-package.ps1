@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: GPL-3.0-or-later
+﻿# SPDX-License-Identifier: GPL-3.0-or-later
 # Check a package tree, or an install made from it, against the layout the release promises.
 #
 #   pwsh tools\build\verify-package.ps1 -Path D:\dist\xc2-package-0.1.3
@@ -131,6 +131,14 @@ if ($Mode -eq 'package') {
     # names, which is still readable enough to search, so a package without it is not broken.
     if (Test-Path -LiteralPath (Join-Path $Path (P 'tools\cxxfilt\llvm-cxxfilt.exe'))) { Ok 'tools\cxxfilt\llvm-cxxfilt.exe' }
     else { Write-Host '  note  no tools\cxxfilt\llvm-cxxfilt.exe: the setup will write mangled guest names' }
+    $crtDir = Join-Path $Path (P 'tools\build\zig\crt')
+    $crtObjs = @(Get-ChildItem -LiteralPath $crtDir -File -ErrorAction SilentlyContinue | Where-Object { $_.Extension -in '.o', '.obj' })
+    $crtLibs = @(Get-ChildItem -LiteralPath $crtDir -File -ErrorAction SilentlyContinue | Where-Object { $_.Extension -in '.a', '.lib' })
+    if (($crtObjs | Where-Object { $_.BaseName -ieq 'crt2' }) -and $crtLibs.Count -gt 0) {
+        Ok ("tools\build\zig\crt ({0} files for Wine/Proton)" -f ($crtObjs.Count + $crtLibs.Count))
+    } else {
+        Fail 'missing or incomplete tools\build\zig\crt (need crt2 object and CRT/import archives for Wine/Proton)'
+    }
 } elseif (Test-Path -LiteralPath (Join-Path $Path (P 'runtime\avcodec-63.dll'))) {
     # An install made from a package that carries them must have them beside the exe: that is where Windows looks,
     # and an in-place upgrade used to leave them behind (0xC0000135, issue #2).

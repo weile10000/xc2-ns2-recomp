@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: GPL-3.0-or-later
+﻿# SPDX-License-Identifier: GPL-3.0-or-later
 # Assembles the portable tree: the launcher, the runtime as a DLL, and the two tools that compile the lifted code, so
 # a player unpacks it and needs nothing installed - no MSVC, no Windows SDK, no Python, no .NET, no Zig.
 #
@@ -214,6 +214,59 @@ The full licence text follows.
 Need (Join-Path $Zig 'zig.exe') 'zig.exe'
 CopyTree $Zig (Join-Path $Out 'tools\build\zig')
 Say ("zig           {0:N1} MB" -f (Size (Join-Path $Out 'tools\build\zig')))
+
+# Prebuild Zig's MinGW-w64 CRT and Windows import libraries into tools\build\zig\crt so Wine/Proton installs
+# can compile and link directly via zig -cc1 + lld-link without hitting Zig's NtLockFile cache lock.
+$zigPkg = Join-Path $Out 'tools\build\zig\zig.exe'
+$crtOut = Join-Path $Out 'tools\build\zig\crt'
+$crtTmp = Join-Path ([System.IO.Path]::GetTempPath()) ("xc2-zig-crt-" + [guid]::NewGuid().ToString('N'))
+$prevGlobal = $env:ZIG_GLOBAL_CACHE_DIR
+$prevLocal = $env:ZIG_LOCAL_CACHE_DIR
+try {
+    $tmpGlobal = Join-Path $crtTmp 'global'
+    $tmpLocal = Join-Path $crtTmp 'local'
+    New-Item -ItemType Directory -Force $tmpGlobal, $tmpLocal, $crtOut | Out-Null
+    $dummyCpp = Join-Path $crtTmp 'dummy.cpp'
+    $dummyExe = Join-Path $crtTmp 'dummy.exe'
+    @(
+        '#include <cmath>'
+        '#include <cstdio>'
+        '#include <cstdlib>'
+        'int main() { volatile char buf[8192]; buf[0] = 0; void* p = std::malloc(64); std::free(p); std::fprintf(stderr, ""); return (int)std::sqrt(4.0) - 2; }'
+    ) | Set-Content -LiteralPath $dummyCpp -Encoding ascii
+    $env:ZIG_GLOBAL_CACHE_DIR = $tmpGlobal
+    $env:ZIG_LOCAL_CACHE_DIR = $tmpLocal
+    & $zigPkg c++ -target x86_64-windows-gnu -O1 -w -fno-exceptions -fno-rtti -fno-strict-aliasing -ffp-contract=off -fno-math-errno -fno-threadsafe-statics $dummyCpp -o $dummyExe
+    if ($LASTEXITCODE -ne 0) { throw ("zig crt prebuild failed ($LASTEXITCODE)") }
+    $crtFiles = Get-ChildItem -LiteralPath (Join-Path $tmpGlobal 'o') -Recurse -File -ErrorAction SilentlyContinue | Where-Object {
+        $_.Extension -in '.o', '.obj', '.a', '.lib' -and $_.BaseName -ne 'dummy'
+    }
+    foreach ($f in $crtFiles) {
+        $dst = Join-Path $crtOut $f.Name
+        if (-not (Test-Path -LiteralPath $dst)) { Copy-Item -LiteralPath $f.FullName -Destination $dst -Force }
+    }
+    $crtObjs = @(Get-ChildItem -LiteralPath $crtOut -File -ErrorAction SilentlyContinue | Where-Object { $_.Extension -in '.o', '.obj' } | Sort-Object Name | ForEach-Object { $_.FullName })
+    $crtLibs = @(Get-ChildItem -LiteralPath $crtOut -File -ErrorAction SilentlyContinue | Where-Object { $_.Extension -in '.a', '.lib' } | Sort-Object Name | ForEach-Object { $_.FullName })
+    if (-not ($crtObjs | Where-Object { [System.IO.Path]::GetFileNameWithoutExtension($_) -ieq 'crt2' })) {
+        throw "zig crt prebuild produced no crt2 object in $crtOut"
+    }
+    if ($crtLibs.Count -eq 0) {
+        throw "zig crt prebuild produced no import/CRT archives in $crtOut"
+    }
+    $zigLibPkg = Join-Path $Out 'tools\build\zig\lib'
+    $selfObj = Join-Path $crtTmp 'self_check.o'
+    $selfExe = Join-Path $crtTmp 'self_check.exe'
+    & $zigPkg -cc1 -triple x86_64-w64-windows-gnu -O1 -w -std=c++20 -fno-rtti -relaxed-aliasing -ffp-contract=off -fno-threadsafe-statics -fgnuc-version=4.2.1 -target-cpu x86-64 -D__MINGW32__ -D__MINGW64__ -D_WIN32 -D_WIN64 -D_UCRT -D__USE_MINGW_ANSI_STDIO=0 -D_LIBCPP_DISABLE_VISIBILITY_ANNOTATIONS -D_LIBCPP_HARDENING_MODE_DEFAULT=_LIBCPP_HARDENING_MODE_NONE -D_LIBCPP_ASSERTION_SEMANTIC_DEFAULT=_LIBCPP_ASSERTION_SEMANTIC_IGNORE -D_LIBCPP_HAS_NO_LIBRARY_ALIGNED_ALLOCATION -D_LIBCPP_ABI_VERSION=1 -D_LIBCPP_ABI_NAMESPACE=__1 -internal-isystem (Join-Path $zigLibPkg 'libcxx\include') -internal-isystem (Join-Path $zigLibPkg 'libcxxabi\include') -internal-isystem (Join-Path $zigLibPkg 'include') -internal-isystem (Join-Path $zigLibPkg 'libc\include\any-windows-any') -emit-obj -o $selfObj $dummyCpp
+    if ($LASTEXITCODE -ne 0) { throw ("zig -cc1 self-check compile failed ($LASTEXITCODE)") }
+    & $zigPkg lld-link -lldmingw /NOLOGO /MACHINE:X64 /SUBSYSTEM:CONSOLE /ENTRY:mainCRTStartup /HIGHENTROPYVA:NO /STACK:0x800000 /OPT:REF /OPT:ICF "/OUT:$selfExe" $selfObj @crtObjs @crtLibs
+    if ($LASTEXITCODE -ne 0 -or -not (Test-Path -LiteralPath $selfExe)) { throw ("zig lld-link self-check against $crtOut failed ($LASTEXITCODE)") }
+    $crtCount = $crtObjs.Count + $crtLibs.Count
+    Say ("zig crt       {0:N1} MB  ({1} prebuilt CRT files for Wine/Proton fallback, self-check ok)" -f (Size $crtOut), $crtCount)
+} finally {
+    if ($null -ne $prevGlobal) { $env:ZIG_GLOBAL_CACHE_DIR = $prevGlobal } else { Remove-Item Env:\ZIG_GLOBAL_CACHE_DIR -ErrorAction SilentlyContinue }
+    if ($null -ne $prevLocal) { $env:ZIG_LOCAL_CACHE_DIR = $prevLocal } else { Remove-Item Env:\ZIG_LOCAL_CACHE_DIR -ErrorAction SilentlyContinue }
+    Remove-Item -LiteralPath $crtTmp -Recurse -Force -ErrorAction SilentlyContinue
+}
 
 # --- 3b. what this folder is, so a player who unzips it has somewhere to start --------------------------------
 Copy-Item (Join-Path $PSScriptRoot 'PACKAGE-README.txt') (Join-Path $Out 'README.txt') -Force
