@@ -1476,7 +1476,19 @@ BufRef mirror_capture_bind(uint64_t gpu_address, uint64_t size, bool write, bool
             case BindEscape::NoPool: g_cap_esc[kEscNoPool]++; break;
             case BindEscape::NoMirror: g_cap_esc[kEscNoMirror]++; break;
             case BindEscape::NoChunk: g_cap_esc[kEscNoChunk]++; break;
-            case BindEscape::TooBig: g_cap_esc[kEscBig]++; break;
+            case BindEscape::TooBig: {
+                g_cap_esc[kEscBig]++;
+                // Log the first few so a steady escape can be traced to its caller.
+                static uint32_t s_big_logged = 0;
+                if (s_big_logged < 12) {
+                    ++s_big_logged;
+                    NXLOG_I(kTag, "mirror_capture: LIVE read past the bind cap: addr 0x%llx requested %llu -> %llu bytes (pool offset 0x%llx of %llu, %s%s)",
+                            static_cast<unsigned long long>(gpu_address), static_cast<unsigned long long>(req_size),
+                            static_cast<unsigned long long>(plan.size), static_cast<unsigned long long>(poff),
+                            static_cast<unsigned long long>(m ? m->pool_bytes : 0), write ? "write" : "read", is_vertex ? ", vertex" : "");
+                }
+                break;
+            }
             case BindEscape::None: break;
         }
         return resolve_in_pool(gpu_address, req_size, nullptr, nullptr, nullptr, true);

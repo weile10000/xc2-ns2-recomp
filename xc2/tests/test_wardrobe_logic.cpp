@@ -232,6 +232,12 @@ void test_dynamic_characters_and_source_models() {
     EXPECT_EQ(dynamic_mod_slot(m, 1), 0);
     EXPECT_EQ(dynamic_mod_slot(m, 2), 1);
     EXPECT_EQ(dynamic_mod_slot(m, 3), -1);
+
+    // A playable "...01" model wins over a "...02" variant.
+    EXPECT_TRUE(prefer_dropin_model_path("bl/bl150102", "bl/bl150101"));
+    EXPECT_TRUE(!prefer_dropin_model_path("bl/bl150101", "bl/bl150102"));
+    EXPECT_TRUE(!prefer_dropin_model_path("bl/bl150101", "bl/bl160101"));
+    EXPECT_TRUE(!prefer_dropin_model_path("bl/bl150102", "bl/bl160102"));
 }
 
 }  // namespace

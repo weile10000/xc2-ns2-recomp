@@ -2662,8 +2662,9 @@ bool out_memo_on() {
 }
 struct OutSlot { uint64_t addr = 0, size = 0, gen = ~0ull; };
 OutSlot g_out_slot[16 + kCompute * 32 + 4];
-void out_draw_read_slot(OutSlot& m, const GState::Bind& b, bool copy_ok, int why, uint64_t gen) {
-    if (!b.addr) return;
+// zero_is_empty: a size-0 vertex or storage binding reads nothing (it is bound to the dummy buffer).
+void out_draw_read_slot(OutSlot& m, const GState::Bind& b, bool copy_ok, int why, uint64_t gen, bool zero_is_empty = false) {
+    if (!b.addr || (zero_is_empty && !b.size)) return;
     if (m.gen != ~0ull && m.addr == b.addr && m.size == b.size &&
         (m.gen == gen || out_clear_since(b.addr, b.size ? b.size : 65536, m.gen))) {   // clear then, and nothing held there was added since
         if (rt_check()) chk(!out_overlaps(b.addr, b.size ? b.size : 65536), "out memo");
@@ -2698,7 +2699,7 @@ void out_draw_bindings() {
             }
             for (uint32_t bm = g_bm_vtx; bm; bm &= bm - 1) {
                 const uint32_t k = static_cast<uint32_t>(std::countr_zero(bm));
-                out_draw_read_slot(m[k], S.vtx[k], true, kOutDrawBuffer, gen);
+                out_draw_read_slot(m[k], S.vtx[k], true, kOutDrawBuffer, gen, true);
             }
             m += 16;
             for (int st = 0; st < kCompute; ++st, m += 32) {
@@ -2709,27 +2710,27 @@ void out_draw_bindings() {
                 }
                 for (uint32_t bm = g_bm_ssbo[st]; bm; bm &= bm - 1) {
                     const uint32_t k = static_cast<uint32_t>(std::countr_zero(bm));
-                    out_draw_read_slot(m[16 + k], S.ssbo[st][k], true, kOutStorageXfb, gen);
+                    out_draw_read_slot(m[16 + k], S.ssbo[st][k], true, kOutStorageXfb, gen, true);
                 }
             }
             for (const GState::Bind& b : S.xfb) out_draw_read_slot(*m++, b, false, kOutStorageXfb, gen);
             return;
         }
-        for (const GState::Bind& b : S.vtx) out_draw_read_slot(*m++, b, true, kOutDrawBuffer, gen);
+        for (const GState::Bind& b : S.vtx) out_draw_read_slot(*m++, b, true, kOutDrawBuffer, gen, true);
         for (int st = 0; st < kCompute; ++st) {
             if (!S.stage[st]) { m += 32; continue; }
             for (const GState::Bind& b : S.ubo[st]) out_draw_read_slot(*m++, b, ua && (b.addr % ua) == 0, kOutDrawBuffer, gen);
-            for (const GState::Bind& b : S.ssbo[st]) out_draw_read_slot(*m++, b, true, kOutStorageXfb, gen);
+            for (const GState::Bind& b : S.ssbo[st]) out_draw_read_slot(*m++, b, true, kOutStorageXfb, gen, true);
         }
         for (const GState::Bind& b : S.xfb) out_draw_read_slot(*m++, b, false, kOutStorageXfb, gen);
         return;
     }
-    for (const GState::Bind& b : S.vtx) out_draw_read(b.addr, b.size, true, kOutDrawBuffer);
+    for (const GState::Bind& b : S.vtx) if (b.size) out_draw_read(b.addr, b.size, true, kOutDrawBuffer);
     const VkDeviceSize ualign = device().properties().limits.minUniformBufferOffsetAlignment;
     for (int st = 0; st < kCompute; ++st) {
         if (!S.stage[st]) continue;
         for (const GState::Bind& b : S.ubo[st]) out_draw_read(b.addr, b.size, ualign && (b.addr % ualign) == 0, kOutDrawBuffer);
-        for (const GState::Bind& b : S.ssbo[st]) out_draw_read(b.addr, b.size, true, kOutStorageXfb);   // bound from the copy (build_set)
+        for (const GState::Bind& b : S.ssbo[st]) if (b.size) out_draw_read(b.addr, b.size, true, kOutStorageXfb);   // bound from the copy (build_set)
     }
     for (const GState::Bind& b : S.xfb) out_draw_read(b.addr, b.size, false, kOutStorageXfb);
 }
@@ -2780,13 +2781,14 @@ void out_before_op(const RecordReader& r) {
         case Op::CopyBufferToTexture: case Op::CopyTextureToBuffer:    // do_copy_buffer_texture: its own range (it knows the size)
             return;
         case Op::DrawArrays:
-        case Op::DrawElements: {
             out_draw_bindings();
-            if (r.op() == Op::DrawElements) {
-                const auto& p = r.payload<P_DrawElements>();
-                const uint32_t isz = index_size_bytes(static_cast<int>(p.type));
-                out_draw_read(p.index_address, static_cast<uint64_t>(p.count) * (isz ? isz : 4), true, kOutDrawBuffer);
-            }
+            return;
+        case Op::DrawElements: {
+            const auto& p = r.payload<P_DrawElements>();
+            const uint64_t index_bytes = index_range_bytes(static_cast<int>(p.type), p.count);
+            if (!index_bytes) return;   // zero indices read nothing; do_draw_elements still sets state and counts the draw
+            out_draw_bindings();
+            out_draw_read(p.index_address, index_bytes, true, kOutDrawBuffer);
             return;
         }
         case Op::DrawIndirect: {
@@ -3151,7 +3153,8 @@ VkDescriptorSet build_set(const ProgLayout& pl, uint32_t set, PushSet0* out_push
                             const VkDeviceSize ua = device().properties().limits.minUniformBufferOffsetAlignment;
                             out_draw_read(bind.addr, bind.size ? bind.size : 65536, ua && (bind.addr % ua) == 0, kOutDrawBuffer);   // resolve_read serves the copy
                         }
-                        BufRef br = resolve_read(bind.addr, bind.size, kReadUniform);
+                        // Size 0 is bound as 64 KiB (`want`); resolving 0 would mean the rest of the pool.
+                        BufRef br = resolve_read(bind.addr, bind.size ? bind.size : 65536, kReadUniform);
                         const VkDeviceSize align = device().properties().limits.minUniformBufferOffsetAlignment;
                         const float ufs = ufs_scale_for(d, idx);
                         const bool tsr = d.nvn_stage == kVertex && idx == 0 && bind.size >= 272 && extras::temporal_wanted() && S.depth_tex;
@@ -3240,7 +3243,8 @@ VkDescriptorSet build_set(const ProgLayout& pl, uint32_t set, PushSet0* out_push
                 }
                 case NvnSource::StorageBuffer: {
                     const int slot = b.nvn.index >= 0 ? b.nvn.index : storage_slot_for(d.nvn_stage, b.nvn.c0_offset);   // NVN2 compute: index from the c[0] table
-                    if (slot >= 0 && slot < 16 && S.ssbo[d.nvn_stage][slot].addr) {
+                    // Size 0 is an empty binding: keep the dummy buffer.
+                    if (slot >= 0 && slot < 16 && S.ssbo[d.nvn_stage][slot].addr && S.ssbo[d.nvn_stage][slot].size > 0) {
                         const GState::Bind& bind = S.ssbo[d.nvn_stage][slot];
                         BufRef br;
                         if (mirror_capture_on()) {   // [nvn] mirror_capture: reads and writes go through the pool's copy
@@ -4468,7 +4472,8 @@ void set_dynamic_state(uint32_t dirty, VkPrimitiveTopology topo, bool indexed, i
         float units = S.bias_units;
         float factor = S.bias_factor;
         // Resolution-adapted slope-scaled / normal-offset depth bias for high-res CSM shadow maps (square DEPTH16 / promoted D32 depth-only passes).
-        if (P.ncolor == 0 && P.depth.tex != nullptr &&
+        if (nxrt::extras::world_csm_enabled() &&
+            P.ncolor == 0 && P.depth.tex != nullptr &&
             (P.depth_fmt == VK_FORMAT_D16_UNORM || (P.depth.tex->b.format == NVN_FORMAT_DEPTH16 && P.depth_fmt == VK_FORMAT_D32_SFLOAT)) &&
             P.extent.width == P.extent.height && P.extent.width >= 256) {
             const auto csm = nxrt::extras::world_override_live();
@@ -5942,15 +5947,17 @@ bool begin_draw(int mode, bool indexed, int index_type, VkPrimitiveTopology* top
                 }
             } else {
                 const GState::Bind& vb = S.vtx[binding];
-                const VkDeviceSize want_stride = static_cast<VkDeviceSize>(S.stream[binding].stride);
+                // Size 0 is an empty binding (resolving it would mean the rest of the pool).
+                const bool empty_vb = !vb.addr || vb.size == 0;
+                const VkDeviceSize want_stride = empty_vb ? 0 : static_cast<VkDeviceSize>(S.stream[binding].stride);
                 if (!((vb_dirty_mask >> binding) & 1u) && cur.valid && cur.nvn_addr == vb.addr && cur.nvn_size == vb.size && cur.stride == want_stride)
                     continue;
-                BufRef br = vb.addr ? resolve_read(vb.addr, vb.size, S.stream[binding].divisor > 0 ? kReadVertexInst : kReadVertex) : BufRef{dummy_buffer(), 0, 65536, false, true};
+                BufRef br = !empty_vb ? resolve_read(vb.addr, vb.size, S.stream[binding].divisor > 0 ? kReadVertexInst : kReadVertex) : BufRef{dummy_buffer(), 0, 65536, false, true};
                 vbuf[binding] = br.buffer;
                 voff[binding] = br.offset;
-                vsize[binding] = vb.size ? std::min<VkDeviceSize>(vb.size, br.avail) : br.avail;
+                vsize[binding] = !empty_vb ? std::min<VkDeviceSize>(vb.size, br.avail) : br.avail;
                 vstride[binding] = want_stride;
-                if (br.snapped || !vb.addr) g_vb_safe_mask |= 1u << binding;
+                if (br.snapped || empty_vb) g_vb_safe_mask |= 1u << binding;
                 else g_vb_safe_mask &= ~(1u << binding);
                 if (!cur.valid || cur.buf != vbuf[binding] || cur.off != voff[binding] || cur.size != vsize[binding] || cur.stride != vstride[binding]) {
                     cur = {vbuf[binding], voff[binding], vsize[binding], vstride[binding], vb.addr, vb.size, true};
@@ -6724,8 +6731,10 @@ void do_draw_elements(const P_DrawElements& p) {
             geo();
         }
         earlyz_mask_rebuild();   // [nvn] earlyz_mask: the registration mask, derived from what the list just got
+    } else if (p.count == 0) {
+        // Zero indices draw nothing; resolving 0 bytes would mean the rest of the pool.
     } else {
-        BufRef br = resolve_read(p.index_address, static_cast<uint64_t>(p.count) * isz, kReadIndex);
+        BufRef br = resolve_read(p.index_address, index_range_bytes(static_cast<int>(p.type), p.count), kReadIndex);
         bind_index_buffer_cached(br.buffer, br.offset, vk_index_type(static_cast<int>(p.type)));
         const uint32_t inst = std::max<uint32_t>(1, p.instance_count);
         auto geo = [&] { vkCmdDrawIndexed(F->cb, p.count, inst, 0, p.base_vertex, p.base_instance); };

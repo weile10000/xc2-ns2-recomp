@@ -10,6 +10,7 @@
 #pragma once
 #include <cstdint>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace nxrt {
@@ -47,5 +48,7 @@ std::string ini_merge(const std::string& base, const std::string& updates, const
 // Writes `key = value` into config_file_path() (merged as ini_merge does; a temp file renamed over it) and config_set()s it so later reads
 // see it (an environment variable still wins). False, with *err, when there is no ini path or the file cannot be written.
 bool config_write(const char* section, const char* key, const std::string& value, std::string* err = nullptr);
+// Several keys of one section in a single file replacement: all of them are written, or none (the file and the config stay as they were).
+bool config_write_keys(const char* section, const std::vector<std::pair<std::string, std::string>>& kv, std::string* err = nullptr);
 
 }  // namespace nxrt

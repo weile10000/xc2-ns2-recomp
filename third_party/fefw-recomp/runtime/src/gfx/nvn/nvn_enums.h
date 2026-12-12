@@ -20,6 +20,7 @@ VkLogicOp vk_logic_op(int nvn_logic_op);                  // NVNlogicOp (CLEAR..
 VkSampleCountFlagBits vk_sample_count(int samples);       // 0 or 1 -> 1, 2, 4, 8, 16; anything else -> 1
 VkIndexType vk_index_type(int nvn_index_type);            // NVNindexType (UNSIGNED_BYTE -> UINT8, SHORT -> UINT16, INT -> UINT32)
 uint32_t index_size_bytes(int nvn_index_type);            // 1, 2, 4
+uint64_t index_range_bytes(int nvn_index_type, uint32_t count);   // the bytes `count` indices read; 0 for an empty draw
 
 // Primitive topology of a draw. Some NVN primitives have no Vulkan equivalent: LINE_LOOP, TRIANGLE_FAN (supported, listed),
 // QUADS, QUAD_STRIP and POLYGON are not (the replay converts the draw, see needs_conversion).

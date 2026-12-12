@@ -37,6 +37,7 @@
 #include "nxrt/cheats.h"
 #include "nxrt/ftrace.h"
 #include "nxrt/game.h"
+#include "extras/pbr_overlay.h"
 #include "play_display.h"
 #include "nxrt/kernel.h"
 #include "nxrt/svc.h"
@@ -826,6 +827,7 @@ void toggle_fps_counter();       // defined after the settings page host
 
 // Tells the overlay how the frame rate counter should look (the overlay draws it; nothing happens while it is off).
 void apply_fps_counter(const FpsSettings& f) {
+    extras::pbr_overlay_set_lang_zh(f.menu_lang != "en");   // the Graphics Tuner follows the menu language
     G& st = g();
     if (!st.overlay) return;
     gfx::Overlay::CounterConfig c;

@@ -369,4 +369,12 @@ inline std::string_view dynamic_pick_value(uint8_t pick, Mods mods) {
     return kValueGame;
 }
 
+// Prefer a playable "...01" model over a cutscene variant ("...02") from the same drop-in folder.
+inline bool prefer_dropin_model_path(std::string_view existing, std::string_view candidate) {
+    auto is_primary = [](std::string_view path) {
+        return path.size() >= 2 && path.substr(path.size() - 2) == "01";
+    };
+    return !is_primary(existing) && is_primary(candidate);
+}
+
 }  // namespace xc2::wardrobe

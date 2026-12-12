@@ -165,6 +165,10 @@ uint32_t index_size_bytes(int nvn_index_type) {
     }
 }
 
+uint64_t index_range_bytes(int nvn_index_type, uint32_t count) {
+    return static_cast<uint64_t>(count) * index_size_bytes(nvn_index_type);
+}
+
 VkPrimitiveTopology vk_topology(int nvn_draw_primitive) {
     switch (nvn_draw_primitive) {
         case NVN_DRAW_PRIMITIVE_POINTS: return VK_PRIMITIVE_TOPOLOGY_POINT_LIST;

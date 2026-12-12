@@ -631,7 +631,7 @@ TexGpu* create_texture_gpu(Texture* t, float want_scale) {
         g->fmt->nvn == NVN_FORMAT_DEPTH16 &&
         s.type == VK_IMAGE_TYPE_2D && !s.cube && s.samples == 1 &&
         s.base.width == s.base.height && s.base.width >= 256 &&
-        extras::world_override_live().csm_d32_depth) {
+        extras::world_csm_d32_enabled()) {
         static const bool d32_linear_ok = []() {
             VkFormatProperties fp = {};
             vkGetPhysicalDeviceFormatProperties(device().physical(), VK_FORMAT_D32_SFLOAT, &fp);

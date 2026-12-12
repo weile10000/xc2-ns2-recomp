@@ -385,8 +385,9 @@ NVNboolean nvnTextureInitialize(NVNtexture* texture, const NVNtextureBuilder* bu
     }
     // [fs] tag_textures (HANDOVER 87): the guest frame chain that creates a texture, so the UI code building a screen is visible even
     // though the file that supplied the pixels was read on another thread.
+    static const bool tag_textures = nxrt::config_get_bool("fs", "tag_textures", false);
     static std::atomic<int> chain_logs{0};
-    if (chain_logs.fetch_add(1) < 3000) {
+    if (tag_textures && chain_logs.fetch_add(1) < 3000) {
         ::Ctx* c = nxrt::kernel::current_ctx();
         char line[512];
         int len = std::snprintf(line, sizeof line, "texture %u (%dx%d fmt %d) created from%s", t->id, info.width, info.height,

@@ -171,14 +171,23 @@ void ensure_mod_slots(::Ctx* ctx = nullptr) {
     auto append_mod_slot = [](std::vector<ModSlot>& target_vec, size_t max_slots, const char* owner_name,
                               std::string config_val, std::string model_path,
                               std::string label_en, std::string label_zh) {
-        const bool dup = std::any_of(target_vec.begin(), target_vec.end(),
-                                     [&](const ModSlot& existing) { return existing.identity == config_val; });
-        if (dup) return;
+        if (model_path.empty() || model_path.size() > 60) return;
+        for (ModSlot& existing : target_vec) {
+            if (existing.identity == config_val) {
+                if (prefer_dropin_model_path(existing.model_path, model_path)) {
+                    NXLOG_I("wardrobe", "%s: '%s' preferring playable slot %s over variant %s",
+                            owner_name, config_val.c_str(), model_path.c_str(), existing.model_path.c_str());
+                    existing.model_path = std::move(model_path);
+                    std::memcpy(reinterpret_cast<void*>(existing.guest), existing.model_path.c_str(),
+                                existing.model_path.size() + 1);
+                }
+                return;
+            }
+        }
         if (target_vec.size() >= max_slots) {
             NXLOG_W("wardrobe", "%s: option headroom full, ignored mod slot '%s'", owner_name, config_val.c_str());
             return;
         }
-        if (model_path.empty() || model_path.size() > 60) return;
         const uint64_t guest = nxrt::mem::alloc_kernel(64, 16);
         if (!guest) {
             NXLOG_W("wardrobe", "%s: cannot allocate guest memory for mod slot '%s'", owner_name, config_val.c_str());

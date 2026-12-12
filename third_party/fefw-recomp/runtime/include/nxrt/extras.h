@@ -13,6 +13,8 @@
 //             camera matrices and the game's own projection jitter (src/gfx/extras/temporal.h, docs/S14.md). XeSS stays unavailable.
 //   Latency   NVIDIA Reflex (VK_NV_low_latency2) and AMD Anti-Lag 2 (VK_AMD_anti_lag) markers and sleeps around input sampling.
 #pragma once
+#include <algorithm>
+#include <cmath>
 #include <cstdint>
 #include <string>
 #include <vector>
@@ -190,7 +192,7 @@ struct WorldOverrideLive {
     // PIXEL_RATIO table patch stays inert; the End-panel slider remains only for A/B debugging above 1.00.
     float world_lod_scale = 1.0f;
     bool shadow_dist_enable = false;
-    float shadow_dist_scale = 1.0f;
+    float shadow_dist_scale = 1.5f;   // always equal to csm_dist_scale (see WorldTuning)
 
     // Cascaded shadow maps & SunShadowMask bilateral filter (11)
     bool csm_enable = false;
@@ -214,6 +216,33 @@ struct WorldOverrideLive {
 };
 WorldOverrideLive world_override_live();
 void set_world_override_live(const WorldOverrideLive& s, const WorldOverrideLive* before = nullptr);
+
+// The World settings shown in F1, saved as [pbr] grass_distance / shadow_distance / shadow_quality.
+// F1, the Graphics Tuner and the hooks all use these ranges, so the panels cannot drift apart.
+constexpr float kGrassScaleMin = 0.5f, kGrassScaleMax = 4.0f;
+constexpr float kShadowDistMin = 0.5f, kShadowDistMax = 2.5f;
+constexpr float kShadowResMin = 1.0f, kShadowResMax = 4.0f;
+struct WorldTuning {
+    float grass = 1.6f;       // grass_dist_scale
+    float shadow = 1.5f;      // csm_dist_scale, mirrored into shadow_dist_scale
+    float shadow_res = 2.0f;  // csm_res_scale
+};
+// NaN and infinities (from the ini or a typed value) fall back to the default; std::clamp would let NaN through.
+inline float clamp_grass_scale(float v) { return std::isfinite(v) ? std::clamp(v, kGrassScaleMin, kGrassScaleMax) : WorldTuning{}.grass; }
+inline float clamp_shadow_dist(float v) { return std::isfinite(v) ? std::clamp(v, kShadowDistMin, kShadowDistMax) : WorldTuning{}.shadow; }
+inline float clamp_shadow_res(float v) { return std::isfinite(v) ? std::clamp(v, kShadowResMin, kShadowResMax) : WorldTuning{}.shadow_res; }
+WorldTuning world_tuning();
+// Applies live and saves to nxrt.ini; false (with `err`) when the save failed.
+bool set_world_tuning(const WorldTuning& t, std::string* err = nullptr);
+
+// Cheap lock-free checks for hot paths.
+bool world_lod_enabled();
+bool world_csm_enabled();
+bool world_csm_d32_enabled();
+bool world_cloud_enabled();
+bool world_any_override_enabled();
+bool pbr_lighting_enabled();
+bool pbr_sim_sun_enabled();
 
 struct PbrLookDevLive {
     // Off by default: `[pbr] lighting` (F1 > Graphics) is the master switch.

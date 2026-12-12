@@ -300,6 +300,38 @@ std::mutex g_pbr_dbg_mu;
 std::atomic<uint64_t> g_pbr_dbg_seq{0};
 PbrDebugLive g_pbr_debug_live;
 
+// Fast-path flags mirrored from the live structs; published under the struct's mutex so they always match it.
+constexpr uint8_t kWorldFlagLod        = 1u << 0;
+constexpr uint8_t kWorldFlagCsm        = 1u << 1;
+constexpr uint8_t kWorldFlagCsmD32     = 1u << 2;
+constexpr uint8_t kWorldFlagCloud      = 1u << 3;
+constexpr uint8_t kWorldFlagShadowDist = 1u << 4;
+constexpr uint8_t kWorldFlagAny        = 1u << 5;
+
+std::atomic<bool> g_pbr_inited{false};
+std::atomic<uint8_t> g_world_flags_fast{0};
+std::atomic<bool> g_pbr_lighting_fast{false};
+std::atomic<bool> g_pbr_sim_sun_fast{false};
+
+void publish_world_fast(const WorldOverrideLive& w) {
+    uint8_t f = 0;
+    if (w.lod_enable) f |= kWorldFlagLod;
+    if (w.csm_enable) f |= kWorldFlagCsm;
+    if (w.csm_d32_depth) f |= kWorldFlagCsmD32;
+    if (w.cloud_shadow_override) f |= kWorldFlagCloud;
+    if (w.shadow_dist_enable) f |= kWorldFlagShadowDist;
+    if (f != 0 || w.shadow_soft_filter || w.csm_true_sun_angle) f |= kWorldFlagAny;
+    g_world_flags_fast.store(f, std::memory_order_relaxed);
+}
+
+void publish_lookdev_fast(const PbrLookDevLive& s) {
+    g_pbr_lighting_fast.store(s.enabled, std::memory_order_relaxed);
+}
+
+void publish_debug_fast(const PbrDebugLive& s) {
+    g_pbr_sim_sun_fast.store(s.sim_sun_arc, std::memory_order_relaxed);
+}
+
 // Master-switch sync for the F1 > Graphics toggles (`[pbr] lighting`, `[pbr] world`). -1 = not applied yet, so the
 // first frame always applies the value read from nxrt.ini. Edge-triggered: a value change from the panel is kept until
 // the ini switch itself changes again.
@@ -318,13 +350,28 @@ void apply_world_master(WorldOverrideLive& w, bool on) {
     w.cloud_shadow_override = on;
 }
 
+WorldTuning clamped_tuning(WorldTuning t) {
+    t.grass = clamp_grass_scale(t.grass);
+    t.shadow = clamp_shadow_dist(t.shadow);
+    t.shadow_res = clamp_shadow_res(t.shadow_res);
+    return t;
+}
+
+// One shadow distance drives both the cascade splits and the shadow cache range.
+void apply_tuning(WorldOverrideLive& w, const WorldTuning& t) {
+    w.grass_dist_scale = t.grass;
+    w.csm_dist_scale = t.shadow;
+    w.shadow_dist_scale = t.shadow;
+    w.csm_res_scale = t.shadow_res;
+}
+
 void init_pbr_live_once() {
     const char* pbr_env = std::getenv("NXRT_PBR_FORCE_ENABLE");
     const bool force_on = config_get_bool("pbr", "force_enable", false);
     const char* csm_env = std::getenv("NXRT_CSM_FORCE_ENABLE");
     const bool force_csm = csm_env && csm_env[0] && csm_env[0] != '0';
     const char* csm_res_env = std::getenv("NXRT_CSM_FORCE_RES");
-    const float force_csm_res = csm_res_env ? std::clamp(static_cast<float>(std::atof(csm_res_env)), 1.0f, 4.0f) : 0.0f;
+    const float force_csm_res = csm_res_env ? clamp_shadow_res(static_cast<float>(std::atof(csm_res_env))) : 0.0f;
     const char* relink_env = std::getenv("NXRT_PBR_FORCE_RELINK");
     const bool force_relink = relink_env && relink_env[0] && relink_env[0] != '0';
     // Scripted capture overrides (tools\run\play.ps1 -Env @{...}) for headless observation without the End page.
@@ -336,6 +383,11 @@ void init_pbr_live_once() {
 
     {
         std::lock_guard<std::mutex> lk(g_world_ovr_mu);
+        WorldTuning t;
+        t.grass = static_cast<float>(config_get_double("pbr", "grass_distance", t.grass));
+        t.shadow = static_cast<float>(config_get_double("pbr", "shadow_distance", t.shadow));
+        t.shadow_res = static_cast<float>(config_get_double("pbr", "shadow_quality", t.shadow_res));
+        apply_tuning(g_world_override_live, clamped_tuning(t));
         if (force_csm) g_world_override_live.csm_enable = true;
         if (force_csm_res >= 1.0f) g_world_override_live.csm_res_scale = force_csm_res;
     }
@@ -366,16 +418,26 @@ void init_pbr_live_once() {
     // A headless run sets these through the environment; then the F1 switches must not fight them.
     g_sync_lighting_env_locked = (pbr_env && pbr_env[0]) || force_on;
     g_sync_world_env_locked = (csm_env && csm_env[0]) || force_csm;
+    publish_world_fast(g_world_override_live);
+    publish_lookdev_fast(g_pbr_lookdev_live);
+    publish_debug_fast(g_pbr_debug_live);
+    g_pbr_inited.store(true, std::memory_order_release);
+}
+
+inline void ensure_pbr_init() {
+    if (!g_pbr_inited.load(std::memory_order_acquire)) {
+        std::call_once(g_pbr_init_once, init_pbr_live_once);
+    }
 }
 }  // namespace
 
 WorldOverrideLive world_override_live() {
-    std::call_once(g_pbr_init_once, init_pbr_live_once);
+    ensure_pbr_init();
     return live_snapshot<g_world_override_live, g_world_ovr_mu, g_world_ovr_seq>();
 }
 
 void set_world_override_live(const WorldOverrideLive& s, const WorldOverrideLive* before) {
-    std::call_once(g_pbr_init_once, init_pbr_live_once);
+    ensure_pbr_init();
     std::lock_guard lock(g_world_ovr_mu);
     auto next = s;
     if (before) {
@@ -388,41 +450,95 @@ void set_world_override_live(const WorldOverrideLive& s, const WorldOverrideLive
         if (s.cloud_shadow_override == before->cloud_shadow_override) next.cloud_shadow_override = g_world_override_live.cloud_shadow_override;
     }
     g_world_override_live = next;
+    publish_world_fast(next);
     g_world_ovr_seq.fetch_add(1, std::memory_order_release);
 }
 
+WorldTuning world_tuning() {
+    const WorldOverrideLive w = world_override_live();
+    WorldTuning t;
+    t.grass = w.grass_dist_scale;
+    t.shadow = w.csm_dist_scale;
+    t.shadow_res = w.csm_res_scale;
+    return t;
+}
+
+bool set_world_tuning(const WorldTuning& in, std::string* err) {
+    ensure_pbr_init();
+    const WorldTuning t = clamped_tuning(in);
+    {
+        std::lock_guard lock(g_world_ovr_mu);
+        apply_tuning(g_world_override_live, t);
+        publish_world_fast(g_world_override_live);
+        g_world_ovr_seq.fetch_add(1, std::memory_order_release);
+    }
+    auto fmt = [](float v) {
+        char buf[16];
+        std::snprintf(buf, sizeof buf, "%.2f", v);
+        return std::string(buf);
+    };
+    return config_write_keys("pbr", {{"grass_distance", fmt(t.grass)},
+                                     {"shadow_distance", fmt(t.shadow)},
+                                     {"shadow_quality", fmt(t.shadow_res)}}, err);
+}
+
+namespace {
+bool world_flag(uint8_t flag) {
+    ensure_pbr_init();
+    return (g_world_flags_fast.load(std::memory_order_relaxed) & flag) != 0;
+}
+}  // namespace
+
+bool world_lod_enabled() { return world_flag(kWorldFlagLod); }
+bool world_csm_enabled() { return world_flag(kWorldFlagCsm); }
+bool world_csm_d32_enabled() { return world_flag(kWorldFlagCsmD32); }
+bool world_cloud_enabled() { return world_flag(kWorldFlagCloud); }
+bool world_any_override_enabled() { return world_flag(kWorldFlagAny); }
+
+bool pbr_lighting_enabled() {
+    ensure_pbr_init();
+    return g_pbr_lighting_fast.load(std::memory_order_relaxed);
+}
+
+bool pbr_sim_sun_enabled() {
+    ensure_pbr_init();
+    return g_pbr_sim_sun_fast.load(std::memory_order_relaxed);
+}
+
 PbrLookDevLive pbr_lookdev_live() {
-    std::call_once(g_pbr_init_once, init_pbr_live_once);
+    ensure_pbr_init();
     return live_snapshot<g_pbr_lookdev_live, g_lookdev_mu, g_lookdev_seq>();
 }
 
 void set_pbr_lookdev_live(const PbrLookDevLive& s, const PbrLookDevLive* before) {
-    std::call_once(g_pbr_init_once, init_pbr_live_once);
+    ensure_pbr_init();
     std::lock_guard lock(g_lookdev_mu);
     auto next = s;
     if (before) {
         if (s.enabled == before->enabled) next.enabled = g_pbr_lookdev_live.enabled;
     }
     g_pbr_lookdev_live = next;
+    publish_lookdev_fast(next);
     g_lookdev_seq.fetch_add(1, std::memory_order_release);
 }
 
 PbrDebugLive pbr_debug_live() {
-    std::call_once(g_pbr_init_once, init_pbr_live_once);
+    ensure_pbr_init();
     return live_snapshot<g_pbr_debug_live, g_pbr_dbg_mu, g_pbr_dbg_seq>();
 }
 
 void set_pbr_debug_live(const PbrDebugLive& s) {
-    std::call_once(g_pbr_init_once, init_pbr_live_once);
+    ensure_pbr_init();
     std::lock_guard lock(g_pbr_dbg_mu);
     g_pbr_debug_live = s;
+    publish_debug_fast(s);
     g_pbr_dbg_seq.fetch_add(1, std::memory_order_release);
 }
 
 void pbr_sync_toggles() {
-    static std::mutex sync_mu;
+    static std::mutex sync_mu;   // called from more than one thread
     std::lock_guard sync(sync_mu);
-    std::call_once(g_pbr_init_once, init_pbr_live_once);
+    ensure_pbr_init();
     if (!g_sync_lighting_env_locked) {
         const bool want = config_get_bool("pbr", "lighting", false);
         const int v = want ? 1 : 0;
@@ -430,6 +546,7 @@ void pbr_sync_toggles() {
             g_sync_lighting_last = v;
             std::lock_guard lock(g_lookdev_mu);
             g_pbr_lookdev_live.enabled = want;
+            publish_lookdev_fast(g_pbr_lookdev_live);
             g_lookdev_seq.fetch_add(1, std::memory_order_release);
         }
     }
@@ -440,6 +557,7 @@ void pbr_sync_toggles() {
             g_sync_world_last = v;
             std::lock_guard lock(g_world_ovr_mu);
             apply_world_master(g_world_override_live, want);
+            publish_world_fast(g_world_override_live);
             g_world_ovr_seq.fetch_add(1, std::memory_order_release);
         }
     }

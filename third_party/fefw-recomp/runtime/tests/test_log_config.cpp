@@ -12,6 +12,7 @@
 #include <cstring>
 #include <string>
 #include <thread>
+#include <utility>
 #include <vector>
 
 NXTEST_GROUP(log_config)
@@ -463,6 +464,44 @@ NXTEST(config_load_file_roundtrip_and_missing) {
     std::remove(p.c_str());
     CHECK(!config_load_file(p.c_str()));  // missing file: false, and the config is left empty
     CHECK(config_get_int("file", "val", 0) == 0);
+    config_clear();
+}
+
+// A locked ini: nothing is written and the old values stay; the retry writes every key, and a reload reads them back.
+NXTEST(config_write_keys_all_or_nothing) {
+    const std::string p = temp_path("cfgw");
+    REQUIRE(!p.empty());
+    clear_env();
+    const std::string original = "; mine\n[pbr]\ngrass_distance = 1.00\n";
+    std::FILE* f = std::fopen(p.c_str(), "wb");
+    REQUIRE(f != nullptr);
+    std::fputs(original.c_str(), f);
+    std::fclose(f);
+    REQUIRE(config_load_file(p.c_str()));
+    const std::vector<std::pair<std::string, std::string>> kv = {
+        {"grass_distance", "2.00"}, {"shadow_distance", "1.50"}, {"shadow_quality", "3.00"}};
+
+    HANDLE lock = CreateFileA(p.c_str(), GENERIC_READ, 0, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    REQUIRE(lock != INVALID_HANDLE_VALUE);
+    std::string err;
+    CHECK(!config_write_keys("pbr", kv, &err));
+    CHECK(!err.empty());
+    CloseHandle(lock);
+    CHECK(read_file(p) == original);
+    CHECK(config_get_double("pbr", "grass_distance", 0) == 1.0);
+    CHECK(config_get_double("pbr", "shadow_quality", 0) == 0.0);
+
+    err.clear();
+    CHECK(config_write_keys("pbr", kv, &err));
+    CHECK(err.empty());
+    CHECK(read_file(p).rfind("; mine", 0) == 0);
+    config_clear();
+    CHECK(config_load_file(p.c_str()));
+    CHECK(config_get_double("pbr", "grass_distance", 0) == 2.0);
+    CHECK(config_get_double("pbr", "shadow_distance", 0) == 1.5);
+    CHECK(config_get_double("pbr", "shadow_quality", 0) == 3.0);
+    std::remove(p.c_str());
+    std::remove((p + ".tmp").c_str());
     config_clear();
 }
 

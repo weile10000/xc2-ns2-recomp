@@ -108,7 +108,8 @@ bool read_guest(uint64_t addr, T& out) {
 
 void hook_lod_simd_v2_sq(::Ctx* c, uint64_t, void*) {
     const Config cfg = load_snapshot();
-    const float m = effective_lod_mult(cfg);
+    if (!cfg.draw_distance) return;
+    const float m = cfg.lod_dist_mult;
     if (m > kMultEpsilon && c->v[2].f[0] > 0.0f && c->v[2].f[0] < kSentinelDist) {
         c->v[2].f[0] *= (m * m);
     }
@@ -116,13 +117,15 @@ void hook_lod_simd_v2_sq(::Ctx* c, uint64_t, void*) {
 
 void hook_lod_bvh_sq(::Ctx* c, uint64_t, void*) {
     const Config cfg = load_snapshot();
-    const float m = effective_lod_mult(cfg);
+    if (!cfg.draw_distance) return;
+    const float m = cfg.lod_dist_mult;
     c->v[2].f[0] = scale_map_lod_dist_sq(c->v[2].f[0], m, cfg.lod_smart_cap);
 }
 
 void hook_lod_reg_lin(::Ctx* c, uint64_t, void* user) {
     const Config cfg = load_snapshot();
-    const float m = effective_lod_mult(cfg);
+    if (!cfg.draw_distance) return;
+    const float m = cfg.lod_dist_mult;
     const int vreg = static_cast<int>(reinterpret_cast<uintptr_t>(user));
     if (m > kMultEpsilon && c->v[vreg].f[0] > 0.0f && c->v[vreg].f[0] < kSentinelDist) {
         c->v[vreg].f[0] *= m;
@@ -131,7 +134,8 @@ void hook_lod_reg_lin(::Ctx* c, uint64_t, void* user) {
 
 void hook_lod_map_smart(::Ctx* c, uint64_t, void* user) {
     const Config cfg = load_snapshot();
-    const float m = effective_lod_mult(cfg);
+    if (!cfg.draw_distance) return;
+    const float m = cfg.lod_dist_mult;
     const int vreg = static_cast<int>(reinterpret_cast<uintptr_t>(user));
     c->v[vreg].f[0] = scale_map_lod_dist(c->v[vreg].f[0], m, cfg.lod_smart_cap);
 }
@@ -144,7 +148,8 @@ void hook_lod_shadow_pass(::Ctx* c, uint64_t, void*) {
 
 void hook_lod_stream_v0(::Ctx* c, uint64_t, void*) {
     const Config cfg = load_snapshot();
-    const float m = effective_lod_mult(cfg);
+    if (!cfg.draw_distance) return;
+    const float m = cfg.lod_dist_mult;
     if (m > kMultEpsilon && c->v[0].f[0] > 0.0f && c->v[0].f[0] < kSentinelDist) {
         c->v[0].f[0] *= (m > kStreamMaxMult) ? kStreamMaxMult : m;
     }
@@ -249,6 +254,7 @@ void hook_grass_cam_inval(::Ctx* c, uint64_t, void*) {
 
 void hook_npc_pop_thresh(::Ctx* c, uint64_t addr, void* user) {
     const Config cfg = load_snapshot();
+    if (!cfg.draw_distance) return;
     const uint64_t packed = reinterpret_cast<uintptr_t>(user);
     const int vreg = static_cast<int>(packed & 0xFFu);
     const auto kind = static_cast<NpcPopKind>((packed >> 8) & 0xFFu);

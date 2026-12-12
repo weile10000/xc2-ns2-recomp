@@ -114,7 +114,7 @@ inline 710082a928      # DrMdoCtlSeamAll::reqReadMpf after w25=+40.0f/w26=-40.0f
 inline 7100832528      # DrMdoCtlMpfAutoMgr::init before alloc(0x2e5a20) (add 12 MB extra grass instance pool)
 inline 7100832578      # DrMdoCtlMpfAutoMgr::init after w10=0x2c0000 (redirect [mgr+232] to +0x2e5a20, size=12 MB)
 inline 71007fdc70      # DrMdoCtlMpf::uploadFadeUbo after ldp s0,s1,[x23,#0x18] (scale GPU grass fade_start/fade_end)
-inline 7100802a94      # DrMdoCtlMpfAuto::updateGrid10m after s0=-30.0f (scale dense grass inner radius 30m * gs)
+inline 7100801e18      # DrMdoCtlMpfAuto::updateGrid fine (mode 3) after the radius pick (grass blades: 50.0f hard-coded)
 inline 7100892408      # DrMdoCtlSeamMpf::init before alloc (add 0x8300 bytes for 256-slot subtile pool)
 inline 710089263c      # DrMdoCtlSeamMpf::init before epilogue ldp (repoint node+0x98/0xa8/0xb0/0xb8 to 256-slot pool)
 inline 7100893d1c      # DrMdoCtlSeamMpf::reqSubTiles after fadd s3,s0,s0 (scale +-60m subtile active box)

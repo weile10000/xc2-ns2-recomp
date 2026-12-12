@@ -463,6 +463,14 @@ NXTEST(unknown_sample_count_defaults_and_counts) {
     CHECK_EQ(unknown_enum_count(), before + 2);
 }
 
+// An empty indexed draw reads no bytes, so the replay skips its read checks; three 16-bit indices read 6.
+NXTEST(index_range_bytes_empty_and_short) {
+    CHECK_EQ(index_range_bytes(NVN_INDEX_TYPE_UNSIGNED_SHORT, 0), 0ull);
+    CHECK_EQ(index_range_bytes(NVN_INDEX_TYPE_UNSIGNED_SHORT, 3), 6ull);
+    CHECK_EQ(index_range_bytes(NVN_INDEX_TYPE_UNSIGNED_BYTE, 3), 3ull);
+    CHECK_EQ(index_range_bytes(NVN_INDEX_TYPE_UNSIGNED_INT, 3), 12ull);
+}
+
 NXTEST(unknown_index_type_defaults_and_counts) {
     const uint64_t before = unknown_enum_count();
     CHECK_EQ(static_cast<int>(vk_index_type(NVN_INDEX_TYPE_LARGE)), static_cast<int>(VK_INDEX_TYPE_UINT16));

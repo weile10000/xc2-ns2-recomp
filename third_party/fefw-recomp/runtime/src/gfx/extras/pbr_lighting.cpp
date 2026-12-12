@@ -1036,7 +1036,7 @@ CameraInfo active_camera(int* out_src = nullptr) {
 }  // namespace
 
 bool pbr_lighting_wanted() {
-    return pbr_lookdev_live().enabled;
+    return pbr_lighting_enabled();
 }
 
 void pbr_set_toon_grad_tables(const ToonGradTables& tables) {

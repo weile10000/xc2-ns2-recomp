@@ -14,6 +14,7 @@
 #include <cstdio>
 #include <cstring>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "imgui.h"
@@ -1404,14 +1405,14 @@ void tab_graphics(const LiveStatus& live, Page& p, float bottom_h) {
     }
     {
         // Two experimental masters, persisted in nxrt.ini. The title layer calls extras::pbr_sync_toggles() once per frame,
-        // which applies a change to the live state; the End panel still tunes everything in detail and keeps its presets.
+        // which applies a change to the live state; the Graphics Tuner (End) still tunes everything in detail and keeps its presets.
         bool pbr_light = config_get_bool("pbr", "lighting", false);
         if (card_toggle("pbr_light", "PBR 光照增强 (实验)", "PBR lighting (experimental)",
                         "开启：用原生 G-Buffer 的 SSGI 全局光照、SSR 屏幕反射、XeGTAO、接触阴影与时域降噪替换游戏的光照合成。\n\n"
-                        "关闭（默认）：完全走原版渲染。游玩中可随时切换；细调滑块、调试视图、A/B 对比与预设仍在 [End] 面板。写入 [pbr] lighting。",
+                        "关闭（默认）：完全走原版渲染。游玩中可随时切换；细调滑块、调试视图、A/B 对比与预设仍在「画面增强与实时调光」面板 (End)。写入 [pbr] lighting。",
                         "On: replaces the game's lighting composite with native G-Buffer SSGI, SSR, XeGTAO, contact shadows and "
                         "temporal denoising.\n\nOff (default): stock rendering. Applies live; the detail sliders, debug views, "
-                        "A/B split and presets stay on the [End] panel. Writes [pbr] lighting.",
+                        "A/B split and presets stay in the Graphics Tuner (End). Writes [pbr] lighting.",
                         &pbr_light, false, true)) {
             std::string err;
             if (!config_write("pbr", "lighting", pbr_light ? "true" : "false", &err)) {
@@ -1423,11 +1424,13 @@ void tab_graphics(const LiveStatus& live, Page& p, float bottom_h) {
         }
         bool pbr_world = config_get_bool("pbr", "world", false);
         if (card_toggle("pbr_world", "世界视距 / 草地 / 阴影 (实验)", "World LOD / grass / shadows (experimental)",
-                        "开启：模型与道具视距、程序化草地流送、级联阴影（CSM）、D32 阴影深度与云影整形的整套世界侧增强。\n\n"
-                        "关闭（默认）：原版视距与阴影。与上面的光照开关互相独立；写入 [pbr] world。",
-                        "On: the world-side set - model/prop LOD distance, procedural grass streaming, cascaded shadow maps "
-                        "(CSM), D32 shadow depth and cloud-shadow shaping.\n\nOff (default): stock distances and shadows. "
-                        "Independent of the lighting switch above; writes [pbr] world.",
+                        "开启：程序化草地流送、级联阴影（CSM）、D32 阴影深度与云影整形的整套世界侧增强。模型与道具视距由「玩法」页的"
+                        "「高画质视距增强」控制。\n\n"
+                        "关闭（默认）：原版视距与阴影。开启后可在下方调整草地视距、阴影距离与阴影清晰度。与上面的光照开关互相独立；写入 [pbr] world。",
+                        "On: the world-side set - procedural grass streaming, cascaded shadow maps (CSM), D32 shadow depth and "
+                        "cloud-shadow shaping. Model and prop draw distance is Extended draw distance on the Gameplay page. "
+                        "When on, grass distance, shadow distance and shadow quality can be set below.\n\n"
+                        "Off (default): stock distances and shadows. Independent of the lighting switch above; writes [pbr] world.",
                         &pbr_world, false, true)) {
             std::string err;
             if (!config_write("pbr", "world", pbr_world ? "true" : "false", &err)) {
@@ -1437,10 +1440,67 @@ void tab_graphics(const LiveStatus& live, Page& p, float bottom_h) {
                                         : tr("世界视距与阴影已关闭（原版）", "World LOD/shadows off (stock)"), false);
             }
         }
-        if (card_button("pbr_open_panel", "打开 End 调参面板", "Open the End tuner panel",
+        if (pbr_world) {
+            ImGui::Indent(px(22.0f));
+            extras::WorldTuning t = extras::world_tuning();
+            bool tuned = false;
+            double grass = t.grass, shadow = t.shadow;
+            if (card_slider_f("pbr_grass", "草地视距", "Grass distance",
+                              "草地与植被的绘制距离（原版 1.00x）。刚开启世界开关时，需下次读图后才完全生效。写入 [pbr] grass_distance。",
+                              "How far grass and plants are drawn (stock 1.00x). Right after switching World on, "
+                              "the full distance arrives with the next area load. Writes [pbr] grass_distance.",
+                              &grass, extras::kGrassScaleMin, extras::kGrassScaleMax, 0.1, "%.2fx", false, true)) {
+                t.grass = static_cast<float>(grass);
+                tuned = true;
+            }
+            if (card_slider_f("pbr_shadow_dist", "阴影距离", "Shadow distance",
+                              "阴影的绘制距离（原版 1.00x），级联切换与阴影缓存一起调整。越远越耗 GPU。写入 [pbr] shadow_distance。",
+                              "How far out shadows are drawn (stock 1.00x); moves the cascade splits and the shadow "
+                              "cache together. Farther costs more GPU time. Writes [pbr] shadow_distance.",
+                              &shadow, extras::kShadowDistMin, extras::kShadowDistMax, 0.1, "%.2fx", false, true)) {
+                t.shadow = static_cast<float>(shadow);
+                tuned = true;
+            }
+            // F1 offers 1x / 2x / 4x. A value set in between in the Graphics Tuner is listed as it is, so F1 never shows a
+            // different resolution than the one in use.
+            std::vector<std::pair<float, std::string>> res_choices = {
+                {1.0f, tr("1x（原版 1024）", "1x (stock, 1024)")},
+                {2.0f, tr("2x（2048）", "2x (2048)")},
+                {4.0f, tr("4x（4096）", "4x (4096)")},
+            };
+            auto res_at = std::find_if(res_choices.begin(), res_choices.end(),
+                                       [&t](const auto& c) { return std::fabs(c.first - t.shadow_res) < 0.005f; });
+            if (res_at == res_choices.end()) {
+                char label[32];
+                std::snprintf(label, sizeof label, "%.2fx (%ld)", t.shadow_res, std::lround(1024.0f * t.shadow_res));
+                res_at = res_choices.insert(std::find_if(res_choices.begin(), res_choices.end(),
+                                                         [&t](const auto& c) { return c.first > t.shadow_res; }),
+                                            {t.shadow_res, label});
+            }
+            int res = static_cast<int>(res_at - res_choices.begin());
+            std::vector<std::string> res_labels;
+            for (const auto& c : res_choices) res_labels.push_back(c.second);
+            if (card_choice_vec("pbr_shadow_res", "阴影清晰度", "Shadow quality",
+                                "阴影贴图分辨率。越高阴影越锐利，GPU 开销越大；4x 较重。在画面增强面板中设置的中间值会按实际数值显示。"
+                                "写入 [pbr] shadow_quality。",
+                                "Shadow map resolution. Higher is sharper and costs more GPU time; 4x is heavy. A value set in "
+                                "between in the Graphics Tuner is shown as it is. Writes [pbr] shadow_quality.",
+                                &res, res_labels, false, true)) {
+                t.shadow_res = res_choices[static_cast<size_t>(res)].first;
+                tuned = true;
+            }
+            if (tuned) {
+                std::string err;
+                if (!extras::set_world_tuning(t, &err)) {
+                    set_notice(p, std::string(tr("无法写入 pbr 世界设置：", "Could not save the World settings: ")) + err, true);
+                }
+            }
+            ImGui::Unindent(px(22.0f));
+        }
+        if (card_button("pbr_open_panel", "打开画面增强面板 (End)", "Open the Graphics Tuner (End)",
                         "立即关闭 F1 设置窗并在屏幕右侧呼出半透明调参面板（与游戏内按 End 键相同）。面板里改动本次运行有效，"
                         "要长期保留请保存为预设。",
-                        "Closes the F1 menu and opens the translucent tuner on the right (same as pressing End in-game). "
+                        "Closes the F1 menu and opens the Graphics Tuner on the right (same as pressing End in-game). "
                         "Panel edits live in this run; save a preset to keep them.",
                         "End")) {
             if (g_menu_ov) {

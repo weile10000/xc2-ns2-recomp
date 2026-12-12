@@ -237,25 +237,36 @@ std::string config_file_path() {
     return g_file;
 }
 
+namespace {
+
+// A value parse_line would cut (a comment character after a space, edge spaces, a leading quote) is written quoted.
+std::string ini_value(const std::string& value) {
+    bool quote = !value.empty() && (is_space(value.front()) || is_space(value.back()) || value.front() == '"');
+    for (size_t i = 1; i < value.size() && !quote; ++i) quote = (value[i] == ';' || value[i] == '#') && is_space(value[i - 1]);
+    return quote ? "\"" + value + "\"" : value;
+}
+
+}  // namespace
+
 bool config_write(const char* section, const char* key, const std::string& value, std::string* err) {
+    return config_write_keys(section, {{S(key), value}}, err);
+}
+
+bool config_write_keys(const char* section, const std::vector<std::pair<std::string, std::string>>& kv, std::string* err) {
     namespace fs = std::filesystem;
     const std::string path = config_file_path();
     if (path.empty()) {
         if (err) *err = "no ini file in use";
         return false;
     }
-    // A value parse_line would cut (a comment character after a space, edge spaces, a leading quote) is written quoted.
-    std::string v = value;
-    bool quote = !v.empty() && (is_space(v.front()) || is_space(v.back()) || v.front() == '"');
-    for (size_t i = 1; i < v.size() && !quote; ++i) quote = (v[i] == ';' || v[i] == '#') && is_space(v[i - 1]);
-    if (quote) v = "\"" + v + "\"";
     std::string base;
     {
         std::ifstream in(path, std::ios::binary);
         if (in) base.assign(std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>());
     }
     const std::string sec = S(section);
-    const std::string upd = (sec.empty() ? std::string() : "[" + sec + "]\n") + S(key) + " = " + v + "\n";
+    std::string upd = sec.empty() ? std::string() : "[" + sec + "]\n";
+    for (const auto& [key, value] : kv) upd += key + " = " + ini_value(value) + "\n";
     const std::string text = ini_merge(base, upd);
     const std::string tmp = path + ".tmp";
     {
@@ -281,7 +292,7 @@ bool config_write(const char* section, const char* key, const std::string& value
         if (err) *err = "cannot replace " + path + ": " + ec.message();
         return false;
     }
-    config_set(section, key, value.c_str());
+    for (const auto& [key, value] : kv) config_set(section, key.c_str(), value.c_str());
     return true;
 }
 
