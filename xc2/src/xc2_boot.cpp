@@ -53,6 +53,7 @@
 #include "xc2_weapon_transmog.h"
 #include "voice/xc2_voice_overlay.h"
 
+#include "aegis/xc2_dual_aegis.h"
 #include "boot/xc2_shader_prepare.h"
 #include "diag/xc2_probes.h"
 #include "display/xc2_native_res.h"
@@ -469,6 +470,9 @@ int main(int argc, char **argv) {
     }
     xc2::display::arm_301(main_base);
     xc2::party::arm_301(main_base);
+    if (retail_301) {
+        xc2::aegis::arm_301(main_base);
+    }
     xc2::wardrobe::arm_301(main_base);
     xc2::weapon_transmog::arm_301(main_base);
     xc2::env_debug::arm_301(main_base);

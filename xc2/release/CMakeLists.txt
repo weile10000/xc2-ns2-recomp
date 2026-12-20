@@ -68,6 +68,7 @@ message(STATUS "nxrt: libvorbis ${NXRT_VORBIS_LIB} (movie audio)")
 
 add_library(xc2_rt SHARED
     "${XC2_ROOT}/xc2/src/xc2_boot.cpp"
+    "${XC2_ROOT}/xc2/src/aegis/xc2_dual_aegis.cpp"
     "${XC2_ROOT}/xc2/src/boot/xc2_shader_prepare.cpp"
     "${XC2_ROOT}/xc2/src/diag/xc2_probes.cpp"
     "${XC2_ROOT}/xc2/src/display/xc2_native_res.cpp"
