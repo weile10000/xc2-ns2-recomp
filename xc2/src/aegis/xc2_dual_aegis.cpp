@@ -47,6 +47,7 @@ constexpr uint64_t kRvaSetupEnterGameObj       = 0x312940ull;  // GfGameObj::set
 constexpr uint64_t kRvaSetupLeaveGameObj       = 0x312ac0ull;  // GfGameObj::setupLeaveGameObj(handle, fade_sec)
 constexpr uint64_t kRvaGetObj                  = 0x6335f0ull;  // GfObjUtil::getObj(handle)
 constexpr uint64_t kRvaCopyTransformToSetup    = 0x6350c0ull;  // GfObjUtil::copyTransformToSetup(handle, Vec3* pos, Vec3* rot)
+constexpr uint64_t kRvaSetActorIsPlayer        = 0x5f47a0ull;  // GfComPropertyPc::setPlayer(bool) (clears bit 10 / 0x400)
 constexpr uint64_t kRvaTaskFieldSensorExecute  = 0x5d6c40ull;  // virtual gf::pc::TaskFieldSensor::execute(ai::BlackBoard&)
 constexpr uint64_t kRvaAiCtrlUpdate            = 0x5f5200ull;  // virtual AICtrl::update(this, ctx, GfComPropertyPc*)
 constexpr uint64_t kRvaFormationSingleton      = 0x1070fd0ull; // gf::GfGamePlayerFormation::s_instance
@@ -142,6 +143,7 @@ uint64_t g_main_base = 0;
 std::atomic<bool> g_hooks_armed{false};
 std::atomic<bool> g_env_forced{false};
 std::atomic<bool> g_enabled{false};
+std::atomic<bool> g_ever_activated{false};
 nxrt::GuestFn g_orig_game_applet_update = nullptr;
 nxrt::GuestFn g_orig_task_field_sensor_execute = nullptr;
 nxrt::GuestFn g_orig_ai_ctrl_update = nullptr;
@@ -483,17 +485,13 @@ void tick_dual_aegis(::Ctx* c) {
         return;
     }
 
-    // 5. Query Rex, Pyra (slot 0), Mythra (slot 3), and which Aegis is currently active.
-    const ::Ctx saved_mythra = *c;
-    c->x[31] = scratch;
-    const bool mythra_active = game::is_mythra_active_on_rex(c);
-    *c = saved_mythra;
-
+    // 5. Query Rex, live active Blade (-1), Pyra (slot 0), and Mythra (slot 3).
+    // Only activate Dual Aegis when Rex's CURRENTLY active Blade is actually Pyra or Mythra so
+    // switching to other Blades (e.g. via [xc2] party_switch) never gets hijacked back to Pyra/Mythra!
     const uint64_t rex_h = call_get_party_handle(c, static_cast<uint32_t>(rex_slot), 0u);
+    const uint64_t cur_active_h = call_get_handle_blade(c, static_cast<uint32_t>(rex_slot), -1);
     const uint64_t pyra_h = call_get_handle_blade(c, static_cast<uint32_t>(rex_slot), kBladeSlotPyra);
     const uint64_t mythra_h = call_get_handle_blade(c, static_cast<uint32_t>(rex_slot), kBladeSlotMythra);
-    const uint64_t active_h = mythra_active ? mythra_h : pyra_h;
-    const uint64_t other_h = mythra_active ? pyra_h : mythra_h;
 
     if (rex_h == 0 || rex_h == kInvalidHandle ||
         pyra_h == 0 || pyra_h == kInvalidHandle ||
@@ -501,6 +499,31 @@ void tick_dual_aegis(::Ctx* c) {
         pyra_h == mythra_h) {
         if (g_state.active) deactivate_companion(c, "handles_missing", false);
         log_skip_once(25u, "Rex/Pyra/Mythra handles unavailable (Mythra not unlocked or loading)");
+        return;
+    }
+
+    const bool active_is_pyra = (cur_active_h == pyra_h);
+    const bool active_is_mythra = (cur_active_h == mythra_h);
+    if (!active_is_pyra && !active_is_mythra) {
+        if (g_state.active) deactivate_companion(c, "other_blade_active", false);
+        log_skip_once(29u, "Rex currently has a non-Aegis Blade active");
+        return;
+    }
+
+    const bool mythra_active = active_is_mythra;
+    const uint64_t active_h = cur_active_h;
+    const uint64_t other_h = mythra_active ? pyra_h : mythra_h;
+
+    // When [xc2] party_switch sets Pyra or Mythra as the player-controlled leader (formation slot 0),
+    // the game instantiates both Aegis forms with PlayerCtrl (no AICtrl). Pause Dual Aegis while
+    // Pyra/Mythra is personally controlled so player control is never stolen, and resume seamlessly
+    // the moment control returns to Rex or any other Driver.
+    const uint64_t formation = deref_ptr(g_main_base + kRvaFormationSingleton);
+    uint64_t leader_h = kInvalidHandle;
+    if (formation && read_guest(formation + kOffFormationMembers + 0x08ull, leader_h) &&
+        (leader_h == pyra_h || leader_h == mythra_h)) {
+        if (g_state.active) deactivate_companion(c, "aegis_is_leader", false);
+        log_skip_once(30u, "Pyra/Mythra is currently player-controlled leader (party_switch)");
         return;
     }
 
@@ -638,7 +661,27 @@ void tick_dual_aegis(::Ctx* c) {
         }
     }
 
-    // Phase B: Object & GfComProperty are resident; run setupEnterGameObj and bind formation slot 6.
+    // Phase B: Object & GfComProperty are resident.
+    // Assign companion slot 6 and clear is_player BEFORE setupEnterGameObj so that when [xc2] party_switch
+    // has Pyra/Mythra as leader (orig_hier == 0), waking the sibling Aegis keeps it as an AI follower and
+    // never steals player control!
+    uint32_t rex_hier = 0;
+    uint32_t orig_hier = 0;
+    read_guest(rex_prop + kOffPropPcHierarchy, rex_hier);
+    read_guest(other_prop + kOffPropPcHierarchy, orig_hier);
+
+    backup_formation_slot6();
+    write_guest(other_prop + kOffPropPcHierarchy, kCompanionFormationSlot);
+    write_formation_slot6(static_cast<int32_t>(rex_hier), other_h, 0u);
+    {
+        const ::Ctx saved = *c;
+        c->x[31] = scratch;
+        c->x[0] = other_prop;
+        c->x[1] = 0u;
+        nxrt::dispatch_call(c, g_main_base + kRvaSetActorIsPlayer);
+        *c = saved;
+    }
+
     {
         const ::Ctx saved = *c;
         c->x[31] = scratch;
@@ -648,12 +691,7 @@ void tick_dual_aegis(::Ctx* c) {
         *c = saved;
     }
 
-    uint32_t rex_hier = 0;
-    uint32_t orig_hier = 0;
-    read_guest(rex_prop + kOffPropPcHierarchy, rex_hier);
-    read_guest(other_prop + kOffPropPcHierarchy, orig_hier);
-
-    backup_formation_slot6();
+    // Re-assert slot 6 & non-player after setupEnterGameObj in case it refreshed hierarchy.
     write_guest(other_prop + kOffPropPcHierarchy, kCompanionFormationSlot);
     write_formation_slot6(static_cast<int32_t>(rex_hier), other_h, 0u);
 
@@ -663,6 +701,7 @@ void tick_dual_aegis(::Ctx* c) {
     g_state.has_locked_target = true;
 
     g_state.active = true;
+    g_ever_activated.store(true, std::memory_order_relaxed);
     g_state.waking_handle = kInvalidHandle;
     g_state.waking_ticks = 0;
     g_state.other_handle = other_h;
@@ -790,7 +829,10 @@ void wrap_task_field_sensor_execute(::Ctx* c) {
 void wrap_ai_ctrl_update(::Ctx* c) {
     uint64_t masked_prop = 0;
     uint32_t saved_hier = 0;
-    if (c && g_main_base && (g_state.active || g_enabled.load(std::memory_order_relaxed))) {
+    // Keep guard active for the rest of the session once Dual Aegis has ever been activated so
+    // toggling [xc2] dual_aegis off live never lets a trailing follow_idx == -1 tick slip into f_71005d7780.
+    if (c && g_main_base &&
+        (g_state.active || g_enabled.load(std::memory_order_relaxed) || g_ever_activated.load(std::memory_order_relaxed))) {
         const uint64_t prop = c->x[2];
         const uint64_t formation = deref_ptr(g_main_base + kRvaFormationSingleton);
         uint32_t hier = 0;
@@ -838,7 +880,7 @@ void arm_301(uint64_t main_base) {
     constexpr uint64_t kRequiredRvas[] = {
         kRvaGameAppletUpdate, kRvaGetHandleDriver, kRvaGetHandleBlade,
         kRvaEnterStayObject, kRvaSetupEnterGameObj, kRvaSetupLeaveGameObj,
-        kRvaGetObj, kRvaCopyTransformToSetup, kRvaTaskFieldSensorExecute,
+        kRvaGetObj, kRvaCopyTransformToSetup, kRvaSetActorIsPlayer, kRvaTaskFieldSensorExecute,
         kRvaAiCtrlUpdate, kRvaUiGetWindowId, kRvaUiOpenRootHandle,
         kRvaUiCloseObjectHandle,
     };

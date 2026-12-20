@@ -64,6 +64,7 @@
 #include "grass/xc2_seam_grass.h"
 #include "input/xc2_live_input.h"
 #include "pbr/xc2_pbr_lighting.h"
+#include "physics/xc2_bone_probe.h"
 #include "play/xc2_play_defaults.h"
 
 // The build the log reports. Both build paths fill this in: tools\build\build-boot.ps1 and xc2\release\CMakeLists.txt
@@ -472,6 +473,7 @@ int main(int argc, char **argv) {
     xc2::party::arm_301(main_base);
     if (retail_301) {
         xc2::aegis::arm_301(main_base);
+        xc2::physics::arm_301(main_base);
     }
     xc2::wardrobe::arm_301(main_base);
     xc2::weapon_transmog::arm_301(main_base);

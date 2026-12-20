@@ -237,6 +237,24 @@ const nxrt::play::GameToggle kXc2Toggles[] = {
         true,
     },
     {
+        "xpbd_phys",
+        "xc2",
+        "xpbd_physics",
+        false,
+        "XPBD 骨骼物理（发丝与布料）",
+        "XPBD Hair & Cloth Physics",
+        "开启：对当前队伍角色的发丝、披风与飘带启用 4 子步世界空间 XPBD 骨骼物理，联动角色奔跑惯性、原生实时风场与 5 组身体/双肩防穿模胶囊体，"
+        "并自动静音重叠的原生弹簧骨；过场动画期间平滑淡出恢复原版手 K 动画。写入 [xc2] xpbd_physics，实时生效。",
+        "On: enables 4-substep world-space XPBD skeleton physics for party hair, mantles, and ribbons driven by movement inertia, live WindManager gusts, "
+        "per-material chain tuning, and 5 body/shoulder/head collision capsules while muting overlapping native spring bones; smoothly fades out during cutscenes. "
+        "Writes [xc2] xpbd_physics; applies live.",
+        "XPBD 骨骼物理已开启",
+        "XPBD hair & cloth physics on",
+        "XPBD 骨骼物理已关闭（原版弹簧骨）",
+        "XPBD hair & cloth physics off (stock dynamics)",
+        true,
+    },
+    {
         "wardrobe",
         "xc2",
         "wardrobe",

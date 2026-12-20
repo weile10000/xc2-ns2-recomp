@@ -79,6 +79,7 @@ add_library(xc2_rt SHARED
     "${XC2_ROOT}/xc2/src/grass/xc2_seam_grass.cpp"
     "${XC2_ROOT}/xc2/src/input/xc2_live_input.cpp"
     "${XC2_ROOT}/xc2/src/pbr/xc2_pbr_lighting.cpp"
+    "${XC2_ROOT}/xc2/src/physics/xc2_bone_probe.cpp"
     "${XC2_ROOT}/xc2/src/play/xc2_play_defaults.cpp"
     "${XC2_ROOT}/xc2/src/x2_opus301.cpp"
     "${XC2_ROOT}/xc2/src/x2_audio301.cpp"
