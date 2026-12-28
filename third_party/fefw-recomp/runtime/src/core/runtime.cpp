@@ -142,7 +142,7 @@ std::string summary() {
     s += "hle: " + std::to_string(hle_count()) + " thunks, " + std::to_string(stubs) + " logging stubs (" + std::to_string(called_stubs) + " called)\n";
     {
         eh::Stats e = eh::stats();
-        s += "lifted modules: " + std::to_string(nxmodules().size()) + ", imports through the registry: " + std::to_string(import_calls()) + ", site hooks: " +
+        s += "lifted modules: " + std::to_string(nxmodules().size()) + ", imports through the registry: " + (import_calls_counted() ? std::to_string(import_calls()) : std::string("not counted")) + ", site hooks: " +
              std::to_string(hook_count()) + " (calls: inline " + std::to_string(hook_site_calls(HookKind::Inline)) + ", mid " + std::to_string(hook_site_calls(HookKind::Mid)) +
              ", entry " + std::to_string(hook_site_calls(HookKind::Entry)) + ")\n";
         s += "c++ exceptions: " + std::to_string(e.raised) + " raised, " + std::to_string(e.resumed) + " resumed, " + std::to_string(e.caught) + " caught, " +

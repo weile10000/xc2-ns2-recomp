@@ -18,6 +18,7 @@
 #include <string>
 
 #include "nxrt/extras.h"
+#include "nxrt/lowlat_interval.h"
 #include "nxrt/gfx.h"
 
 namespace nxrt::extras {
@@ -42,7 +43,7 @@ public:
     void swapchain_created(VkSwapchainKHR sc);
     void swapchain_destroyed(VkSwapchainKHR sc);
     // The frame cap Reflex / Anti-Lag pace to (0 = none). Called when the cap changes.
-    void set_cap_fps(double fps);
+    void set_cap_fps(double fps, double floor_ms = 0);
 
     // Main thread.
     void wait_in_flight();        // blocks while more than frames_ahead earlier frames are unpresented (no-op when the wait is off); sim_begin() calls it too
@@ -91,7 +92,9 @@ bool pace_boundary_consume();     // presenting thread: true if a boundary wait 
 
 // The frame cap (0 = none), from the settings. Remembered even before the renderer exists, so an instance created later starts with it (before this, a Reflex
 // sleep mode set at swapchain creation had a minimum interval of 0 until the next settings change); forwarded to the running instance.
-void lowlat_note_cap(double fps);
+// floor_ms (0 = none): the limiter's floor under the interval between frame starts (FrameLimiter::set_min_interval_ms: the refresh period with
+// vsync on). While Reflex paces the frames the limiter does not wait (paces_frames), so the floor goes into Reflex's minimum interval.
+void lowlat_note_cap(double fps, double floor_ms = 0);
 
 // The instance of the running renderer (set by the renderer when it creates one; null otherwise). Hooks and the replay code go through it.
 LowLatency* lowlat();

@@ -24,24 +24,22 @@ namespace nxrt {
 namespace {
 constexpr double kMinMarginNs = 300000.0;   // 0.3 ms: the spin always covers at least this much
 constexpr double kMaxMarginNs = 3000000.0;  // 3 ms: the spin never covers more than this
-constexpr double kMaxCarryPeriods = 0.1;    // a late frame is made up for by at most this fraction of a period (no bursts)
-constexpr double kResyncPeriods = 4.0;      // a schedule more than this many periods behind restarts from now
 constexpr std::size_t kRing = 8192;         // frame intervals kept for stats()
 }  // namespace
 
 struct FrameLimiter::Impl {
     std::atomic<double> target_fps{0.0};
     std::atomic<double> game_fps{0.0};
+    std::atomic<double> min_interval_ns{0.0};
     std::atomic<FrameLimiter::PreFrameFn> pre_fn{nullptr};
     std::atomic<void*> pre_user{nullptr};
     HANDLE timer = nullptr;  // high-resolution waitable timer; null means the Sleep(1) coarse wait
 
     // Guards the state below. begin_frame holds it only for bookkeeping, never during the wait.
     std::mutex mu;
-    bool has_sched = false;
-    double sched_ns = 0.0;    // scheduled start of the last frame (double, so a fractional period does not round away)
     bool has_prev = false;
     uint64_t prev_start = 0;  // actual start of the last frame
+    FrameSchedule plan;       // the schedule (frame_limiter.h)
     uint64_t ring[kRing] = {};
     std::size_t ring_n = 0, ring_pos = 0;
     uint64_t late_ring[kRing] = {};          // lateness (ns) of the frames that waited
@@ -121,6 +119,10 @@ void FrameLimiter::set_target_fps(double fps) { impl_->target_fps.store(fps > 0.
 
 double FrameLimiter::target_fps() const { return impl_->target_fps.load(); }
 
+void FrameLimiter::set_min_interval_ms(double ms) { impl_->min_interval_ns.store(ms > 0.0 ? ms * 1e6 : 0.0, std::memory_order_relaxed); }
+
+double FrameLimiter::min_interval_ms() const { return impl_->min_interval_ns.load(std::memory_order_relaxed) * 1e-6; }
+
 void FrameLimiter::set_game_fps(double fps) { impl_->game_fps.store(fps > 0.0 ? fps : 0.0, std::memory_order_relaxed); }
 
 double FrameLimiter::game_fps() const { return impl_->game_fps.load(std::memory_order_relaxed); }
@@ -160,7 +162,7 @@ uint64_t FrameLimiter::begin_frame_nohook() {
 
     if (!(fps > 0.0) || g_unpaced.load(std::memory_order_relaxed)) {
         std::lock_guard<std::mutex> lk(s.mu);
-        s.has_sched = false;
+        s.plan.reset();
         s.last_wait = 0;
         s.last_late = 0;
         s.record_locked(entry);
@@ -171,16 +173,7 @@ uint64_t FrameLimiter::begin_frame_nohook() {
     double next;
     {
         std::lock_guard<std::mutex> lk(s.mu);
-        const double now = static_cast<double>(entry);
-        if (!s.has_sched) {
-            next = now;
-        } else {
-            next = s.sched_ns + period;
-            if (now > next + kResyncPeriods * period) next = now;  // stall: restart from now, no catch-up burst
-            else if (now > next + kMaxCarryPeriods * period) next = now - kMaxCarryPeriods * period;  // late: carry only a little
-        }
-        s.sched_ns = next;
-        s.has_sched = true;
+        next = s.plan.next(static_cast<double>(entry), period, s.min_interval_ns.load(std::memory_order_relaxed));
     }
 
     const uint64_t target = static_cast<uint64_t>(std::ceil(next));
@@ -212,7 +205,7 @@ uint64_t FrameLimiter::begin_frame_nohook() {
 
 void FrameLimiter::reset_schedule() {
     std::lock_guard<std::mutex> lk(impl_->mu);
-    impl_->has_sched = false;
+    impl_->plan.reset();
     impl_->has_prev = false;  // the interval spanning the pause is not measured
 }
 

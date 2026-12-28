@@ -476,6 +476,9 @@ int main(int argc, char **argv) {
     // console paces such a title by its present interval; XC2 never asks for one, so [nvn] present_interval_hz supplies the rate and
     // the frame limiter (above) holds it. NXRT_NVN_PRESENT_INTERVAL_HZ=0 turns pacing off, =60 asks for 60.
     if (!nxrt::config_has("nvn", "present_interval_hz")) nxrt::config_set("nvn", "present_interval_hz", "30");
+    // Fewer, larger write-watch queries per submit, and pages that are rarely written left out of them (nvn_gpu_pool.cpp, write_watch.cpp).
+    if (!nxrt::config_has("memory", "vamm_run_reserve")) nxrt::config_set("memory", "vamm_run_reserve", "1");
+    if (!nxrt::config_has("memory", "ww_hot_cold")) nxrt::config_set("memory", "ww_hot_cold", "1");
     nxrt::config_set("system", "language", "AmericanEnglish");   // Monolith dev_setting refuses the zh-Hans the host reports
     // The game's own languages (an older launch.env listed American English, which crashes the Event Theater); env wins over config_set.
     _putenv_s("NXRT_TITLE_SUPPORTED_LANGUAGES", "Japanese,BritishEnglish,French,German,Italian,Spanish,Chinese,Taiwanese,Korean,SimplifiedChinese,TraditionalChinese");

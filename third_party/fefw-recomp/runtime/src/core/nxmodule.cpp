@@ -31,6 +31,13 @@ struct Entry {
     Module* image = nullptr;
     std::unique_ptr<std::atomic<uint64_t>[]> cache;   // per DynSym: resolved target, 0 = not resolved yet
     size_t ncache = 0;
+    // Per DynSym: the lifted function host_import runs for it, valid while fn_epoch() answers `epoch` (import_fast). Written under
+    // g_fast_lock; read lock free: epoch (acquire) first, then fn. The symbol name comes from the immutable NxModule table.
+    struct Fast {
+        std::atomic<uint32_t> epoch{UINT32_MAX};
+        std::atomic<GuestFn> fn{nullptr};
+    };
+    std::unique_ptr<Fast[]> fast;
 };
 
 constexpr size_t kMaxListed = 64;
@@ -42,8 +49,15 @@ std::atomic<Entry*> g_by_index[kMaxModules];
 // Imports through the registry, counted per thread (tl_counts.h): every guest thread calls imports at a high rate, and one shared
 // counter made each call a cache-line transfer between cores (host_import was 8.3 % of the game thread's busy samples in the plains
 // flame graph, and _Atomic_integral a further 5.2 %).
+// Counted only once someone has read the count (import_calls(), the core.import_calls gauge): a thread_local in this DLL is a
+// TLS-slot walk, and the add was 4.4 % of XC1 DE NS2's game-thread busy samples at 120 fps (2026-12-09) for a number nobody looked at.
 struct ImportCountTag {};
 TlCounts<1, ImportCountTag> g_import_counts;
+std::atomic<bool> g_count_imports{false};
+std::mutex g_fast_lock;
+inline void count_import_call() {
+    if (g_count_imports.load(std::memory_order_relaxed)) g_import_counts.add(0);
+}
 std::mutex g_type_lock;                               // resolved imported typeinfo slots (ABI 3 NxEh.type_syms), keyed by slot address
 std::unordered_map<const uint64_t*, uint64_t> g_type_cache;
 
@@ -55,7 +69,10 @@ struct GaugeHook {
     ~GaugeHook() { nxrt::gauge_unregister(name); }
 };
 GaugeHook gauge_nx_modules("core.nx_modules", [] { return static_cast<int64_t>(g_count.load(std::memory_order_acquire)); });
-GaugeHook gauge_import_calls("core.import_calls", [] { return static_cast<int64_t>(g_import_counts.total()); });
+GaugeHook gauge_import_calls("core.import_calls", [] {
+    g_count_imports.store(true, std::memory_order_relaxed);
+    return static_cast<int64_t>(g_import_counts.total());
+});
 GaugeHook gauge_type_cache("core.type_cache", [] {   // resolved typeinfo slots (only grows)
     std::lock_guard<std::mutex> lk(g_type_lock);
     return static_cast<int64_t>(g_type_cache.size());
@@ -64,10 +81,12 @@ GaugeHook gauge_type_cache("core.type_cache", [] {   // resolved typeinfo slots 
 Entry* by_index(uint32_t index) { return index < kMaxModules ? g_by_index[index].load(std::memory_order_acquire) : nullptr; }
 
 void invalidate_caches_locked() {
+    std::lock_guard<std::mutex> flk(g_fast_lock);
     for (size_t k = 0; k < g_count.load(); k++) {
         Entry* e = g_list[k].load();
         for (size_t i = 0; i < e->ncache; i++) e->cache[i].store(0, std::memory_order_relaxed);
     }
+    fn_epoch_bump();   // and every import_fast target: a slow path that resolved before this stores nothing (import_fast_store)
     std::lock_guard<std::mutex> lk(g_type_lock);
     g_type_cache.clear();
 }
@@ -149,6 +168,7 @@ RegResult nxmodule_register(Module* image, const NxModule* nx, uint32_t abi_vers
     e->image = image;
     e->ncache = static_cast<size_t>(nx->nsyms);
     e->cache = std::make_unique<std::atomic<uint64_t>[]>(e->ncache ? e->ncache : 1);
+    e->fast = std::make_unique<Entry::Fast[]>(e->ncache ? e->ncache : 1);
     g_by_index[nx->index].store(e.get(), std::memory_order_release);
     size_t n = g_count.load();
     g_list[n].store(e.get(), std::memory_order_release);
@@ -240,6 +260,7 @@ uint64_t import_resolve(uint32_t import_id) {
     if (!e || sym >= e->ncache || !e->nx->syms[sym].name) return 0;
     uint64_t hit = e->cache[sym].load(std::memory_order_acquire);
     if (hit) return hit;
+    const uint32_t epoch = fn_epoch();
     const char* name = e->nx->syms[sym].name;
     uint64_t target = 0;
     if (module_symbol_overridden(name)) {
@@ -252,7 +273,10 @@ uint64_t import_resolve(uint32_t import_id) {
         }
         if (!target) target = hle_address(name);                       // HLE handler, else a logging stub
     }
-    e->cache[sym].store(target, std::memory_order_release);
+    {
+        std::lock_guard<std::mutex> flk(g_fast_lock);
+        if (fn_epoch() == epoch) e->cache[sym].store(target, std::memory_order_release);
+    }
     return target;
 }
 
@@ -265,9 +289,10 @@ uint64_t import_resolve_named(uint32_t import_id, const char** out_name) {
     }
     const char* name = e->nx->syms[sym].name;
     if (out_name) *out_name = name;
-    g_import_counts.add(0);
+    count_import_call();
     uint64_t hit = e->cache[sym].load(std::memory_order_acquire);
     if (hit) return hit;
+    const uint32_t epoch = fn_epoch();
     uint64_t target = 0;
     if (module_symbol_overridden(name)) {
         target = hle_address(name);
@@ -279,7 +304,10 @@ uint64_t import_resolve_named(uint32_t import_id, const char** out_name) {
         }
         if (!target) target = hle_address(name);
     }
-    e->cache[sym].store(target, std::memory_order_release);
+    {
+        std::lock_guard<std::mutex> flk(g_fast_lock);
+        if (fn_epoch() == epoch) e->cache[sym].store(target, std::memory_order_release);
+    }
     return target;
 }
 
@@ -288,7 +316,42 @@ void import_cache_invalidate() {
     invalidate_caches_locked();
 }
 
-uint64_t import_calls() { return g_import_counts.total(); }
+uint64_t import_calls() {
+    g_count_imports.store(true, std::memory_order_relaxed);
+    return g_import_counts.total();
+}
+
+bool import_calls_counted() { return g_count_imports.load(std::memory_order_relaxed); }
+
+GuestFn import_fast(uint32_t import_id, const char** out_name) {
+    Entry* e = by_index(NX_IMPORT_MODULE(import_id));
+    const uint32_t sym = NX_IMPORT_SYM(import_id);
+    if (!e || sym >= e->ncache) return nullptr;
+    Entry::Fast& f = e->fast[sym];
+    if (f.epoch.load(std::memory_order_acquire) != fn_epoch()) return nullptr;
+    GuestFn fn = f.fn.load(std::memory_order_relaxed);
+    if (!fn) return nullptr;
+    const char* nm = e->nx->syms[sym].name;
+    *out_name = nm ? nm : "";
+    count_import_call();
+    return fn;
+}
+
+void import_fast_store(uint32_t import_id, uint32_t epoch, uint64_t target) {
+    Entry* e = by_index(NX_IMPORT_MODULE(import_id));
+    const uint32_t sym = NX_IMPORT_SYM(import_id);
+    if (!e || sym >= e->ncache || !target) return;
+    GuestFn fn = dispatch_direct_target(target);
+    if (!fn) return;   // an HLE thunk: dispatch_call keeps its bookkeeping
+    std::lock_guard<std::mutex> lk(g_fast_lock);
+    // A registration or invalidation since `epoch` was read may have changed what the import runs: keep nothing (the next call
+    // resolves again). Under the lock no older pair can overwrite a newer one.
+    if (fn_epoch() != epoch) return;
+    Entry::Fast& f = e->fast[sym];
+    f.epoch.store(UINT32_MAX, std::memory_order_relaxed);
+    f.fn.store(fn, std::memory_order_relaxed);
+    f.epoch.store(epoch, std::memory_order_release);
+}
 
 namespace detail {
 void count_import() { g_import_counts.add(0); }

@@ -640,6 +640,19 @@ bool is_mapped(uint64_t addr, uint64_t size) {
             return true;
         }
     }
+    // [memory] vamm_run_reserve: MapPhysicalMemory pages share host reservations of up to 2 MiB, and a VirtualQuery walks every page of
+    // the block it answers for (1.5 us for a 64 KiB block, 9 us for 2 MiB, 5 ms for 640 MiB; measured): the game's hooks ask this many
+    // times a frame. Those pages are in the vm map (kMemAlias, set and cleared with the host pages under the kernel's lock), so it answers
+    // for them; anything else in the range goes to the host as before.
+    if (ww::vamm_reservations_exist() && start >= alias_base() && end <= alias_base() + kAliasSize) {
+        uint64_t cur = start;
+        while (cur < end) {
+            const VmInfo v = vm_query(cur);
+            if (v.state != kMemAlias || (v.perm & 3) != 3 || v.size == 0) break;
+            cur = v.addr + v.size;
+        }
+        if (cur >= end) return true;
+    }
     for (uint64_t cur = start; cur < end;) {
         MEMORY_BASIC_INFORMATION mbi{};
         if (VirtualQuery(reinterpret_cast<void*>(cur), &mbi, sizeof mbi) != sizeof mbi || mbi.RegionSize == 0) return false;

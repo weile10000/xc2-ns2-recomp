@@ -673,7 +673,15 @@ void apply_frame_cap(const Settings& s) {
         if (cap <= 0 || (hz > 0 && cap >= hz)) cap = (vsync_cap && hz > 0) ? static_cast<double>(hz) * 0.9995 : 0;
     }
     st.limiter.set_target_fps(cap);
-    extras::lowlat_note_cap(cap);     // Reflex / Anti-Lag pace to the same cap (remembered for a renderer that is created later)
+    {   // with vsync on a frame is never released sooner than one refresh period after the previous one
+        const float hz = st.window ? platform::display_refresh_hz() : 0.f;
+        const gfx::PresentMode pm = present_mode_for(s.display);
+        const bool floor_on = s.display.vsync && hz > 0 && (pm == gfx::PresentMode::Fifo || pm == gfx::PresentMode::FifoRelaxed) && config_get_bool("latency", "refresh_floor", true);
+        st.limiter.set_min_interval_ms(floor_on ? 1000.0 / static_cast<double>(hz) : 0.0);
+    }
+    // Reflex / Anti-Lag pace to the same cap (remembered for a renderer that is created later); Reflex also takes the floor, because the limiter
+    // does not wait while Reflex paces the frames (paces_frames)
+    extras::lowlat_note_cap(cap, st.limiter.min_interval_ms());
 }
 
 // ---- hooks ----------------------------------------------------------------------------------------------------------------------------

@@ -3,9 +3,11 @@
 #include "test_framework.h"
 
 #include "nxrt/abi.h"
+#include "nxrt/config.h"
 #include "nxrt/kernel.h"
 #include "nxrt/memory.h"
 #include "nxrt/svc.h"
+#include "nxrt/write_watch.h"
 
 #include <windows.h>
 
@@ -17,6 +19,7 @@ NXTEST_GROUP(svc_memory)
 
 namespace nxrt {
 void svc_memory_reset_for_tests();  // src/kernel/svc_memory.cpp: releases alias windows and the MapMemory list
+void svc_memory_set_unmap_hook_for_tests(void (*fn)());   // called between an unmap's bookkeeping and its decommit of emptied granules
 }
 
 namespace {
@@ -466,5 +469,106 @@ NXTEST(svc_call_count_counts_memory_calls) {
     CHECK_EQ(svc(0x01, 0, 2 * kMiB).rc, 0u);
     CHECK_EQ(svc(0x01, 0, 4 * kMiB).rc, 0u);
     CHECK_EQ(nxrt::svc_call_count(0x01) - before, 2ull);
+    teardown();
+}
+
+// [memory] vamm_run_reserve: the new granules of one call share one host reservation, so a GetWriteWatch can cover them in
+// one query. A granule unmapped out of the middle is decommitted (it faults, and maps again with zero pages); the reservation goes with
+// its last granule.
+NXTEST(map_physical_memory_run_reserve) {
+    setup();
+    nxrt::config_set("memory", "vamm_run_reserve", "1");
+    auto host = [](uint64_t a) {
+        MEMORY_BASIC_INFORMATION mbi{};
+        VirtualQuery(reinterpret_cast<void*>(a), &mbi, sizeof mbi);
+        return mbi;
+    };
+    const uint64_t addr = mem::kAliasBase + 0x800000;
+    const uint64_t size = 8 * kMiB, mid = addr + 3 * kMiB;
+    CHECK_EQ(svc(0x2C, addr, size).rc, 0u);
+    CHECK_EQ(reinterpret_cast<uint64_t>(host(addr + 2 * kMiB - kPg).AllocationBase), addr);   // one reservation per 2 MiB of the call
+    CHECK_EQ(reinterpret_cast<uint64_t>(host(addr + 2 * kMiB).AllocationBase), addr + 2 * kMiB);
+    CHECK(mem::is_mapped(mid, 8));
+    CHECK(mem::is_mapped(addr + 2 * kMiB - 4, 8));                // across two reservations
+    CHECK(!mem::is_mapped(addr + size - 4, 8));                   // the end of the mapping
+    *word_at(addr) = 0x1111u;
+    *word_at(mid) = 0x2222u;
+    *word_at(addr + size - kPg) = 0x3333u;
+
+    CHECK_EQ(svc(0x2D, mid, kMiB).rc, 0u);                      // a hole: free for the guest, decommitted on the host, still reserved
+    CHECK_EQ(query(mid).type, kTypeFree);
+    CHECK_EQ(touch(mid, false), 0);
+    CHECK(!mem::is_mapped(mid, 8));
+    CHECK(!mem::is_mapped(mid - 4, 8));
+    CHECK_EQ(host(mid).State, static_cast<DWORD>(MEM_RESERVE));
+    CHECK_EQ(*word_at(addr), 0x1111u);
+    CHECK_EQ(*word_at(addr + size - kPg), 0x3333u);
+    CHECK_EQ(svc(0x2C, mid, kMiB).rc, 0u);                      // mapped again inside the live reservation: zero pages
+    CHECK_EQ(*word_at(mid), 0u);
+    CHECK_EQ(reinterpret_cast<uint64_t>(host(mid).AllocationBase), addr + 2 * kMiB);
+    CHECK(mem::is_mapped(mid - 4, 8));
+    CHECK_EQ(svc(0x2C, addr + size, kMiB).rc, 0u);              // a later call beside it: its own reservation
+    CHECK_EQ(reinterpret_cast<uint64_t>(host(addr + size).AllocationBase), addr + size);
+
+    CHECK_EQ(svc(0x2D, addr, 2 * kMiB).rc, 0u);                 // unmapped piece by piece: a reservation goes with its last granule
+    CHECK_EQ(host(addr).State, static_cast<DWORD>(MEM_FREE));
+    CHECK_EQ(svc(0x2D, addr + 2 * kMiB, 3 * kMiB).rc, 0u);
+    CHECK_EQ(host(addr + 2 * kMiB).State, static_cast<DWORD>(MEM_FREE));
+    CHECK_EQ(host(addr + 4 * kMiB).State, static_cast<DWORD>(MEM_RESERVE));
+    CHECK_EQ(host(addr + 5 * kMiB).State, static_cast<DWORD>(MEM_COMMIT));
+    CHECK_EQ(*word_at(addr + size - kPg), 0x3333u);
+    CHECK_EQ(svc(0x2D, addr + 5 * kMiB, 3 * kMiB).rc, 0u);
+    CHECK_EQ(host(addr).State, static_cast<DWORD>(MEM_FREE));
+    CHECK_EQ(host(addr + size - kPg).State, static_cast<DWORD>(MEM_FREE));
+    CHECK_EQ(host(addr + size).State, static_cast<DWORD>(MEM_COMMIT));
+
+    nxrt::config_set("memory", "vamm_run_reserve", "0");        // without the key: one reservation per granule, as before
+    CHECK_EQ(svc(0x2C, addr, kMiB).rc, 0u);
+    CHECK_EQ(reinterpret_cast<uint64_t>(host(addr + 0x10000).AllocationBase), addr + 0x10000);
+    CHECK_EQ(svc(0x2D, addr, kMiB).rc, 0u);
+    CHECK_EQ(svc(0x2D, addr + size, kMiB).rc, 0u);
+    teardown();
+}
+
+// [memory] vamm_run_reserve: an unmap that empties a granule of a live reservation forgets its tracked pages, then
+// decommits. A page the write tracker arms in between (it still looks committed) must not stay armed: the reservation lives on, so the
+// poll's GetWriteWatch keeps answering for it and nothing else would drop the stale copy.
+namespace {
+nxrt::mem::ww::Region* g_race_region = nullptr;
+uint64_t g_race_page = 0;
+bool g_race_armed = false;
+void arm_in_the_unmap() { g_race_armed = nxrt::mem::ww::arm(g_race_region, g_race_page, 1); }
+}  // namespace
+
+NXTEST(map_physical_memory_run_reserve_arm_races_unmap) {
+    namespace ww = nxrt::mem::ww;
+    setup();
+    nxrt::config_set("memory", "vamm_run_reserve", "1");
+    const uint64_t addr = mem::kAliasBase + 0x800000;
+    const uint64_t hole = addr + 0x40000;                       // one granule out of the middle of the 2 MiB reservation
+    CHECK_EQ(svc(0x2C, addr, 2 * kMiB).rc, 0u);
+    nxrt::config_set("memory", "ww_hot_cold", "1");    // read once per process: the values test_write_watch.cpp needs
+    nxrt::config_set("memory", "ww_hot_polls", "4");
+    ww::Region* r = ww::region_create(addr, 2 * kMiB);
+    REQUIRE(r != nullptr);
+    REQUIRE(ww::region_is_vamm(r));
+    ww::CaptureDiag d;
+    g_race_region = r;
+    g_race_page = (hole - addr) / kPg + 3;
+    g_race_armed = false;
+    nxrt::svc_memory_set_unmap_hook_for_tests(arm_in_the_unmap);
+    CHECK_EQ(svc(0x2D, hole, 0x10000).rc, 0u);
+    nxrt::svc_memory_set_unmap_hook_for_tests(nullptr);
+    CHECK(g_race_armed);                                        // the race happened: the page was still committed
+    ww::capture_diag(&d);
+    CHECK_EQ(d.armed, 0u);                                      // and the unmap dropped it after the decommit
+    CHECK(!ww::arm(r, g_race_page, 1));                         // not committed any more: refused
+    CHECK_EQ(svc(0x2C, hole, 0x10000).rc, 0u);                  // mapped again: zero pages, tracked from scratch
+    CHECK(ww::arm(r, g_race_page, 1));
+    ww::capture_diag(&d);
+    CHECK_EQ(d.armed, 1u);
+    ww::region_destroy(r);
+    nxrt::config_set("memory", "vamm_run_reserve", "0");
+    CHECK_EQ(svc(0x2D, addr, 2 * kMiB).rc, 0u);
     teardown();
 }

@@ -33,6 +33,19 @@ void call_indirect(Ctx* c, uint64_t addr) { nxrt::dispatch_call(c, addr); }
 // handler or logging stub of that name.
 void host_import(Ctx* c, uint32_t import_id) {
     const char* name = "";
+    // Fast path: a lifted function of another module (nearly every import XC1 DE NS2 makes: main -> sdk), called directly. The
+    // resolve + dispatch below cost 16 % of its game thread's busy samples at 120 fps (2026-12-09).
+    if (nxrt::GuestFn fn = nxrt::import_fast(import_id, &name)) {
+        const char* saved_name = c->in_import;
+        const uint64_t saved_from = c->import_from;
+        c->in_import = name;
+        c->import_from = c->x[30] - 4;
+        fn(c);
+        c->in_import = saved_name;
+        c->import_from = saved_from;
+        return;
+    }
+    const uint32_t epoch = nxrt::fn_epoch();   // before resolving: what import_fast_store may keep is valid for this epoch
     const uint64_t target = nxrt::import_resolve_named(import_id, &name);
     if (!target) {
         char what[96];
@@ -43,6 +56,7 @@ void host_import(Ctx* c, uint32_t import_id) {
     const uint64_t saved_from = c->import_from;
     c->in_import = name;
     c->import_from = c->x[30] - 4;
+    nxrt::import_fast_store(import_id, epoch, target);
     nxrt::dispatch_call(c, target);
     c->in_import = saved_name;
     c->import_from = saved_from;

@@ -23,6 +23,7 @@
 #include <string>
 #include <vector>
 
+#include "host_place_pick.h"
 #include "nxrt/config.h"
 #include "nxrt/game.h"
 #include "nxrt/kernel.h"
@@ -35,6 +36,8 @@ std::mutex g_lock;
 bool g_done = false;
 SchedInfo g_info;
 HANDLE g_slot_mutex = nullptr;
+uint64_t g_slot_usable = 0;                 // the processors the slots were counted in (init_locked), for sched_slots_held_elsewhere
+int g_slot_kind = 0;                        // 1: a slot of take_core_slot, 2: of take_slot, 0: none of ours
 
 // The physical cores of processor group 0 inside `proc`, fastest first (a hybrid CPU reports a higher EfficiencyClass for its performance cores), each
 // as the mask of ONE hardware thread of the core (its lowest): a guest thread never shares a core with another guest thread, and never lands on an
@@ -135,6 +138,7 @@ uint64_t take_core_slot(const std::vector<uint64_t>& cores, size_t n, int* slot_
         uint64_t mask = 0;
         for (size_t i = 0; i < n; ++i) mask |= cores[k + i];
         *slot_out = static_cast<int>(k / n);
+        g_slot_kind = 1;
         NXLOG_I("sched", "console cores: slot %zu of %zu, the %zu-th to %zu-th fastest physical cores (mask %llx); other nxrt processes take other slots", k / n, cores.size() / n, k + 1, k + n, (unsigned long long)mask);
         return mask;
     }
@@ -158,6 +162,7 @@ uint64_t take_slot(uint64_t proc, int* slot_out) {
         g_slot_mutex = m;
         uint64_t mask = 0;
         for (int i = per * k; i < per * k + per; i++) mask |= 1ull << bits[i];
+        g_slot_kind = 2;
         *slot_out = k;
         NXLOG_I("sched", "console cores in processor slot %d of %d (mask %llx); other nxrt processes take other slots", k, nb / per, (unsigned long long)mask);
         return mask;
@@ -216,6 +221,7 @@ void init_locked() {
                     (unsigned long long)usable);
         }
     }
+    g_slot_usable = usable;
     g_info.pool = usable;                       // soft: every guest thread's affinity; strict: the widened affinity of a starvation boost
     if (cpus.empty()) {
         bool top = config_get_str("sched", "pick", "auto") == "top";
@@ -286,10 +292,43 @@ SchedInfo sched_info() {
     return g_info;
 }
 
+// The processors of the slots (take_core_slot, take_slot) that other nxrt processes hold, counted in this process's usable processors:
+// right for a process started with the same [sched] settings and affinity, a guess for any other. One hardware thread per core for the
+// core slots (the caller widens them to physical cores). 0 before the model is set up.
+uint64_t sched_slots_held_elsewhere() {
+    std::lock_guard<std::mutex> lk(g_lock);
+    if (!g_done || !g_slot_usable) return 0;
+    auto held = [](const char* name) { return nxrt_mutex_held(name); };     // a name that cannot be opened counts as held
+    uint64_t out = 0;
+    char name[64];
+    const size_t n = static_cast<size_t>(g_info.cores);
+    const std::vector<uint64_t> cores = cores_fastest_first(g_slot_usable);
+    for (size_t k = 0; n && k + n <= cores.size(); k += n) {
+        if (g_slot_kind == 1 && g_info.slot == static_cast<int>(k / n)) continue;
+        if (n == 3) snprintf(name, sizeof name, "Local\\nxrt_core_slot_%zu", k / n);
+        else snprintf(name, sizeof name, "Local\\nxrt_core_slot%zu_%zu", n, k / n);
+        if (held(name))
+            for (size_t i = 0; i < n; ++i) out |= cores[k + i];
+    }
+    int bits[64], nb = 0;
+    for (int b = 63; b >= 0; b--)
+        if (g_slot_usable >> b & 1) bits[nb++] = b;
+    const int per = 2 * (game::info().platform == game::Platform::Switch2 ? 6 : 3);
+    for (int k = 0; k < nb / per; k++) {
+        if (g_slot_kind == 2 && g_info.slot == k) continue;
+        snprintf(name, sizeof name, "Local\\nxrt_console_cores_%d", k);
+        if (held(name))
+            for (int i = per * k; i < per * k + per; i++) out |= 1ull << bits[i];
+    }
+    return out;
+}
+
 void sched_reset_for_tests() {
     std::lock_guard<std::mutex> lk(g_lock);
     g_done = false;
     g_info = SchedInfo{};
+    g_slot_usable = 0;
+    g_slot_kind = 0;
     if (g_slot_mutex) { CloseHandle(g_slot_mutex); g_slot_mutex = nullptr; }     // so the next sched_info() can take the same slot again
 }
 

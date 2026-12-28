@@ -31,6 +31,9 @@ uintptr_t nx_fn_flat_host = 0;
 }
 
 namespace nxrt {
+namespace detail {
+std::atomic<uint32_t> g_fn_epoch{0};
+}  // namespace detail
 namespace {
 
 // ---- function hash: open addressing, power of two, load < 1/2. Readers never lock; a writer publishes the fn first and the
@@ -54,7 +57,7 @@ std::atomic<Table*> g_table{nullptr};
 // frequent thing the guest does, and the hash table of 138,000 functions is 4 MiB: a lookup is a cache miss. The same few hundred
 // targets repeat, so a 1,024-entry table per thread (16 KiB) answers most of them. A cache holds only functions that were found; a
 // registration that replaces a function, and fn_clear, bump the epoch and every thread drops its cache before the next lookup.
-std::atomic<uint32_t> g_fn_epoch{0};
+using detail::g_fn_epoch;   // dispatch.h: host_import's per-import targets check it too
 struct FnCacheEntry {
     uint64_t addr;
     GuestFn fn;
@@ -351,6 +354,20 @@ void trap(const char* what, uint64_t addr) {
     RaiseException(0xE0000001, EXCEPTION_NONCONTINUABLE, 0, nullptr);
     TerminateProcess(GetCurrentProcess(), 2);
     for (;;) {}
+}
+
+GuestFn dispatch_direct_target(uint64_t addr) {
+    if (addr - mem::kHleBase < mem::kHleSize) return nullptr;   // HLE thunks: dispatch_call keeps their bookkeeping
+    const uint64_t i = flat_index(addr);
+    if (i < std::atomic_ref<uint64_t>(nx_fn_flat_n).load(std::memory_order_acquire))
+        if (const uint32_t off = std::atomic_ref<uint32_t>(nx_fn_flat[i]).load(std::memory_order_acquire))
+            return reinterpret_cast<GuestFn>(nx_fn_flat_host + off);
+    const uint64_t si = sdk_flat_index(addr);
+    if (si < kSdkSpan / 4)
+        if (uint32_t* sf = g_sdk_flat.load(std::memory_order_acquire))
+            if (const uint32_t off = std::atomic_ref<uint32_t>(sf[si]).load(std::memory_order_acquire))
+                return reinterpret_cast<GuestFn>(nx_fn_flat_host + off);
+    return fn_lookup(addr);
 }
 
 void dispatch_call(::Ctx* c, uint64_t addr) {

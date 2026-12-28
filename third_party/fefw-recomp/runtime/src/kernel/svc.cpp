@@ -36,7 +36,7 @@ const NameEntry kNames[] = {
 };
 #undef NXRT_SVC
 
-SvcHandler g_handlers[kSvcCount];
+std::atomic<SvcHandler> g_handlers[kSvcCount]{};
 // Per-thread counts (tl_counts.h): the wait and lock SVCs come from every guest thread at a high rate, and a shared counter moved its
 // cache line between cores on each call.
 struct SvcCountTag {};
@@ -124,10 +124,12 @@ const char* svc_name(uint32_t number) {
 }
 
 void svc_register(uint32_t number, SvcHandler fn) {
-    if (number < kSvcCount) g_handlers[number] = fn;
+    if (number < kSvcCount) g_handlers[number].store(fn, std::memory_order_release);
 }
 
-SvcHandler svc_handler(uint32_t number) { return number < kSvcCount ? g_handlers[number] : nullptr; }
+SvcHandler svc_handler(uint32_t number) {
+    return number < kSvcCount ? g_handlers[number].load(std::memory_order_acquire) : nullptr;
+}
 
 void svc_init() {
     std::call_once(g_init_once, [] {
@@ -136,7 +138,7 @@ void svc_init() {
         svc_register_thread_group();
         svc_register_ipc_group();
         size_t n = 0;
-        for (auto* h : g_handlers) n += h != nullptr;
+        for (const auto& h : g_handlers) n += h.load(std::memory_order_relaxed) != nullptr;
         NXLOG_I("svc", "%zu SVC handlers registered", n);
     });
 }

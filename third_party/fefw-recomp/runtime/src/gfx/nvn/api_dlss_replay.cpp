@@ -411,6 +411,19 @@ void log_first(const DlssEval& e, const Region& c, const Region& o, Upscaler u) 
             static_cast<double>(e.p.jitter[0]), static_cast<double>(e.p.jitter[1]), e.p.reset, e.p.eval_index, static_cast<double>(e.p.pre_exposure));
 }
 
+void compute_barrier(VkCommandBuffer cb, VkPipelineStageFlags2 src_stage, VkAccessFlags2 src_access,
+                     VkPipelineStageFlags2 dst_stage, VkAccessFlags2 dst_access) {
+    VkMemoryBarrier2 mb = {VK_STRUCTURE_TYPE_MEMORY_BARRIER_2};
+    mb.srcStageMask = src_stage;
+    mb.srcAccessMask = src_access;
+    mb.dstStageMask = dst_stage;
+    mb.dstAccessMask = dst_access;
+    VkDependencyInfo di = {VK_STRUCTURE_TYPE_DEPENDENCY_INFO};
+    di.memoryBarrierCount = 1;
+    di.pMemoryBarriers = &mb;
+    vkCmdPipelineBarrier2(cb, &di);
+}
+
 // The result (GENERAL layout) into the output texture's region.
 void blit_out(Frame& f, const gfx::Image& src, Texture* out, const Region& o) {
     const VkFormat fmt = gpu::tex_vk_format(out);
@@ -433,7 +446,7 @@ void blit_out(Frame& f, const gfx::Image& src, Texture* out, const Region& o) {
     b.dstOffsets[0] = {x0, y0, 0};
     b.dstOffsets[1] = {std::min(x0 + static_cast<int32_t>(src.extent.width), o.img_w), std::min(y0 + static_cast<int32_t>(src.extent.height), o.img_h), 1};
     vkCmdBlitImage(f.cb, src.image, VK_IMAGE_LAYOUT_GENERAL, gpu::tex_image(out), VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &b, VK_FILTER_NEAREST);
-    gpu::memory_barrier(f.cb);
+    gpu::transfer_post_barrier(f.cb);
 }
 
 float half_to_float(uint16_t h) {
@@ -599,14 +612,22 @@ bool run_sdk(Frame& f, Upscaler u, NetGpu& n, const DlssEval& e, const extras::T
         return false;
     VkDescriptorSet set = f.alloc_set(t->prep_set_layout());
     if (!set) return false;
-    gpu::memory_barrier(f.cb);
+    compute_barrier(f.cb,
+                    VK_PIPELINE_STAGE_2_ALL_GRAPHICS_BIT | VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT,
+                    VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT,
+                    VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+                    VK_ACCESS_2_SHADER_READ_BIT | VK_ACCESS_2_SHADER_WRITE_BIT);
     for (Img& i : n.sdk) to_general(f, i);
     extras::TaauPrepFrame p = prep;
     p.out_color = n.sdk[0].img.view;
     p.out_depth = n.sdk[1].img.view;
     p.out_motion = n.sdk[2].img.view;
     t->record_prep(f.cb, set, p);
-    gpu::memory_barrier(f.cb);
+    compute_barrier(f.cb,
+                    VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+                    VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
+                    VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT,
+                    VK_ACCESS_2_SHADER_READ_BIT | VK_ACCESS_2_SHADER_WRITE_BIT | VK_ACCESS_2_TRANSFER_READ_BIT);
     auto as_input = [](const Img& i) {
         extras::TemporalImage o;
         o.image = i.img.image;
@@ -634,14 +655,22 @@ bool run_sdk(Frame& f, Upscaler u, NetGpu& n, const DlssEval& e, const extras::T
     static const float kIdentity[16] = {1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1};
     for (float* m : {tf.view_to_clip, tf.clip_to_view, tf.clip_to_prev_clip, tf.prev_clip_to_clip}) std::memcpy(m, kIdentity, sizeof kIdentity);
     if (!be->evaluate(f.cb, tf)) return false;
-    gpu::memory_barrier(f.cb);
+    compute_barrier(f.cb,
+                    VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT,
+                    VK_ACCESS_2_MEMORY_WRITE_BIT,
+                    VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT,
+                    VK_ACCESS_2_SHADER_READ_BIT | VK_ACCESS_2_SHADER_WRITE_BIT | VK_ACCESS_2_TRANSFER_READ_BIT);
     // SDK upscalers (notably FSR 4.1.2, issue #96) may leave output.a = 0.0. XC2's DLSS output
     // texture is RGBA8 and screens like Blade Resonance composite it onto a black swapchain with
     // SRC_ALPHA, turning the 3D scene completely black while UI renders on top. Force alpha = 1.0
     // before blit_out().
     if (VkDescriptorSet aset = f.alloc_set(t->alpha_set_layout())) {
         t->record_opaque_alpha(f.cb, aset, n.sdk[3].img.view, out);
-        gpu::memory_barrier(f.cb);
+        compute_barrier(f.cb,
+                        VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+                        VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
+                        VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT | VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+                        VK_ACCESS_2_TRANSFER_READ_BIT | VK_ACCESS_2_SHADER_READ_BIT);
     }
     return true;
 }

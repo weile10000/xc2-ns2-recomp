@@ -28,6 +28,7 @@ std::atomic<uint64_t> g_boundary_paced_ns{0};
 std::atomic<uint64_t> g_presents{0};
 uint64_t g_boundary_presents = ~0ull;     // main thread only
 std::atomic<double> g_cap_fps{0};
+std::atomic<double> g_floor_ms{0};
 
 uint64_t now_us() { return FrameLimiter::now_ns() / 1000ull; }
 double ms_since(uint64_t t_ns) { return static_cast<double>(FrameLimiter::now_ns() - t_ns) * 1e-6; }
@@ -44,6 +45,7 @@ struct LowLatency::Impl {
     VkSwapchainKHR swapchain = VK_NULL_HANDLE;
     bool mode_set = false;
     double cap_fps = 0;
+    double floor_ms = 0;      // the limiter's refresh floor (lowlat_note_cap)
     VkSemaphore sleep_sem = VK_NULL_HANDLE;
     uint64_t sleep_value = 0;
 
@@ -71,7 +73,7 @@ struct LowLatency::Impl {
             VkLatencySleepModeInfoNV mi = {VK_STRUCTURE_TYPE_LATENCY_SLEEP_MODE_INFO_NV};
             mi.lowLatencyMode = live_on ? VK_TRUE : VK_FALSE;
             mi.lowLatencyBoost = cfg.mode == LatencyMode::Boost ? VK_TRUE : VK_FALSE;
-            mi.minimumIntervalUs = cap_fps > 0 ? static_cast<uint32_t>(1e6 / cap_fps) : 0;
+            mi.minimumIntervalUs = lowlat_min_interval_us(cap_fps, floor_ms);
             const VkResult r = vkSetLatencySleepModeNV(dev->device(), swapchain, &mi);
             mode_set = r == VK_SUCCESS;
             if (!mode_set) NXLOG_W(kTag, "vkSetLatencySleepModeNV failed (%d)", static_cast<int>(r));
@@ -173,9 +175,10 @@ bool pace_boundary_consume() {
 
 void lowlat_set_backlog_fn(uint64_t (*fn)()) { g_backlog_fn.store(fn); }
 void lowlat_set_gpu_wait_fn(bool (*fn)(int, uint64_t)) { g_gpu_wait_fn.store(fn); }
-void lowlat_note_cap(double fps) {
+void lowlat_note_cap(double fps, double floor_ms) {
     g_cap_fps.store(fps > 0 ? fps : 0);
-    if (LowLatency* l = g_instance.load(std::memory_order_acquire)) l->set_cap_fps(fps);
+    g_floor_ms.store(floor_ms > 0 ? floor_ms : 0);
+    if (LowLatency* l = g_instance.load(std::memory_order_acquire)) l->set_cap_fps(fps, floor_ms);
 }
 LowLatency* lowlat() { return g_instance.load(std::memory_order_acquire); }
 void lowlat_set(LowLatency* l) { g_instance.store(l, std::memory_order_release); }
@@ -184,6 +187,7 @@ LowLatency::LowLatency(gfx::Device& dev) : impl_(new Impl) {
     Impl& s = *impl_;
     s.dev = &dev;
     s.cap_fps = g_cap_fps.load();
+    s.floor_ms = g_floor_ms.load();
     s.cfg = settings().latency;
     if (extras::streamline_framegen_available()) {
         if (s.cfg.mode != LatencyMode::Off)
@@ -274,11 +278,12 @@ void LowLatency::swapchain_destroyed(VkSwapchainKHR sc) {
     }
 }
 
-void LowLatency::set_cap_fps(double fps) {
+void LowLatency::set_cap_fps(double fps, double floor_ms) {
     Impl& s = *impl_;
     std::lock_guard<std::mutex> ql(s.dev->queue_mutex());
     std::lock_guard<std::mutex> lk(s.mu);
     s.cap_fps = fps > 0 ? fps : 0;
+    s.floor_ms = floor_ms > 0 ? floor_ms : 0;
     if (enabled_) s.set_mode_locked();
 }
 

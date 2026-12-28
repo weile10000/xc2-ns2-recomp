@@ -26,6 +26,7 @@
 #include <map>
 #include <memory>
 #include <mutex>
+#include <shared_mutex>
 #include <thread>
 #include <utility>
 
@@ -52,6 +53,15 @@ struct Region {
     uint64_t armed_lo = UINT64_MAX;   // conservative word range [armed_lo, armed_hi] containing all armed bits (protected by ExclusiveLock)
     uint64_t armed_hi = 0;
     bool vamm = false;
+    // VAMM regions, [memory] ww_hot_cold: an armed page is watched (hot: read-write, in the poll's GetWriteWatch spans) or
+    // cold (read-only because of us, out of the spans; its first write faults and makes it hot again). Cold pages are always armed and
+    // never pinned. faulted: a cold page written since the last poll (reported by it). pin: under a live GPU import of the pool's own
+    // address, whose protection must never change (svc_memory.cpp, MapPhysicalMemory). last_wr: the poll number when a write to the
+    // page was last seen (or it was armed); polls: capture_poll calls so far (both under the exclusive lock, last_wr also under the
+    // shared lock by the fault handler).
+    std::unique_ptr<std::atomic<uint64_t>[]> cold, faulted, pin;
+    std::unique_ptr<std::atomic<uint32_t>[]> last_wr;
+    std::atomic<uint32_t> polls{0};
 };
 
 struct SharedLock {
@@ -87,6 +97,20 @@ struct OsRange { std::atomic<uint64_t> lo{0}, hi{0}; };
 OsRange g_os[kOsSlots];
 std::atomic<int> g_os_overflow{0};
 
+constexpr uint64_t kGranuleBytes = 64ull << 10;   // the host's allocation granularity: MapPhysicalMemory reserves the alias window in these
+
+// [memory] ww_hot_cold statistics: GetWriteWatch queries of capture_poll and the pages they spanned, polls, pages returned,
+// cold pages written (a fault made them hot), pages made cold, VirtualProtect calls of the split.
+std::atomic<uint64_t> g_cp_polls{0}, g_cp_queries{0}, g_cp_span_pages{0}, g_cp_returned{0}, g_hc_faults{0}, g_hc_decayed{0}, g_hc_protects{0};
+bool hot_cold_on() {
+    static const bool on = config_get_bool("memory", "ww_hot_cold", false);
+    return on;
+}
+uint32_t hot_polls() {
+    static const uint32_t n = static_cast<uint32_t>(std::clamp<int64_t>(config_get_int("memory", "ww_hot_polls", 120), 2, 1000000));
+    return n;
+}
+
 bool os_write_overlaps(uint64_t lo, uint64_t hi) {
     if (g_os_overflow.load(std::memory_order_seq_cst)) return true;
     for (OsRange& o : g_os) {
@@ -103,6 +127,9 @@ uint64_t ww_gap_words() {
 }
 
 uint64_t bit(uint64_t page) { return uint64_t{1} << (page & 63); }
+
+bool wait_release(Region* r, uint64_t page);
+bool vamm_uncold(Region* r, uint64_t page, bool fault, bool* cleared);
 
 bool test(const std::atomic<uint64_t>* bm, uint64_t page) { return (bm[page >> 6].load(std::memory_order_acquire) & bit(page)) != 0; }
 
@@ -168,6 +195,13 @@ DWORD page_protect(uint64_t addr) {
 bool release_page(Region* r, uint64_t page) {
     const uint64_t b = bit(page);
     const uint64_t w = page >> 6;
+    if (r->vamm) {   // write-watched pages are read-only only when cold ([memory] ww_hot_cold): disarmed, then writable
+        const uint64_t old = r->prot[w].fetch_and(~b, std::memory_order_acq_rel);
+        r->valid[w].fetch_and(~b, std::memory_order_acq_rel);
+        r->written[w].fetch_or(b, std::memory_order_acq_rel);
+        vamm_uncold(r, page, false, nullptr);
+        return (old & b) != 0;
+    }
     // Announce the release before the bit goes: whoever finds the bit already clear can then tell "somebody is making this page writable"
     // (the count is up from before the bit went until after the VirtualProtect) from "nobody is": a foreign read-only page.
     std::atomic<uint16_t>& rel = r->releasing[page];
@@ -177,10 +211,6 @@ bool release_page(Region* r, uint64_t page) {
     r->valid[w].fetch_and(~b, std::memory_order_acq_rel);
     r->written[w].fetch_or(b, std::memory_order_acq_rel);
     const uint64_t addr = r->base + page * kPage;
-    if (r->vamm) {   // write-watched pages are never read-only: nothing to undo
-        if (armed) rel.fetch_sub(1, std::memory_order_seq_cst);
-        return (old & b) != 0;
-    }
     if (old & b) {
         bool ok = true;
         DWORD was = 0;
@@ -195,6 +225,87 @@ bool release_page(Region* r, uint64_t page) {
         return ok;
     }
     if (armed) rel.fetch_sub(1, std::memory_order_seq_cst);   // lost the race for the bit: not a releaser (and must not make others wait for it)
+    return wait_release(r, page);
+}
+
+// VAMM regions: makes a cold page writable (the caller holds the region's lock, shared or exclusive). The thread that clears the page's
+// cold bit makes the VirtualProtect, its count in `releasing` up from before the bit goes until after (the release_page protocol). True
+// when the page is writable now. fault: the caller is the fault handler, which must not claim a page it did not find cold unless it is
+// writable now (a read-only page nobody is releasing is somebody else's); other callers only need to know that no release is in progress.
+// *cleared: this call made the page writable.
+bool vamm_uncold(Region* r, uint64_t page, bool fault, bool* cleared) {
+    const uint64_t b = bit(page), w = page >> 6;
+    std::atomic<uint16_t>& rel = r->releasing[page];
+    if (!(r->cold[w].load(std::memory_order_acquire) & b)) {
+        if (!fault && rel.load(std::memory_order_seq_cst) == 0) return true;   // not cold, and nobody is making it writable
+        return wait_release(r, page);
+    }
+    rel.fetch_add(1, std::memory_order_seq_cst);
+    const uint64_t old = r->cold[w].fetch_and(~b, std::memory_order_acq_rel);
+    if (old & b) {
+        bool ok = true;
+        DWORD prev = 0;
+        void* const a = reinterpret_cast<void*>(r->base + page * kPage);
+        if (!VirtualProtect(a, kPage, PAGE_READWRITE, &prev)) {
+            r->cold[w].fetch_or(b, std::memory_order_acq_rel);
+            ok = false;
+        } else if ((prev & 0xff) != PAGE_READONLY) {    // somebody else set this protection: give it back
+            DWORD tmp = 0;
+            VirtualProtect(a, kPage, prev, &tmp);
+            ok = false;
+        }
+        g_hc_protects.fetch_add(1, std::memory_order_relaxed);
+        rel.fetch_sub(1, std::memory_order_seq_cst);
+        if (cleared) *cleared = ok;
+        return ok;
+    }
+    rel.fetch_sub(1, std::memory_order_seq_cst);
+    if (!fault && rel.load(std::memory_order_seq_cst) == 0) return true;   // not cold, and nobody is making it writable
+    return wait_release(r, page);
+}
+
+// VAMM, exclusive lock: [first, first + count) of the cold pages become writable (runs split at the 64 KiB reservations: VirtualProtect
+// takes one reservation per call). Their cold bits go. Returns true iff every cold page in the range was made writable.
+bool vamm_uncold_locked(Region* r, uint64_t first, uint64_t count) {
+    const uint64_t end = std::min(first + count, r->npages);
+    bool all_ok = true;
+    for (uint64_t p = first; p < end;) {
+        if (!test(r->cold.get(), p)) { ++p; continue; }
+        const uint64_t gend = std::min(end, ((r->base + p * kPage) / kGranuleBytes + 1) * kGranuleBytes / kPage - r->base / kPage);
+        uint64_t q = p;
+        while (q < gend && test(r->cold.get(), q)) ++q;
+        DWORD prev = 0;
+        if (VirtualProtect(reinterpret_cast<void*>(r->base + p * kPage), static_cast<SIZE_T>((q - p) * kPage), PAGE_READWRITE, &prev)) {
+            g_hc_protects.fetch_add(1, std::memory_order_relaxed);
+            set_bits(r->cold.get(), p, q - p, false);
+        } else {
+            for (uint64_t k = p; k < q; ++k) {
+                g_hc_protects.fetch_add(1, std::memory_order_relaxed);
+                if (VirtualProtect(reinterpret_cast<void*>(r->base + k * kPage), kPage, PAGE_READWRITE, &prev))
+                    set_bits(r->cold.get(), k, 1, false);
+                else
+                    all_ok = false;
+            }
+        }
+        p = q;
+    }
+    return all_ok;
+}
+
+// VAMM, exclusive lock: page pg is no longer armed (its reservation could not be queried, or the owner gave it back): written, not valid,
+// and writable if it was cold.
+void vamm_drop_locked(Region* r, uint64_t pg) {
+    const uint64_t b = bit(pg);
+    r->prot[pg >> 6].fetch_and(~b, std::memory_order_acq_rel);
+    r->valid[pg >> 6].fetch_and(~b, std::memory_order_acq_rel);
+    r->written[pg >> 6].fetch_or(b, std::memory_order_acq_rel);
+    if (r->cold && test(r->cold.get(), pg)) vamm_uncold_locked(r, pg, 1);
+}
+
+// The wait of release_page and vamm_uncold for a page another thread may be making writable. True when it is writable now.
+bool wait_release(Region* r, uint64_t page) {
+    std::atomic<uint16_t>& rel = r->releasing[page];
+    const uint64_t addr = r->base + page * kPage;
     // Not armed (any more): another releaser (also holding the lock shared) may be making it writable right now. Wait for it only while
     // such a release is in progress; with none, a read-only page is somebody else's and the fault goes on at once. The count is read before
     // the protection: a releaser that cleared the bit before our fetch_and has counted itself in before that, so a zero count means every
@@ -290,11 +401,13 @@ LONG CALLBACK on_fault(EXCEPTION_POINTERS* ep) {
         const DWORD pr = page_protect(addr) & 0xff;
         if (pr == PAGE_READONLY || pr == PAGE_READWRITE || pr == PAGE_EXECUTE_READ || pr == PAGE_EXECUTE_READWRITE) {
             bool in_region = false;
+            g_busy.fetch_add(1, std::memory_order_seq_cst);
             const int hi0 = g_hi.load(std::memory_order_seq_cst);
             for (int i = 0; i < hi0 && !in_region; ++i) {
                 Region* r = g_slots[i].load(std::memory_order_seq_cst);
                 in_region = r && addr >= r->base && addr < r->base + r->npages * kPage;
             }
+            g_busy.fetch_sub(1, std::memory_order_seq_cst);
             if (in_region) return EXCEPTION_CONTINUE_EXECUTION;
         }
         if (pr == PAGE_NOACCESS && guarded_at(addr)) {    // dropped and guarded again since the check above
@@ -320,6 +433,19 @@ LONG CALLBACK on_fault(EXCEPTION_POINTERS* ep) {
             // guard() (exclusive lock) may have guarded the page since guarded_at above: under the shared lock the bit is final. Releasing a
             // guarded page cleared its armed bit and left it no-access with nobody to claim the fault (a crash in Dagsion, notes/pacing.md).
             if (test(r->guard.get(), pg)) { guarded_now = true; continue; }
+            if (r->vamm && hot_cold_on()) {   // a cold page: hot again, still armed and valid; the next poll reports it (faulted)
+                if (pass == 0 && !test(r->cold.get(), pg)) continue;
+                const bool armed = test(r->prot.get(), pg);
+                bool cleared = false;
+                const bool mine = vamm_uncold(r, pg, true, &cleared);
+                if (mine && armed) {
+                    r->last_wr[pg].store(r->polls.load(std::memory_order_relaxed), std::memory_order_relaxed);
+                    r->faulted[pg >> 6].fetch_or(bit(pg), std::memory_order_acq_rel);
+                }
+                if (cleared) g_hc_faults.fetch_add(1, std::memory_order_relaxed);
+                ours |= mine;
+                continue;
+            }
             if (pass == 0 && !test(r->prot.get(), pg)) continue;
             const bool mine = release_page(r, pg);
             if (mine) fault_stat(r, addr);
@@ -398,7 +524,6 @@ struct Gauges {
 };
 Gauges g_gauges;
 
-constexpr uint64_t kGranuleBytes = 64ull << 10;
 // VAMM regions (r->vamm): the pages the CPU wrote since their arm, from the write-watch record of each 64 KiB reservation that holds an
 // armed page (GetWriteWatch with reset). They lose their armed and valid bits and count as written, like a write fault elsewhere. Owner.
 std::atomic<uint64_t> g_ww_polls{0}, g_ww_poll_us{0}, g_ww_poll_hits{0};
@@ -410,10 +535,7 @@ void poll_write_watch(Region* r) {
     uint64_t local_polls = 0, local_hits = 0;
     auto drop = [&](uint64_t pg) {
         if (pg >= r->npages || !test(r->prot.get(), pg)) return;
-        const uint64_t b = bit(pg);
-        r->prot[pg >> 6].fetch_and(~b, std::memory_order_acq_rel);
-        r->valid[pg >> 6].fetch_and(~b, std::memory_order_acq_rel);
-        r->written[pg >> 6].fetch_or(b, std::memory_order_acq_rel);
+        vamm_drop_locked(r, pg);
         ++local_hits;
     };
     if (r->armed_lo > r->armed_hi || r->nwords == 0) return;
@@ -519,7 +641,71 @@ bool in_alias_window(uint64_t start, uint64_t end) {
     return start >= ab && end <= ab + kAliasSize && start < end;
 }
 
+// GPU imports of guest memory at its own address ([memory] ww_hot_cold): no protection change may happen under a live import (a change
+// under a live import of VAMM pages hung the NVIDIA GPU, svc_memory.cpp MapPhysicalMemory), so pinned pages are never cold. One entry per
+// import [addr, addr + size); overlapping imports (chunks and spans) each have their own. Lock order: g_pin_mu, then a region's lock.
+std::mutex g_pin_mu;
+std::vector<std::pair<uint64_t, uint64_t>> g_pins;
+
+// Exclusive lock: the pages of r in [addr, addr + size) get (on) or lose their pin bit; pinned cold pages become writable first.
+// When on == true, returns false without setting pin bits if any cold page could not be made writable.
+bool pin_apply_locked(Region* r, uint64_t addr, uint64_t size, bool on) {
+    const uint64_t lo = std::max(addr, r->base), hi = std::min(addr + size, r->base + r->npages * kPage);
+    if (lo >= hi) return true;
+    const uint64_t first = (lo - r->base) / kPage, count = (hi - 1 - r->base) / kPage - first + 1;
+    if (on && !vamm_uncold_locked(r, first, count)) return false;
+    set_bits(r->pin.get(), first, count, on);
+    return true;
+}
+
+// Calls fn(region) under its exclusive lock for every VAMM region that overlaps [addr, addr + size).
+template <class Fn>
+void for_vamm_regions_exclusive(uint64_t addr, uint64_t size, Fn&& fn) {
+    if (g_live.load(std::memory_order_acquire) == 0 || size == 0) return;
+    g_busy.fetch_add(1, std::memory_order_seq_cst);
+    const int hi = g_hi.load(std::memory_order_seq_cst);
+    for (int i = 0; i < hi; ++i) {
+        Region* r = g_slots[i].load(std::memory_order_seq_cst);
+        if (!r || !r->vamm || addr >= r->base + r->npages * kPage || addr + size <= r->base) continue;
+        ExclusiveLock lk(r);
+        fn(r);
+    }
+    g_busy.fetch_sub(1, std::memory_order_seq_cst);
+}
+
 }  // namespace
+
+bool import_pin(uint64_t addr, uint64_t size) {
+    if (!size) return true;
+    std::lock_guard<std::mutex> pk(g_pin_mu);
+    bool ok = true;
+    for_vamm_regions_exclusive(addr, size, [&](Region* r) {
+        if (ok && !pin_apply_locked(r, addr, size, true)) ok = false;
+    });
+    if (!ok) {
+        for_vamm_regions_exclusive(addr, size, [&](Region* r) {
+            pin_apply_locked(r, addr, size, false);
+            for (const auto& pr : g_pins)
+                if (pr.first < addr + size && addr < pr.first + pr.second) (void)pin_apply_locked(r, pr.first, pr.second, true);
+        });
+        return false;
+    }
+    g_pins.emplace_back(addr, size);
+    return true;
+}
+
+void import_unpin(uint64_t addr, uint64_t size) {
+    if (!size) return;
+    std::lock_guard<std::mutex> pk(g_pin_mu);
+    const auto it = std::find(g_pins.begin(), g_pins.end(), std::make_pair(addr, size));
+    if (it == g_pins.end()) return;
+    g_pins.erase(it);
+    for_vamm_regions_exclusive(addr, size, [&](Region* r) {
+        pin_apply_locked(r, addr, size, false);
+        for (const auto& pr : g_pins)    // what the other imports still hold
+            if (pr.first < addr + size && addr < pr.first + pr.second) pin_apply_locked(r, pr.first, pr.second, true);
+    });
+}
 
 Region* region_create(uint64_t addr, uint64_t size) {
     if (!size) return nullptr;
@@ -537,6 +723,14 @@ Region* region_create(uint64_t addr, uint64_t size) {
     }
     r->releasing.reset(new std::atomic<uint16_t>[r->npages]);
     for (uint64_t i = 0; i < r->npages; ++i) r->releasing[i].store(0, std::memory_order_relaxed);
+    if (vamm) {
+        for (auto* bm : {&r->cold, &r->faulted, &r->pin}) {
+            bm->reset(new std::atomic<uint64_t>[r->nwords]);
+            for (uint64_t i = 0; i < r->nwords; ++i) (*bm)[i].store(0, std::memory_order_relaxed);
+        }
+        r->last_wr.reset(new std::atomic<uint32_t>[r->npages]);
+        for (uint64_t i = 0; i < r->npages; ++i) r->last_wr[i].store(0, std::memory_order_relaxed);
+    }
     {
         std::lock_guard<std::mutex> lk(g_mu);
         if (!g_veh) g_veh = AddVectoredExceptionHandler(1, on_fault);
@@ -563,6 +757,14 @@ Region* region_create(uint64_t addr, uint64_t size) {
         const uint64_t lo = std::max(start, kHeapBase + v.first), hi = std::min(end, kHeapBase + v.first + v.second);
         if (lo < hi) set_bits(r->ban.get(), (lo - start) / kPage, (hi - lo) / kPage, true);
     }
+    if (vamm) {   // published: no region it overlaps makes pages cold from now on (cp_decay); what is cold already becomes writable
+        for_vamm_regions_exclusive(start, end - start, [](Region* o) { vamm_uncold_locked(o, 0, o->npages); });
+    }
+    if (vamm) {   // imports made before the region existed (published first, so a later import_pin finds it)
+        std::lock_guard<std::mutex> pk(g_pin_mu);
+        ExclusiveLock lk(r.get());
+        for (const auto& pr : g_pins) pin_apply_locked(r.get(), pr.first, pr.second, true);
+    }
     return r.release();
 }
 
@@ -581,6 +783,7 @@ void region_destroy(Region* r) {
         VirtualProtect(reinterpret_cast<void*>(r->base + p * kPage), static_cast<SIZE_T>((q - p) * kPage), PAGE_READWRITE, &was);
         p = q;
     }
+    if (r->vamm) vamm_uncold_locked(r, 0, r->npages);   // cold pages ([memory] ww_hot_cold)
     }
     {
         std::lock_guard<std::mutex> lk(g_mu);
@@ -637,6 +840,9 @@ bool arm(Region* r, uint64_t first, uint64_t count) {
             const bool already = pr == PAGE_READONLY && all_set(r->prot.get(), (cur - r->base) / kPage,
                                                                 (std::min<uint64_t>(a + n, reinterpret_cast<uint64_t>(mbi.BaseAddress) + mbi.RegionSize) - cur) / kPage);
             if ((pr != PAGE_READWRITE && !already) || (mbi.Protect & PAGE_GUARD)) return false;
+            if (r->vamm && pr == PAGE_READWRITE)   // decommitted while cold and mapped again: a writable page must be polled
+                set_bits(r->cold.get(), (cur - r->base) / kPage,
+                         (std::min<uint64_t>(a + n, reinterpret_cast<uint64_t>(mbi.BaseAddress) + mbi.RegionSize) - cur) / kPage, false);
             cur = std::min<uint64_t>(a + n, reinterpret_cast<uint64_t>(mbi.BaseAddress) + mbi.RegionSize);
         }
     }
@@ -649,6 +855,9 @@ bool arm(Region* r, uint64_t first, uint64_t count) {
         }
         set_bits(r->prot.get(), first, count, true);
         set_bits(r->valid.get(), first, count, true);
+        set_bits(r->faulted.get(), first, count, false);
+        const uint32_t cur_poll = r->polls.load(std::memory_order_relaxed);
+        for (uint64_t p = first; p < first + count; ++p) r->last_wr[p].store(cur_poll, std::memory_order_relaxed);
         const uint64_t aw0 = first >> 6, aw1 = (first + count - 1) >> 6;
         if (aw0 < r->armed_lo) r->armed_lo = aw0;
         if (aw1 > r->armed_hi) r->armed_hi = aw1;
@@ -753,10 +962,126 @@ void capture_stats(uint64_t* f, uint64_t* p) { *f = g_cap_forgot.exchange(0); *p
 void set_capture_owns_vamm(bool on) { g_capture_owns_vamm.store(on); }
 bool region_is_vamm(const Region* r) { return r && r->vamm; }
 
+namespace {
+// [memory] vamm_run_reserve: the host reservations MapPhysicalMemory made that are longer than one 64 KiB granule, base -> end.
+// GetWriteWatch fails (ERROR_INVALID_PARAMETER) on a range that crosses two reservations, so capture_poll cuts its spans at these ends; a
+// page outside every entry lies in a reservation of one granule. A leaf lock (taken under a region's lock and under the kernel's memory lock).
+std::shared_mutex g_run_mu;
+std::map<uint64_t, uint64_t> g_runs;
+std::atomic<size_t> g_run_count{0};
+// The end of the reservation that holds addr (shared lock held).
+uint64_t reservation_end(uint64_t addr) {
+    auto it = g_runs.upper_bound(addr);
+    if (it != g_runs.begin() && addr < std::prev(it)->second) return std::prev(it)->second;
+    return (addr & ~(kGranuleBytes - 1)) + kGranuleBytes;
+}
+}  // namespace
+
+bool vamm_reservations_exist() { return g_run_count.load(std::memory_order_acquire) != 0; }
+
+void vamm_reservation(uint64_t base, uint64_t size, bool live) {
+    std::unique_lock lk(g_run_mu);
+    if (live) g_runs[base] = base + size;
+    else g_runs.erase(base);
+    g_run_count.store(g_runs.size(), std::memory_order_release);
+}
+
+namespace {
+// capture_poll, exclusive lock: the GetWriteWatch(RESET) of pages [p_lo, p_hi) of r (inside one reservation); written armed pages to out.
+// False when the range cannot be queried.
+bool cp_query(Region* r, uint64_t p_lo, uint64_t p_hi, std::vector<PVOID>& addrs, uint32_t now, std::vector<uint64_t>& out) {
+    uint64_t span_lo = r->base + p_lo * kPage;
+    const uint64_t span_hi = r->base + p_hi * kPage;
+    while (span_lo < span_hi) {
+        ULONG_PTR count = addrs.size();
+        DWORD gran = 0;
+        g_cp_queries.fetch_add(1, std::memory_order_relaxed);
+        g_cp_span_pages.fetch_add((span_hi - span_lo) / kPage, std::memory_order_relaxed);
+        if (GetWriteWatch(WRITE_WATCH_FLAG_RESET, reinterpret_cast<void*>(span_lo), static_cast<SIZE_T>(span_hi - span_lo),
+                          addrs.data(), &count, &gran) != 0)
+            return false;
+        for (ULONG_PTR i = 0; i < count; ++i) {
+            const uint64_t pg = (reinterpret_cast<uint64_t>(addrs[i]) - r->base) / kPage;
+            if (pg < r->npages && test(r->prot.get(), pg)) {
+                out.push_back(pg);
+                r->last_wr[pg].store(now, std::memory_order_relaxed);
+            }
+        }
+        if (count < addrs.size()) break;
+        const uint64_t last_addr = reinterpret_cast<uint64_t>(addrs[count - 1]);
+        span_lo = (last_addr >= span_lo && last_addr + kPage <= span_hi) ? (last_addr + kPage) : span_hi;
+    }
+    return true;
+}
+
+// Another VAMM region covers pages of r. Cold bits are per region but the protection is the address's: such pages stay watched.
+bool vamm_overlapped(const Region* r) {
+    bool hit = false;
+    g_busy.fetch_add(1, std::memory_order_seq_cst);
+    const int hi = g_hi.load(std::memory_order_seq_cst);
+    for (int i = 0; i < hi && !hit; ++i) {
+        const Region* o = g_slots[i].load(std::memory_order_seq_cst);
+        hit = o && o != r && o->vamm && o->base < r->base + r->npages * kPage && r->base < o->base + o->npages * kPage;
+    }
+    g_busy.fetch_sub(1, std::memory_order_seq_cst);
+    return hit;
+}
+
+// capture_poll, exclusive lock, [memory] ww_hot_cold: watched pages with no write seen for ww_hot_polls polls become cold (read-only), at most
+// kMaxRuns runs a call. The protection comes first, then a last query of the run: a write that landed since the poll's query is reported now,
+// and a write from now on faults.
+void cp_decay(Region* r, uint32_t now, std::vector<PVOID>& addrs, std::vector<uint64_t>& out) {
+    if (vamm_overlapped(r)) return;
+    constexpr int kMaxRuns = 64;
+    const uint32_t win = hot_polls();
+    int runs = 0;
+    uint64_t a = 0, b = 0;   // the run being built: pages [a, b)
+    auto flush = [&] {
+        if (a == b) return;
+        const uint64_t lo = r->base + a * kPage, hi = r->base + b * kPage;
+        const uint64_t ra = a, rb = b;
+        a = b = 0;
+        ++runs;
+        if (os_write_overlaps(lo, hi)) return;   // a file read or mapping change is filling these pages: leave them watched
+        DWORD prev = 0;
+        g_hc_protects.fetch_add(1, std::memory_order_relaxed);
+        if (!VirtualProtect(reinterpret_cast<void*>(lo), static_cast<SIZE_T>(hi - lo), PAGE_READONLY, &prev)) return;
+        set_bits(r->cold.get(), ra, rb - ra, true);
+        g_hc_decayed.fetch_add(rb - ra, std::memory_order_relaxed);
+        if (!cp_query(r, ra, rb, addrs, now, out)) {   // cannot happen for a reservation we just protected; if it does, the pages count as written
+            for (uint64_t p = ra; p < rb; ++p) vamm_drop_locked(r, p);
+        }
+    };
+    const uint64_t gpages = kGranuleBytes / kPage;
+    const uint64_t w_last = std::min(r->armed_hi, r->nwords - 1);
+    for (uint64_t w = r->armed_lo; w <= w_last && runs < kMaxRuns; ++w) {
+        uint64_t cand = r->prot[w].load(std::memory_order_relaxed) & ~r->cold[w].load(std::memory_order_relaxed) &
+                        ~r->pin[w].load(std::memory_order_relaxed);
+        if (!cand) { flush(); continue; }
+        for (uint64_t q = 0; q < 64 && runs < kMaxRuns; ++q) {
+            const uint64_t pg = w * 64 + q;
+            const bool take = ((cand >> q) & 1) && pg < r->npages && now - r->last_wr[pg].load(std::memory_order_relaxed) >= win;
+            if (!take) { flush(); continue; }
+            if (a != b && (pg != b || (r->base / kPage + pg) % gpages == 0)) flush();   // a run is contiguous and inside one reservation
+            if (a == b) a = pg;
+            b = pg + 1;
+        }
+    }
+    if (runs < kMaxRuns) flush();
+}
+}  // namespace
+
 void capture_poll(Region* r, std::vector<uint64_t>& out) {
     if (!r || !r->vamm) return;
     static thread_local std::vector<PVOID> addrs(4096);
     ExclusiveLock lk(r);
+    const uint32_t now = r->polls.fetch_add(1, std::memory_order_relaxed) + 1;
+    const size_t out0 = out.size();
+    g_cp_polls.fetch_add(1, std::memory_order_relaxed);
+    struct Count {
+        std::vector<uint64_t>& o; size_t n0;
+        ~Count() { g_cp_returned.fetch_add(o.size() - n0, std::memory_order_relaxed); }
+    } count_returned{out, out0};
     if (r->armed_lo > r->armed_hi || r->nwords == 0) return;
     uint64_t w_first = r->armed_lo;
     const uint64_t w_cap = std::min(r->armed_hi, r->nwords - 1);
@@ -770,97 +1095,156 @@ void capture_poll(Region* r, std::vector<uint64_t>& out) {
     while (w_last > w_first && !r->prot[w_last].load(std::memory_order_relaxed)) --w_last;
     r->armed_lo = w_first;
     r->armed_hi = w_last;
+    const bool hc = hot_cold_on();
+    // The pages the GetWriteWatch spans must cover: the armed ones, without the cold ones (read-only: a write to them faults instead).
+    auto watched = [&](uint64_t w) {
+        const uint64_t p = r->prot[w].load(std::memory_order_acquire);
+        return hc ? p & ~r->cold[w].load(std::memory_order_acquire) : p;
+    };
 
     // Same switch as poll_write_watch above ([mem] ww_span).
     static const bool span_enabled = nxrt::config_get_bool("memory", "ww_span", true);
-    if (span_enabled) {
-    // Coalesce armed words across gaps <= ww_gap_words() (default 16 words = 4 MiB) to reduce GetWriteWatch syscalls (REP-04).
-    const uint64_t max_gap_words = ww_gap_words();
-    bool span_ok = true;
-    for (uint64_t w0 = w_first; w0 <= w_last && span_ok;) {
-        const uint64_t first_bits = r->prot[w0].load(std::memory_order_acquire);
-        if (!first_bits) { ++w0; continue; }
-        uint64_t w1 = w0;
-        uint64_t last_bits = first_bits;
-        uint64_t gap = 0;
-        for (uint64_t w = w0 + 1; w <= w_last; ++w) {
-            const uint64_t nb = r->prot[w].load(std::memory_order_acquire);
-            if (nb) { w1 = w; last_bits = nb; gap = 0; }
-            else if (++gap > max_gap_words) break;
-        }
-        const uint64_t p_lo = w0 * 64 + static_cast<uint64_t>(std::countr_zero(first_bits));
-        const uint64_t p_hi = std::min<uint64_t>(r->npages, w1 * 64 + (64 - static_cast<uint64_t>(std::countl_zero(last_bits))));
-        uint64_t span_lo = r->base + p_lo * kPage;
-        const uint64_t span_hi = r->base + p_hi * kPage;
-        while (span_lo < span_hi) {
-            ULONG_PTR count = addrs.size();
-            DWORD gran = 0;
-            if (GetWriteWatch(WRITE_WATCH_FLAG_RESET, reinterpret_cast<void*>(span_lo), static_cast<SIZE_T>(span_hi - span_lo),
-                              addrs.data(), &count, &gran) != 0) {
-                span_ok = false;
-                break;
+    bool done = false;
+    if (span_enabled && g_run_count.load(std::memory_order_acquire) != 0) {
+        // [memory] vamm_run_reserve: reservations longer than a granule exist. Spans of watched words, joined across gaps of up to
+        // kRunGapWords words without a watched page (a query costs ~1.2 us, a page it passes over ~2.5 ns), cut at the reservations' ends;
+        // a piece without a watched page is not queried.
+        constexpr uint64_t kRunGapWords = 4;
+        auto any_watched = [&](uint64_t p0, uint64_t p1) {   // a watched page in [p0, p1)
+            for (uint64_t w = p0 >> 6; w <= (p1 - 1) >> 6; ++w) {
+                uint64_t bits = watched(w);
+                if (w == p0 >> 6) bits &= ~((uint64_t{1} << (p0 & 63)) - 1);
+                if (w == (p1 - 1) >> 6 && ((p1 - 1) & 63) != 63) bits &= (uint64_t{1} << (((p1 - 1) & 63) + 1)) - 1;
+                if (bits) return true;
             }
-            for (ULONG_PTR i = 0; i < count; ++i) {
-                const uint64_t pg = (reinterpret_cast<uint64_t>(addrs[i]) - r->base) / kPage;
-                if (pg < r->npages && test(r->prot.get(), pg)) out.push_back(pg);
+            return false;
+        };
+        std::shared_lock rl(g_run_mu);
+        bool ok = true;
+        for (uint64_t w0 = w_first; w0 <= w_last && ok;) {
+            const uint64_t first_bits = watched(w0);
+            if (!first_bits) { ++w0; continue; }
+            uint64_t w1 = w0, last_bits = first_bits, gap = 0;
+            for (uint64_t w = w0 + 1; w <= w_last; ++w) {
+                const uint64_t nb = watched(w);
+                if (nb) { w1 = w; last_bits = nb; gap = 0; }
+                else if (++gap > kRunGapWords) break;
             }
-            if (count < addrs.size()) break;
-            const uint64_t last_addr = reinterpret_cast<uint64_t>(addrs[count - 1]);
-            span_lo = (last_addr >= span_lo && last_addr + kPage <= span_hi) ? (last_addr + kPage) : span_hi;
+            uint64_t p = w0 * 64 + static_cast<uint64_t>(std::countr_zero(first_bits));
+            const uint64_t p_hi = std::min<uint64_t>(r->npages, w1 * 64 + (64 - static_cast<uint64_t>(std::countl_zero(last_bits))));
+            while (p < p_hi && ok) {
+                const uint64_t e = std::min(p_hi, (reservation_end(r->base + p * kPage) - r->base) / kPage);
+                if (any_watched(p, e)) ok = cp_query(r, p, e, addrs, now, out);
+                p = e;
+            }
+            w0 = w1 + 1;
         }
-        w0 = w1 + 1;
-    }
-    if (span_ok) return;
+        done = ok;   // a piece that cannot be queried (its reservation went away): the per-granule pass below, which drops such pages
+    } else if (span_enabled) {
+        // Coalesce watched words across gaps <= ww_gap_words() so GetWriteWatch skips dead holes between armed slices.
+        const uint64_t max_gap_words = ww_gap_words();
+        bool span_ok = true;
+        for (uint64_t w0 = w_first; w0 <= w_last && span_ok;) {
+            const uint64_t first_bits = watched(w0);
+            if (!first_bits) { ++w0; continue; }
+            uint64_t w1 = w0;
+            uint64_t last_bits = first_bits;
+            uint64_t gap = 0;
+            for (uint64_t w = w0 + 1; w <= w_last; ++w) {
+                const uint64_t nb = watched(w);
+                if (nb) { w1 = w; last_bits = nb; gap = 0; }
+                else if (++gap > max_gap_words) break;
+            }
+            const uint64_t p_lo = w0 * 64 + static_cast<uint64_t>(std::countr_zero(first_bits));
+            const uint64_t p_hi = std::min<uint64_t>(r->npages, w1 * 64 + (64 - static_cast<uint64_t>(std::countl_zero(last_bits))));
+            span_ok = cp_query(r, p_lo, p_hi, addrs, now, out);
+            w0 = w1 + 1;
+        }
+        done = span_ok;
     }   // [mem] ww_span
-    // Fallback: one query per 64 KiB reservation when alias window is not a single reservation (e.g. unit tests)
-    const uint64_t end = r->base + r->npages * kPage;
-    uint64_t g = r->base & ~(kGranuleBytes - 1);
-    while (g < end) {
-        const uint64_t lo = std::max(g, r->base), hi = std::min(g + kGranuleBytes, end);
-        const uint64_t p0 = (lo - r->base) / kPage, p1 = (hi - r->base) / kPage;   // pages [p0, p1) of the region
-        bool armed = false;
-        for (uint64_t w = p0 >> 6; w <= (p1 - 1) >> 6 && !armed; ++w) {
-            uint64_t bits = r->prot[w].load(std::memory_order_acquire);
-            if (w == p0 >> 6) bits &= ~((uint64_t{1} << (p0 & 63)) - 1);
-            if (w == (p1 - 1) >> 6 && ((p1 - 1) & 63) != 63) bits &= (uint64_t{1} << (((p1 - 1) & 63) + 1)) - 1;
-            armed = bits != 0;
-        }
-        if (!armed) {   // skip ahead to the granule of the next armed page
-            uint64_t q = p1;
-            while (q < r->npages && !r->prot[q >> 6].load(std::memory_order_relaxed)) q = (q | 63) + 1;
-            if (q >= r->npages) break;
-            g = std::max(g + kGranuleBytes, (r->base + q * kPage) & ~(kGranuleBytes - 1));
-            continue;
-        }
-        ULONG_PTR count = 16;
-        DWORD gran = 0;
-        const bool ok = GetWriteWatch(WRITE_WATCH_FLAG_RESET, reinterpret_cast<void*>(lo), static_cast<SIZE_T>(hi - lo), addrs.data(), &count, &gran) == 0;
-        if (!ok) {   // the reservation is gone: every armed page of it counts as written, the old way
-            g_cap_pollfail.fetch_add(1, std::memory_order_relaxed);
-            for (uint64_t pg = p0; pg < p1; ++pg) {
-                if (!test(r->prot.get(), pg)) continue;
-                const uint64_t b = bit(pg);
-                r->prot[pg >> 6].fetch_and(~b, std::memory_order_acq_rel);
-                r->valid[pg >> 6].fetch_and(~b, std::memory_order_acq_rel);
-                r->written[pg >> 6].fetch_or(b, std::memory_order_acq_rel);
+    if (!done) {
+        // Fallback: one query per 64 KiB reservation when alias window is not a single reservation (e.g. unit tests)
+        const uint64_t end = r->base + r->npages * kPage;
+        uint64_t g = r->base & ~(kGranuleBytes - 1);
+        while (g < end) {
+            const uint64_t lo = std::max(g, r->base), hi = std::min(g + kGranuleBytes, end);
+            const uint64_t p0 = (lo - r->base) / kPage, p1 = (hi - r->base) / kPage;   // pages [p0, p1) of the region
+            bool armed = false;
+            for (uint64_t w = p0 >> 6; w <= (p1 - 1) >> 6 && !armed; ++w) {
+                uint64_t bits = watched(w);
+                if (w == p0 >> 6) bits &= ~((uint64_t{1} << (p0 & 63)) - 1);
+                if (w == (p1 - 1) >> 6 && ((p1 - 1) & 63) != 63) bits &= (uint64_t{1} << (((p1 - 1) & 63) + 1)) - 1;
+                armed = bits != 0;
             }
-        } else {
-            for (ULONG_PTR i = 0; i < count; ++i) {
-                const uint64_t pg = (reinterpret_cast<uint64_t>(addrs[i]) - r->base) / kPage;
-                if (pg < r->npages && test(r->prot.get(), pg)) out.push_back(pg);
+            if (!armed) {   // skip ahead to the granule of the next watched page
+                uint64_t q = p1;
+                while (q < r->npages && !watched(q >> 6)) q = (q | 63) + 1;
+                if (q >= r->npages) break;
+                g = std::max(g + kGranuleBytes, (r->base + q * kPage) & ~(kGranuleBytes - 1));
+                continue;
             }
+            if (!cp_query(r, p0, p1, addrs, now, out)) {   // the reservation is gone: every armed page of it counts as written, the old way
+                g_cap_pollfail.fetch_add(1, std::memory_order_relaxed);
+                for (uint64_t pg = p0; pg < p1; ++pg)
+                    if (test(r->prot.get(), pg)) vamm_drop_locked(r, pg);
+            }
+            g += kGranuleBytes;
         }
-        g += kGranuleBytes;
     }
+    if (!hc) return;
+    // Cold pages written since the last poll (the fault made them hot): reported once, also when the query above found them already.
+    for (uint64_t w = w_first; w <= w_last; ++w) {
+        if (!r->faulted[w].load(std::memory_order_relaxed)) continue;
+        uint64_t v = r->faulted[w].exchange(0, std::memory_order_acq_rel) & r->prot[w].load(std::memory_order_acquire);
+        while (v) {
+            const uint64_t pg = w * 64 + static_cast<uint64_t>(std::countr_zero(v));
+            v &= v - 1;
+            if (pg >= r->npages || r->last_wr[pg].load(std::memory_order_relaxed) == now) continue;
+            out.push_back(pg);
+            r->last_wr[pg].store(now, std::memory_order_relaxed);
+        }
+    }
+    if (g_capture_owns_vamm.load(std::memory_order_relaxed) && now % 8 == 0) cp_decay(r, now, addrs, out);
+}
+
+void capture_diag(CaptureDiag* d) {
+    *d = CaptureDiag{};
+    d->polls = g_cp_polls.exchange(0);
+    d->queries = g_cp_queries.exchange(0);
+    d->span_pages = g_cp_span_pages.exchange(0);
+    d->returned = g_cp_returned.exchange(0);
+    d->cold_faults = g_hc_faults.exchange(0);
+    d->decayed = g_hc_decayed.exchange(0);
+    d->protects = g_hc_protects.exchange(0);
+    d->hot_cold = hot_cold_on();
+    d->window = hot_polls();
+    if (g_live.load(std::memory_order_acquire) == 0) return;
+    g_busy.fetch_add(1, std::memory_order_seq_cst);
+    const int hi = g_hi.load(std::memory_order_seq_cst);
+    for (int i = 0; i < hi; ++i) {   // no lock: a snapshot for the log, bits may move meanwhile
+        Region* r = g_slots[i].load(std::memory_order_seq_cst);
+        if (!r || !r->vamm) continue;
+        const uint32_t now = r->polls.load(std::memory_order_relaxed);
+        for (uint64_t w = 0; w < r->nwords; ++w) {
+            uint64_t p = r->prot[w].load(std::memory_order_relaxed);
+            if (!p) continue;
+            d->armed += static_cast<uint64_t>(std::popcount(p));
+            d->armed_pinned += static_cast<uint64_t>(std::popcount(p & r->pin[w].load(std::memory_order_relaxed)));
+            d->cold += static_cast<uint64_t>(std::popcount(p & r->cold[w].load(std::memory_order_relaxed)));
+            while (p) {
+                const uint64_t pg = w * 64 + static_cast<uint64_t>(std::countr_zero(p));
+                p &= p - 1;
+                if (pg < r->npages && now - r->last_wr[pg].load(std::memory_order_relaxed) < d->window) ++d->recent;
+            }
+        }
+    }
+    g_busy.fetch_sub(1, std::memory_order_seq_cst);
 }
 
 void release_written(Region* r, uint64_t pg) {
     if (!r || pg >= r->npages) return;
     ExclusiveLock lk(r);
-    const uint64_t b = bit(pg);
-    r->prot[pg >> 6].fetch_and(~b, std::memory_order_acq_rel);
-    r->valid[pg >> 6].fetch_and(~b, std::memory_order_acq_rel);
-    r->written[pg >> 6].fetch_or(b, std::memory_order_acq_rel);
+    vamm_drop_locked(r, pg);
 }
 
 void take_written(Region* r, std::vector<uint64_t>& out) {
@@ -946,7 +1330,14 @@ void before_os_write(const void* p, uint64_t n) {
     for_regions(reinterpret_cast<uint64_t>(p), n, [](Region* r, uint64_t first, uint64_t count) {
         for (uint64_t q = first; q < first + count; ++q)
             if (test(r->prot.get(), q)) release_page(r, q);
+            else if (r->vamm) vamm_uncold(r, q, false, nullptr);   // another thread may have disarmed the page and not made it writable yet
+            else if (r->releasing[q].load(std::memory_order_seq_cst) != 0) wait_release(r, q);
     });
+}
+
+std::shared_mutex& unmap_mutex() {
+    static std::shared_mutex m;
+    return m;
 }
 
 void forget(uint64_t addr, uint64_t size, bool ban) {
