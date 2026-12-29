@@ -10,6 +10,7 @@
 #include <cstring>
 #include <deque>
 #include <mutex>
+#include <shared_mutex>
 #include <memory>
 #include <string>
 #include <thread>
@@ -40,6 +41,7 @@ struct PoolChunk {
     VkDeviceMemory mem = VK_NULL_HANDLE;
     VkBuffer buffer = VK_NULL_HANDLE;
     void* view = nullptr;             // private small view of the heap section the import goes through (nullptr: imported at its own address)
+    uint64_t pin_addr = 0, pin_size = 0;   // mem::ww::import_pin of an import at its own address (undone after vkFreeMemory)
     uint64_t off = 0;                 // pool offset (from PoolGpu::base) of byte 0 of the import
     VkDeviceSize size = 0;
     bool tried = false;               // import attempted
@@ -127,11 +129,20 @@ uint64_t import_stride() {
 }
 uint64_t import_overlap() { return import_stride() / 4; }
 
+void destroy_chunk(PoolChunk& c);
+
 // Imports pool bytes [off, off + size) of g into c. False (c.failed) when it cannot.
 bool import_range(PoolGpu* g, PoolChunk& c, uint64_t off, uint64_t size, const char* what, size_t index, size_t count) {
     c.tried = true;
     c.off = off;
     c.size = size;
+    auto fail = [&] {   // releases what this attempt made, the write tracker's pin included
+        destroy_chunk(c);
+        c.off = off;
+        c.size = size;
+        c.tried = c.failed = true;
+        return false;
+    };
     ft::Scope zs(ft::zone_id("pool.import"), 0, static_cast<uint32_t>(g->flags) << 16 | static_cast<uint32_t>(std::min<uint64_t>(size >> 20, 0xffff)));
     nxrt::HitchTimer ht(nxrt::kHpPoolImport);      // the hitch line: an import running beside a slow vkQueueSubmit2 shows here
     gfx::Device& dev = device();
@@ -150,14 +161,23 @@ bool import_range(PoolGpu* g, PoolChunk& c, uint64_t off, uint64_t size, const c
         }
     }
 
+    if (!c.view) {   // the pool's own pages: the write tracker must not change their protection while the GPU holds them ([memory] ww_hot_cold)
+        if (!mem::ww::import_pin(start, size)) {
+            NXLOG_E(kTag, "import_pin failed for %p (%s %zu of %zu): cold pages could not be made writable",
+                    reinterpret_cast<void*>(start), what, index, count);
+            return fail();
+        }
+        c.pin_addr = start;
+        c.pin_size = size;
+    }
+
     VkMemoryHostPointerPropertiesEXT hp = {VK_STRUCTURE_TYPE_MEMORY_HOST_POINTER_PROPERTIES_EXT};
     VkResult r;
     const auto tm0 = std::chrono::steady_clock::now();
     { NXFT("pool.hostprops"); r = vkGetMemoryHostPointerPropertiesEXT(dev.device(), VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT, import_ptr, &hp); }
     if (r != VK_SUCCESS || !hp.memoryTypeBits) {
         NXLOG_E(kTag, "vkGetMemoryHostPointerPropertiesEXT failed (%d) for %p (%s %zu of %zu)", static_cast<int>(r), reinterpret_cast<void*>(start), what, index, count);
-        c.failed = true;
-        return false;
+        return fail();
     }
     uint32_t ty = 0;
     while (!(hp.memoryTypeBits & (1u << ty))) ++ty;
@@ -186,8 +206,7 @@ bool import_range(PoolGpu* g, PoolChunk& c, uint64_t off, uint64_t size, const c
                     static_cast<unsigned long long>(off), static_cast<unsigned long long>(size), static_cast<int>(r));
         }
         c.mem = VK_NULL_HANDLE;
-        c.failed = true;
-        return false;
+        return fail();
     }
     vk_gauge_memory_allocs().add(1);
     vk_gauge_memory_bytes().add(static_cast<int64_t>(size));
@@ -207,8 +226,7 @@ bool import_range(PoolGpu* g, PoolChunk& c, uint64_t off, uint64_t size, const c
     if (r == VK_SUCCESS) r = vkBindBufferMemory(dev.device(), c.buffer, c.mem, 0);
     if (r != VK_SUCCESS) {
         NXLOG_E(kTag, "buffer over pool %p %s %zu of %zu failed (%d)", static_cast<void*>(g->base), what, index, count, static_cast<int>(r));
-        c.failed = true;
-        return false;
+        return fail();
     }
     counters().pools_imported.fetch_add(1);
     {   // a slow import stalls a vkQueueSubmit2 running beside it (the driver): size and where the time went, to tell page pinning from the rest
@@ -237,6 +255,7 @@ void destroy_chunk(PoolChunk& c) {
         vk_gauge_memory_bytes().sub(static_cast<int64_t>(c.size));   // the size the allocation was made with
     }
     if (c.view) mem::heap_private_view_unmap(c.view);
+    if (c.pin_size) mem::ww::import_unpin(c.pin_addr, c.pin_size);
     c = PoolChunk{};
 }
 
@@ -1286,6 +1305,16 @@ void cap_log() {
     NXLOG_I(kTag, "mirror_capture time, last 10 s: at submit (game thread) %lld captures, %.1f ms (%.3f ms each: poll %.3f + copy %.3f), %lld KiB; at replay start %.1f ms; first uses %.1f ms",
             (long long)tn, tns / 1e6, tn ? tns / 1e6 / tn : 0.0, tn ? tpns / 1e6 / tn : 0.0, tn ? tcns / 1e6 / tn : 0.0,
             (long long)(tb >> 10), g_cap_apply_ns / 1e6, g_cap_ensure_ns / 1e6);
+    {   // the write-watch poll behind "poll": queries and pages they span, pages found; the watched set; [memory] ww_hot_cold
+        mem::ww::CaptureDiag d;
+        mem::ww::capture_diag(&d);
+        const double np = d.polls ? static_cast<double>(d.polls) : 1.0;
+        NXLOG_I(kTag, "mirror_capture poll, last 10 s: %llu polls, per poll %.1f GetWriteWatch over %.1f MiB, %.1f pages written; armed %llu pages "
+                "(%llu under a GPU import), written in the last %u polls %llu; hot/cold %s: cold %llu, %llu cold writes, %llu made cold, %llu protects",
+                (unsigned long long)d.polls, d.queries / np, d.span_pages * 4.0 / 1024.0 / np, d.returned / np, (unsigned long long)d.armed,
+                (unsigned long long)d.armed_pinned, d.window, (unsigned long long)d.recent, d.hot_cold ? "on" : "off", (unsigned long long)d.cold,
+                (unsigned long long)d.cold_faults, (unsigned long long)d.decayed, (unsigned long long)d.protects);
+    }
     g_cap_apply_ns = g_cap_ensure_ns = 0;
     g_cap_again = 0;
     g_cap_pool_writes = 0;
@@ -1307,6 +1336,7 @@ bool cap_ensure(Mirror& m, uint64_t first, uint64_t last) {
     return ok;
 }
 bool cap_ensure_slow(Mirror& m, uint64_t first, uint64_t last) {
+    std::shared_lock unmap(mem::ww::unmap_mutex());   // from the arm until the page is copied
     if (!g_cur_frame) { g_cap_esc[kEscNoFrame]++; return false; }
     bool any_copied = false;
     for (uint64_t p = first; p <= last;) {
@@ -1623,7 +1653,8 @@ struct MirrorCapture {
     uint64_t done = 0;                   // completed_serial() before the copies: GPU writes of later submissions are not in the bytes
     std::vector<CapArena*> arenas;
     std::vector<CapRun> runs;
-    std::vector<std::pair<Mirror*, uint64_t>> lost;   // pages that did not fit: no longer current in the copy
+    struct Lost { Mirror* m; uint64_t id, page; };
+    std::vector<Lost> lost;   // pages that did not fit: no longer current in the copy
     int64_t ns = 0;
     ~MirrorCapture() {
         for (CapArena* a : arenas) arena_put(a);
@@ -1647,6 +1678,7 @@ std::shared_ptr<void> mirror_capture_take() {
         if (!m.ww || !mem::ww::region_is_vamm(m.ww)) continue;   // heap pools: the replay (their pages must be armed again)
         pages.clear();
         const auto tp0 = std::chrono::steady_clock::now();
+        std::shared_lock unmap(mem::ww::unmap_mutex());   // until the pages are copied
         mem::ww::capture_poll(m.ww, pages);
         const auto tp1 = std::chrono::steady_clock::now();
         poll_ns += std::chrono::duration_cast<std::chrono::nanoseconds>(tp1 - tp0).count();
@@ -1661,7 +1693,7 @@ std::shared_ptr<void> mirror_capture_take() {
                 if (a) cap->arenas.push_back(a);
             }
             if (!a) {
-                for (size_t k = i; k < j; ++k) cap->lost.emplace_back(mp, pages[k]);
+                for (size_t k = i; k < j; ++k) cap->lost.push_back({mp, m.cap_id, pages[k]});
                 i = j;
                 continue;
             }
@@ -1762,7 +1794,7 @@ void mirror_capture_begin(Frame& f) {
             g_cap_poll += static_cast<int64_t>(r.hi - r.lo);
         }
         for (const auto& l : cap->lost)
-            if (mirror_alive(l.first, l.first->cap_id)) mem::ww::release_written(l.first->ww, l.second);
+            if (mirror_alive(l.m, l.id)) mem::ww::release_written(l.m->ww, l.page);
         if (!cap->arenas.empty()) {
             auto arenas = std::make_shared<std::vector<CapArena*>>(std::move(cap->arenas));
             defer_destroy([arenas] { for (CapArena* a : *arenas) arena_put(a); });
@@ -1775,6 +1807,7 @@ void mirror_capture_begin(Frame& f) {
         if (vamm && cap_at_submit()) continue;
         pages.clear();
         const bool any_chunk = mirror_has_any_chunk(m);
+        std::shared_lock unmap(mem::ww::unmap_mutex());   // until the pages are copied
         if (vamm) {
             mem::ww::capture_poll(m.ww, pages);
         } else {   // heap pools: a written page faulted and lost its arm; armed again here before its bytes are read
@@ -1808,15 +1841,31 @@ void mirror_capture_begin(Frame& f) {
             i = j;
         }
     }
-    if (barrier) memory_barrier(f.cb);
+    if (barrier) transfer_post_barrier(f.cb);
     g_cap_apply_ns += std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - t0).count();
 }
 
 // End of a submission (no pass open): what its commands wrote into the copies goes back to the pools before its serial signals.
+bool mirror_writeback_pending() { return !g_cap_wb.empty(); }
+void mirror_capture_abort(uint64_t serial) {
+    g_cap_wb.clear();
+    std::erase_if(g_cap_wr, [serial](const CapWrite& w) { return w.serial == serial; });
+}
+
 void mirror_capture_end(VkCommandBuffer cb) {
     if (g_cap_wb.empty()) return;
     std::sort(g_cap_wb.begin(), g_cap_wb.end(), [](const CapWrite& a, const CapWrite& b) { return a.m != b.m ? a.m < b.m : a.lo < b.lo; });
-    memory_barrier(cb);
+    {
+        VkMemoryBarrier2 b = {VK_STRUCTURE_TYPE_MEMORY_BARRIER_2};
+        b.srcStageMask = VK_PIPELINE_STAGE_2_ALL_GRAPHICS_BIT | VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_2_TRANSFER_BIT;
+        b.srcAccessMask = VK_ACCESS_2_MEMORY_WRITE_BIT;
+        b.dstStageMask = VK_PIPELINE_STAGE_2_TRANSFER_BIT;
+        b.dstAccessMask = VK_ACCESS_2_TRANSFER_READ_BIT | VK_ACCESS_2_TRANSFER_WRITE_BIT;
+        VkDependencyInfo di = {VK_STRUCTURE_TYPE_DEPENDENCY_INFO};
+        di.memoryBarrierCount = 1;
+        di.pMemoryBarriers = &b;
+        vkCmdPipelineBarrier2(cb, &di);
+    }
     static std::vector<VkBufferCopy> wb_batch;
     wb_batch.clear();
     VkBuffer cur_src = VK_NULL_HANDLE, cur_dst = VK_NULL_HANDLE;

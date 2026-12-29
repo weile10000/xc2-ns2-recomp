@@ -120,8 +120,6 @@ bool early_fragment_tests_patched(const std::string& fs_hash);
 
 // All commands before, all commands after, all memory (used after passes, dispatches, copies and fills).
 void memory_barrier(VkCommandBuffer cb);
-// Vulkan-spec-legal in-pass memory barrier (graphics stages only + BY_REGION_BIT): keeps dynamic rendering pass open.
-void memory_barrier_in_pass(VkCommandBuffer cb);
 // Narrow transfer barriers for vkCmdUpdateBuffer (do_write_memory) to avoid full ALL_COMMANDS->ALL_COMMANDS stalls.
 void transfer_pre_barrier(VkCommandBuffer cb);
 void transfer_post_barrier(VkCommandBuffer cb);
@@ -187,6 +185,8 @@ void mirror_capture_update(VkCommandBuffer cb, uint64_t gpu_address, const void*
 void mirror_capture_begin(Frame& f);
 std::shared_ptr<void> mirror_capture_take();          // game thread, in the submit call (null: no submit-time capture)
 void mirror_capture_set(std::shared_ptr<void> cap);   // render thread: the capture of the submission about to start
+bool mirror_writeback_pending();   // recorded writes the end of the submission still has to copy back: no split before that (an abort drops them)
+void mirror_capture_abort(uint64_t serial);   // the submission's commands were discarded: its GPU writes never happen
 void mirror_capture_end(VkCommandBuffer cb);
 uint64_t mirror_capture_no_chunk_escapes();           // render thread: cumulative kEscNoChunk escape counter
 uint64_t pool_import_bytes();                         // live Vulkan host imports, separate from VRAM usage
@@ -257,13 +257,15 @@ struct ViewRequest {
 };
 // Creates the VkImage if needed and returns it (null when the format cannot be created: logged once; callers then bind
 // the dummy). Does not upload.
-TexGpu* tex_gpu(Texture* t);
+TexGpu* tex_gpu_slow(Texture* t);
+inline TexGpu* tex_gpu(Texture* t) { return (t && t->gpu_ok) ? t->gpu : tex_gpu_slow(t); }
 // Was this texture rendered into by the GPU (a render target)? A sampler that wraps (REPEAT) around one reads the opposite edge
 // at the border, and the screen-space passes that do it flicker there (HANDOVER 90), so the back end clamps those.
 bool tex_gpu_rendered(Texture* t);
 // tex_gpu for a texture about to be a render target: an image made now gets the resolution scale when the texture qualifies ([gfx]
 // render_scale). tex_gpu_scaled makes the image at a given scale (a copy of a scaled target). Both return the existing image if there is one.
-TexGpu* tex_gpu_attachment(Texture* t);
+TexGpu* tex_gpu_attachment_slow(Texture* t);
+inline TexGpu* tex_gpu_attachment(Texture* t) { return (t && t->gpu_ok) ? t->gpu : tex_gpu_attachment_slow(t); }
 TexGpu* tex_gpu_scaled(Texture* t, float scale);
 float render_scale();                                   // [gfx] render_scale (1 until known)
 float render_scale_live();                              // active scene-side scale (1 until known)

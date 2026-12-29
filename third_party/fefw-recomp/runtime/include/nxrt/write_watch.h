@@ -16,6 +16,7 @@
 #pragma once
 #include <atomic>
 #include <cstdint>
+#include <shared_mutex>
 #include <vector>
 
 namespace nxrt::mem::ww {
@@ -59,6 +60,31 @@ void release_written(Region* r, uint64_t page);
 // not query.
 void capture_stats(uint64_t* forgot_pages, uint64_t* poll_fail);
 
+// [memory] ww_hot_cold (default off): VAMM pages with no write seen for [memory] ww_hot_polls polls become read-only ("cold")
+// and leave the poll's GetWriteWatch spans; the first write to one faults and makes it watched ("hot") again, still armed and valid, and the
+// next capture_poll reports it. Only capture_poll makes pages cold (and only while the capture owns the VAMM regions); every release path
+// above makes a cold page writable first.
+// The poll's statistics since the last call (then reset), and the page counts of the VAMM regions now (armed: tracked; armed_pinned: of
+// them under a GPU import, never cold; recent: armed pages written (or armed) in the last `window` polls, the size of the watched set;
+// cold: read-only now).
+struct CaptureDiag {
+    uint64_t polls = 0, queries = 0, span_pages = 0, returned = 0, cold_faults = 0, decayed = 0, protects = 0;
+    uint64_t armed = 0, armed_pinned = 0, recent = 0, cold = 0;
+    uint32_t window = 0;
+    bool hot_cold = false;
+};
+void capture_diag(CaptureDiag* d);
+// Any thread: a GPU import of guest memory at its own address [addr, addr + size) is about to be made / was freed. No page under a live
+// import ever changes protection (cold pages there become writable at import_pin, and none becomes cold until every import over it is
+// gone). One import_unpin per import_pin with the same range.
+bool import_pin(uint64_t addr, uint64_t size);
+void import_unpin(uint64_t addr, uint64_t size);
+// The kernel's memory calls ([memory] vamm_run_reserve): a write-watched host reservation longer than one 64 KiB granule exists at
+// [base, base + size) (live) or is about to be released (!live). capture_poll's GetWriteWatch spans stop at these ends (a query cannot
+// cross two reservations); memory outside every such range is taken to be reserved granule by granule.
+void vamm_reservation(uint64_t base, uint64_t size, bool live);
+bool vamm_reservations_exist();   // any announced now (one atomic load)
+
 // Any thread: the operating system is about to write [p, p + n) (a file read into guest memory): armed pages in the range become writable
 // and count as written. Cheap when no region exists.
 void before_os_write(const void* p, uint64_t n);
@@ -90,6 +116,8 @@ private:
 // memory.cpp: the mapping or protection of [addr, addr + size) is about to change. Armed pages there are made read-write again and
 // forgotten (no longer valid or armed); memory.cpp then sets its own protection. ban: they can never be armed again (another view of
 // them exists).
+// Held shared from a capture_poll until the polled pages are copied, exclusive by UnmapPhysicalMemory: the pages cannot go in between.
+std::shared_mutex& unmap_mutex();
 void forget(uint64_t addr, uint64_t size, bool ban);
 // Section offsets [offset, offset + size) got another view (memory.cpp, heap_alias): those pages are banned in every region.
 void ban_section(uint64_t offset, uint64_t size);

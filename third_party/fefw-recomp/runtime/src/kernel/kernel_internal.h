@@ -26,6 +26,7 @@ namespace nxrt::kernel {
 void install_thread_diag();                       // [kernel] thread_log: nn::os thread creation / core queries logged (thread_diag.cpp)
 void thread_diag_note_created(uint32_t handle);   // svcCreateThread: the handle it made, for the nn::os::CreateThread log line
 void install_host_placement();                    // [sched] render_place / place_log (host_place.cpp)
+uint64_t sched_slots_held_elsewhere();            // processors of the console-core slots other nxrt processes hold (sched.cpp)
 // [kernel] occupancy (occupancy.cpp): which of the game's pools run while main is blocked. Hooks are no-ops unless it is on.
 extern bool g_occ_on;
 void occ_block(const KThread& t, int kind);      // g_k held, the thread is about to block (kind as block_on_wake)

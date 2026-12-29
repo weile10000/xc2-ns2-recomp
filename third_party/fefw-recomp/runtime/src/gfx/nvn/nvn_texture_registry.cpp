@@ -29,6 +29,7 @@ std::mutex g_mu;
 std::multimap<uint64_t, Texture*> g_by_start;   // storage start -> texture
 std::vector<Texture*> g_virtual;                // sparse textures
 std::multimap<OverflowKey, Texture*> g_overflow;   // host-backed textures: (pool, offset) -> texture
+uint64_t g_max_tex_size = 0;                       // conservative upper bound on registered texture storage_size (under g_mu)
 
 OverflowKey overflow_key(const Texture* t) { return {t->overflow_pool, t->overflow_offset}; }
 
@@ -50,6 +51,7 @@ void texture_registry_add(Texture* t) {
     if (!t->mem) return;
     std::lock_guard<std::mutex> lk(g_mu);
     g_by_start.emplace(reinterpret_cast<uint64_t>(t->mem), t);
+    g_max_tex_size = std::max<uint64_t>(g_max_tex_size, std::max<uint64_t>(t->storage_size, 1));
 }
 
 void texture_registry_remove(Texture* t) {
@@ -86,6 +88,7 @@ void texture_registry_add_virtual(Texture* t) {
 }
 
 void texture_registry_remove_virtual(Texture* t) {
+    if (!t) return;
     std::lock_guard<std::mutex> lk(g_mu);
     g_virtual.erase(std::remove(g_virtual.begin(), g_virtual.end(), t), g_virtual.end());
 }
@@ -279,7 +282,7 @@ void textures_cpu_wrote(const void* lo, uint64_t size) {
             Texture* t = it->second;
             const uint64_t ts = it->first, te = ts + std::max<uint64_t>(t->storage_size, 1);
             if (te > a && ts < b) { t->ref(); hit.emplace_back(t); }
-            else if (ts + (64ull << 20) < a) break;   // textures are far smaller than 64 MiB
+            else if (ts + g_max_tex_size < a) break;
         }
     }
     for (auto& t : hit) {
@@ -314,9 +317,9 @@ void textures_cpu_wrote(const void* lo, uint64_t size) {
 
 void texture_registry_detach_gpu() {
     std::lock_guard<std::mutex> lk(g_mu);
-    for (auto& kv : g_by_start) kv.second->gpu = nullptr;
-    for (Texture* t : g_virtual) t->gpu = nullptr;
-    for (auto& kv : g_overflow) kv.second->gpu = nullptr;
+    for (auto& kv : g_by_start) { kv.second->gpu = nullptr; kv.second->gpu_ok = false; }
+    for (Texture* t : g_virtual) { t->gpu = nullptr; t->gpu_ok = false; }
+    for (auto& kv : g_overflow) { kv.second->gpu = nullptr; kv.second->gpu_ok = false; }
 }
 
 Ref<Texture> texture_registry_find_alias(const Texture* t) {

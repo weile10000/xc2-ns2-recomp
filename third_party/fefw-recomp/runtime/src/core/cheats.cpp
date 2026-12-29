@@ -17,6 +17,7 @@
 #include "nxrt/input_source.h"
 #include "nxrt/log.h"
 #include "nxrt/memory.h"
+#include "nxrt/write_watch.h"
 
 namespace nxrt::cheats {
 namespace {
@@ -147,8 +148,9 @@ bool safe_read(uint64_t addr, uint32_t width, uint64_t& out) {
 
 bool safe_write(uint64_t addr, uint32_t width, uint64_t val, bool& warned) {
     if (!valid_width(width) || addr < 0x10000 || addr > UINT64_MAX - width) return false;
-    // Commit lazy heap pages first if inside nxrt heap view, then verify VirtualQuery write protection.
+    // Commit lazy heap pages first if inside nxrt heap view, then hold OsWriteScope across VirtualQuery + write.
     (void)nxrt::mem::is_mapped(addr, width);
+    nxrt::mem::ww::OsWriteScope ww_scope(reinterpret_cast<const void*>(addr), width);
     MEMORY_BASIC_INFORMATION mbi{};
     if (VirtualQuery(reinterpret_cast<const void*>(addr), &mbi, sizeof mbi) != sizeof mbi) {
         if (!warned) { warned = true; NXLOG_W(kTag, "cheat write skipped unmapped address 0x%llx", static_cast<unsigned long long>(addr)); }

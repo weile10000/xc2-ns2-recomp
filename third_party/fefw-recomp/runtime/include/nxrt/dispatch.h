@@ -3,6 +3,7 @@
 // host functions: imports, run-time handed-out function pointers). The generated code's call_indirect() lands here.
 // Pattern from smo-recomp runtime/core/hostrt.c (fn hash, hostfn_address) and SuperMarioWonderRecomp loader.cpp (thunks).
 #pragma once
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <string>
@@ -53,6 +54,16 @@ void host_callback_restore(uint32_t flags);
 // Runs the lifted function or HLE thunk at `addr` on `c`; an unknown target is a guest trap (GUEST TRAP report, exception
 // 0xE0000001, handled by the crash handler).
 void dispatch_call(::Ctx* c, uint64_t addr);
+// The lifted function dispatch_call(c, addr) runs for `addr` with nothing around it (not an HLE thunk, which carries name and trace
+// bookkeeping), or nullptr. Valid while fn_epoch() answers what it answered before this call: a registration that replaces a
+// function (fn_register over a lifted one: the frame-rate and load-guard wrappers), fn_clear and import_cache_invalidate bump it.
+// host_import keeps it per import (nxmodule.cpp) and calls it directly.
+GuestFn dispatch_direct_target(uint64_t addr);
+namespace detail {
+extern std::atomic<uint32_t> g_fn_epoch;
+}
+inline uint32_t fn_epoch() { return detail::g_fn_epoch.load(std::memory_order_acquire); }
+inline void fn_epoch_bump() { detail::g_fn_epoch.fetch_add(1, std::memory_order_acq_rel); }
 [[noreturn]] void trap(const char* what, uint64_t addr);   // logs "GUEST TRAP: what (0xaddr)" and raises 0xE0000001
 
 }  // namespace nxrt

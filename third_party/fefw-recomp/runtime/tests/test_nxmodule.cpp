@@ -397,6 +397,51 @@ NXTEST(host_import_restores_in_import) {
     CHECK_EQ(c.import_from, 0x1234u);
 }
 
+// A lifted function of another module (host_import's fast path) that records the import bookkeeping it runs under.
+void l_probe(::Ctx* c) {
+    g_seen_in_import = c->in_import;
+    g_seen_from = c->import_from;
+    c->x[0] = 0xD1;
+}
+
+NXTEST(host_import_fast_path_follows_registrations) {
+    Reset guard;
+    static const FnEntry a_fns[] = {{kA + 0x100, fa}};
+    static const DynSym a_syms[] = {{"lprobe", 0, 0}};
+    static const NxModule a = {"mod_a", 0u, kA, kA + kSpan, a_fns, 1, a_syms, 1, nullptr, 0, nullptr};
+    static const FnEntry b_fns[] = {{kB + 0x100, l_probe}};
+    static const DynSym b_syms[] = {{"lprobe", kB + 0x100, 1}};
+    static const NxModule b = {"mod_b", 1u, kB, kB + kSpan, b_fns, 1, b_syms, 1, nullptr, 0, nullptr};
+    CHECK(nxrt::nxmodule_register(nullptr, &a, nxrt::kAbiVersion).ok());
+    CHECK(nxrt::nxmodule_register(nullptr, &b, nxrt::kAbiVersion).ok());
+
+    const char* name = nullptr;
+    CHECK(nxrt::import_fast(NX_IMPORT_ID(0, 0), &name) == nullptr);
+    // First call resolves (slow path), the second runs the kept target: both keep the bookkeeping and restore it.
+    for (int i = 0; i < 2; i++) {
+        ::Ctx c{};
+        c.in_import = "outer";
+        c.import_from = 0x1234;
+        c.x[30] = 0x5008;
+        g_seen_in_import = nullptr;
+        host_import(&c, NX_IMPORT_ID(0, 0));
+        CHECK_EQ(c.x[0], 0xD1u);
+        CHECK(g_seen_in_import != nullptr && std::strcmp(g_seen_in_import, "lprobe") == 0);
+        CHECK_EQ(g_seen_from, 0x5004u);
+        CHECK(std::strcmp(c.in_import, "outer") == 0);
+        CHECK_EQ(c.import_from, 0x1234u);
+        CHECK(nxrt::import_fast(NX_IMPORT_ID(0, 0), &name) == l_probe);   // kept
+    }
+    // A wrapper registered over the target later (the frame-rate hooks do this while the game runs) is what the import runs next.
+    nxrt::fn_register(kB + 0x100, fc);
+    CHECK(nxrt::import_fast(NX_IMPORT_ID(0, 0), &name) == nullptr);
+    ::Ctx c{};
+    host_import(&c, NX_IMPORT_ID(0, 0));
+    CHECK_EQ(c.x[0], 0xC1u);
+    host_import(&c, NX_IMPORT_ID(0, 0));
+    CHECK_EQ(c.x[0], 0xC1u);
+}
+
 NXTEST(resume_and_eh_pointers_kept) {
     Reset guard;
     static const FnEntry fns[] = {{kA + 0x100, fa}};

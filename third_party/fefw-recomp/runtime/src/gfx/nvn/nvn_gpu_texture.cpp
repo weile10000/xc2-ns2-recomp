@@ -742,8 +742,8 @@ TexGpu* create_texture_gpu(Texture* t, float want_scale) {
     return g;
 }
 
-// The texture's image, created on first use. Null when the texture has no usable image (the failure is counted and logged once).
-TexGpu* tex_or_null(Texture* t, float want_scale = 1.0f) {
+// Slow path: first-use GPU image creation or alias lookup (called when !t->gpu_ok).
+TexGpu* tex_or_null_slow(Texture* t, float want_scale) {
     if (!t || !active()) return nullptr;
     if (t->gpu) return t->gpu->failed ? nullptr : t->gpu;
     if (Ref<Texture> alias = texture_registry_find_alias(t)) {
@@ -752,6 +752,7 @@ TexGpu* tex_or_null(Texture* t, float want_scale = 1.0f) {
             // the same bytes under another texture object: one image (the object rendered to and the one that is sampled are not the same
             // object); what the image holds is as current for this object as for the one it was made for
             t->gpu = ag;
+            t->gpu_ok = true;
             ++ag->refs;
             if (ag->uploaded || ag->gpu_written) t->cpu_dirty.store(false);
             static int logged = 0;
@@ -761,7 +762,17 @@ TexGpu* tex_or_null(Texture* t, float want_scale = 1.0f) {
     }
     NXFT_MIN("tex.create", 30000);
     TexGpu* g = create_texture_gpu(t, want_scale);
-    return g->failed ? nullptr : g;
+    if (!g->failed) {
+        t->gpu_ok = true;
+        return g;
+    }
+    return nullptr;
+}
+
+// The texture's image, created on first use. Null when the texture has no usable image (the failure is counted and logged once).
+inline TexGpu* tex_or_null(Texture* t, float want_scale = 1.0f) {
+    if (t && t->gpu_ok) return t->gpu;
+    return tex_or_null_slow(t, want_scale);
 }
 
 // The resolution scale: the game's play settings ([display] render_scale, turned into a factor by the game module and handed over in
@@ -1620,14 +1631,14 @@ void sparse_bind_for_copy(Texture* t, TexGpu& g, uint32_t layer, uint32_t level)
 }  // namespace
 
 // ---- texture interface (gpu::*, internal.h) -----------------------------------------------------------------------------
-TexGpu* tex_gpu(Texture* t) { return tex_or_null(t); }
+TexGpu* tex_gpu_slow(Texture* t) { return tex_or_null(t); }
 
 bool tex_gpu_rendered(Texture* t) {
     TexGpu* g = tex_or_null(t);
     return g && g->gpu_written;
 }
 
-TexGpu* tex_gpu_attachment(Texture* t) {
+TexGpu* tex_gpu_attachment_slow(Texture* t) {
     if (!t || t->gpu || !active()) return tex_or_null(t);
     if (texture_registry_find_alias(t)) return tex_or_null(t);   // shares the image (and its scale) of the texture it aliases
     return tex_or_null(t, attachment_scale(*t));

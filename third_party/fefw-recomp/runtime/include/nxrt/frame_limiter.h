@@ -11,6 +11,36 @@
 
 namespace nxrt {
 
+// The limiter's schedule, apart from the clock and the wait so that a test can drive it with made-up times (tests/gfx/test_frame_limiter.cpp).
+// next() is called once per frame with the time the frame asked to start; it returns the time the frame is released.
+struct FrameSchedule {
+    static constexpr double kMaxCarryPeriods = 0.1;    // a late frame is made up for by at most this fraction of a period (no bursts)
+    static constexpr double kResyncPeriods = 4.0;      // a schedule more than this many periods behind restarts from now
+    bool has = false;
+    double sched_ns = 0.0;      // scheduled start of the last frame (double, so a fractional period does not round away)
+    double release_ns = 0.0;    // when the last frame was let go by design: its scheduled start, or its arrival when it came later
+
+    // floor_ns (0 = none): the release is never sooner than this after the previous frame's release. It is measured from the release the
+    // schedule intended, not from the time the thread really woke: a wake-up that comes late is the scheduler's noise, and a floor counted
+    // from it would push every later frame back by that much with nothing to catch it up (at a cap 0.05 % under the refresh rate the mean
+    // rate then falls under the display's and refreshes go by without a frame). A frame that ARRIVES late is different:
+    // the frame after it waits the full floor from that arrival, so a late frame is never followed by an early one.
+    double next(double now, double period, double floor_ns) {
+        double n = now;
+        if (has) {
+            n = sched_ns + period;
+            if (now > n + kResyncPeriods * period) n = now;                                       // stall: restart from now, no catch-up burst
+            else if (now > n + kMaxCarryPeriods * period) n = now - kMaxCarryPeriods * period;    // late: carry only a little
+            if (floor_ns > 0.0 && n < release_ns + floor_ns) n = release_ns + floor_ns;
+        }
+        has = true;
+        sched_ns = n;
+        release_ns = n > now ? n : now;
+        return n;
+    }
+    void reset() { has = false; }
+};
+
 class FrameLimiter {
 public:
     FrameLimiter();
@@ -27,6 +57,13 @@ public:
     void set_game_fps(double fps);
     double game_fps() const;
     double effective_fps() const;       // the rate begin_frame paces to: the lower of target_fps and game_fps that is set (0 = none)
+
+    // A floor under the interval between two frame starts, in ms (0 = none): with vsync on, the display's refresh period. A late frame is
+    // carried by up to 10 % of a period, which at a cap 3 % under the refresh rate leaves the next interval under the refresh period; the
+    // frame then queues behind the display and its present blocks. With the floor a late frame is never followed by an early one.
+    // Counted from the previous frame's intended release (FrameSchedule::next), so an interval can be under the floor by the previous wake-up's lateness.
+    void set_min_interval_ms(double ms);
+    double min_interval_ms() const;
 
     // A function that runs at the very start of every begin_frame(), on the thread that calls it (the presenting thread). Play mode uses it to
     // apply present-mode changes at a point where nothing else touches the swapchain. nullptr removes it. Safe to call from any thread.

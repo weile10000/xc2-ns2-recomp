@@ -29,7 +29,6 @@ media	player_trace
 media	video_decoder_log	
 memory	heap_commit_mb	
 nvn	async_submit	
-nvn	barrier_keeps_pass	
 nvn	compute_direct	
 nvn	compute_shadows	
 nvn	cull_off_all	

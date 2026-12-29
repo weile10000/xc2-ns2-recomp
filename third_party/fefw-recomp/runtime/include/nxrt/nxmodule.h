@@ -74,7 +74,13 @@ uint64_t nxmodule_find_export(const char* name, const NxModule* except = nullptr
 void import_cache_invalidate();                    // forget every resolved import (module_override_symbol calls it)
 // Number of host_import calls made through the registry (all ids): end-of-run report. Calls that ended in a logging stub are
 // counted by dispatch.h (hle_list: stub entries with calls).
-uint64_t import_calls();
+uint64_t import_calls();     // also turns counting on: until something reads the count, calls are not counted
+bool import_calls_counted();  // whether import_calls() counts (the end-of-run report says "not counted" otherwise)
+// host_import's fast path: the lifted function an import runs, kept per (module, symbol) with the dispatch epoch it was found in
+// (dispatch.h fn_epoch: a wrapper registered over it, or a module registration, makes it stale). nullptr: take the slow path
+// (import_resolve_named + dispatch_call), then import_fast_store with the epoch read before resolving.
+GuestFn import_fast(uint32_t import_id, const char** out_name);
+void import_fast_store(uint32_t import_id, uint32_t epoch, uint64_t target);
 namespace detail {
 void count_import();      // abi_glue.cpp: host_import bookkeeping
 }
