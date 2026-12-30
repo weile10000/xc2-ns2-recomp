@@ -1,7 +1,9 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include "../src/alvis/inventory.h"
+#include "../src/alvis/loadout.h"
 #include <cassert>
 #include <initializer_list>
+#include <sstream>
 
 using namespace alvis;
 
@@ -66,6 +68,35 @@ void inventory_tests() {
 
     Plan plan{Title::XC2, 1, {{10, 10, 0, 20}, {11, 0, 9, 10}}, false};
     assert(plan.valid(Title::XC2, 1, inv));
+
+    // Three-game shared loadout snapshot, diff preview, conflict/missing detection, and serialization.
+    {
+        using namespace alvis::loadout;
+        Preset p{"Boss Build", Title::XC2,
+                 {{1, SlotKind::Accessory, 0, 85, 10},
+                  {1, SlotKind::Accessory, 1, 86, 11},
+                  {1, SlotKind::Accessory, 2, 0, 0},
+                  {1001, SlotKind::AuxCore, 0, 17005, 20}}};
+        std::vector<EquippedSlot> cur = {
+            {1, SlotKind::Accessory, 0, 85, 10},   // unchanged
+            {1, SlotKind::Accessory, 1, 0, 0},     // will Equip 86 (missing!)
+            {1, SlotKind::Accessory, 2, 87, 12},   // will Unequip 87
+            {1001, SlotKind::AuxCore, 0, 17001, 21}, // will Replace with 17005 (conflict with 1002!)
+            {1002, SlotKind::AuxCore, 0, 17005, 20},
+        };
+        Holdings h;
+        h[85] = {1, 1, 1, {1}, {10}};
+        h[87] = {1, 1, 1, {1}, {12}};
+        h[17001] = {1, 1, 1, {1001}, {21}};
+        h[17005] = {1, 1, 1, {1002}, {20}};
+        auto d = diff_preset(p, cur, h);
+        assert(d.missing_count == 1 && d.unequip_count == 1 && d.replace_count == 1 && d.conflict_count == 1);
+        assert(d.changes.size() == 3);
+        const std::string blob = serialize_presets({p});
+        std::istringstream is(blob);
+        const auto parsed = parse_presets(is);
+        assert(parsed.size() == 1 && parsed[0] == p);
+    }
     assert(!plan.valid(Title::XC3, 1, inv) && !plan.valid(Title::XC2, 2, inv));
     plan.lines.push_back(plan.lines[0]);
     assert(!plan.valid(Title::XC2, 1, inv));

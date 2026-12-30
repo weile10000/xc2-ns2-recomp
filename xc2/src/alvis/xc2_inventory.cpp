@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include "alvis/xc2_inventory.h"
 #include "alvis/inventory.h"
+#include "alvis/loadout.h"
 #include "nxrt/cheats.h"
 #include "nxrt/dispatch.h"
 #include "nxrt/log.h"
@@ -322,6 +323,7 @@ constexpr size_t extent = codex::kBaseOffItemBox + codex::kItemBoxSlotsBytes;
 struct Snapshot {
     Holdings stock;
     std::map<uint32_t, size_t> positions;
+    std::vector<alvis::loadout::EquippedSlot> equipped_slots;
 };
 Snapshot inspect(const uint8_t *bytes) {
     Snapshot out;
@@ -330,17 +332,51 @@ Snapshot inspect(const uint8_t *bytes) {
         std::memcpy(&v, bytes + off, 4);
         return v;
     };
+    auto get16 = [&](size_t off) {
+        uint16_t v;
+        std::memcpy(&v, bytes + off, 2);
+        return v;
+    };
     std::unordered_map<uint32_t, uint32_t> owners;
+    // Verified retail 3.0.1 Driver accessory slots (c_0036.cpp):
+    // Slot 0: handle +0x560, item_id +0x564; Slot 1: handle +0x568, item_id +0x56c;
+    // Slot 2 (NG+): handle +0x2d8, item_id +0x2d4; unlocked count u8 at +0x55f.
+    constexpr std::pair<size_t, size_t> kDriverAccSlots[3] = {{0x560, 0x564}, {0x568, 0x56c}, {0x2d8, 0x2d4}};
     for (unsigned i = 0; i < 16; i++) {
         const auto off = codex::kBaseOffDrivers + codex::kDriverStride * i;
         uint32_t did = get(off + 12) >> 16;
-        if (did && did <= 16 && (get(off + 12) & 65535))
-            owners[get(off + 0x560)] = did;
+        if (did && did <= 16 && (get(off + 12) & 65535)) {
+            const uint32_t unlocked = (std::min<uint32_t>)(3u, bytes[off + 0x55f]);
+            for (uint8_t s = 0; s < 3; ++s) {
+                const uint32_t handle = get(off + kDriverAccSlots[s].first);
+                const uint32_t item_id = get16(off + kDriverAccSlots[s].second);
+                if (handle)
+                    owners[handle] = did;
+                if (s < unlocked || handle) {
+                    out.equipped_slots.push_back({did, alvis::loadout::SlotKind::Accessory, s,
+                                                  handle ? item_id : 0u, handle ? (handle >> 6) : 0u});
+                }
+            }
+        }
     }
+    // Verified retail 3.0.1 Blade aux core slots (c_0036.cpp / c_0033.cpp):
+    // Handles u32 at +0x680 + s*4, item_ids u16 at +0x678 + s*2, unlocked count u8 at +0x822.
     for (unsigned i = 0; i < codex::kBladeSlotCount; i++) {
         auto off = codex::kBaseOffBladeTable + codex::kBladeSlotStride * i;
-        if (get(off) & 65535)
-            owners[get(off + 0x680)] = get(off + 4) >> 16;
+        if (get(off) & 65535) {
+            const uint32_t bid = get(off + 4) >> 16;
+            const uint32_t unlocked = (std::min<uint32_t>)(3u, bytes[off + 0x822]);
+            for (uint8_t s = 0; s < 3; ++s) {
+                const uint32_t handle = get(off + 0x680 + s * 4u);
+                const uint32_t item_id = get16(off + 0x678 + s * 2u);
+                if (handle)
+                    owners[handle] = bid;
+                if (bid && (s < unlocked || handle)) {
+                    out.equipped_slots.push_back({bid, alvis::loadout::SlotKind::AuxCore, s,
+                                                  handle ? item_id : 0u, handle ? (handle >> 6) : 0u});
+                }
+            }
+        }
     }
     for (size_t i = 0; i < slots; i++) {
         auto off = codex::kBaseOffItemBox + i * sizeof(Slot);
@@ -428,7 +464,7 @@ struct Native {
 
 // Cross-thread mailbox. Only value snapshots cross it. The renderer never
 // dereferences guest memory and the applet never waits for presentation.
-enum class Stage { Browse, Edit, Review, Pending };
+enum class Stage { Browse, Edit, Review, Pending, Snapshots };
 enum class Message {
     None,
     Saved,
@@ -441,13 +477,17 @@ enum class Message {
     NoUndo,
     MarkLimit,
     Partial,
-    Protected
+    Protected,
+    SnapSaved,
+    SnapDeleted,
+    SnapFull
 };
 enum class Gate { Waiting, Unsupported, NoField, Busy, Conflict, Ready };
 struct Bridge {
     std::mutex mu;
     std::atomic<bool> open{false}, typing{false};
     std::shared_ptr<const Holdings> stock;
+    std::shared_ptr<const std::vector<alvis::loadout::EquippedSlot>> equipped_slots;
     uint64_t epoch = 0, lastVisit = 0, lastBase = 0;
     Gate gate = Gate::Waiting;
     Selection interest;
@@ -538,6 +578,8 @@ void update(const Native &native, uint64_t visit, bool safe, bool supported, boo
     }
     if (!b.stock || *b.stock != snap.stock)
         b.stock = std::make_shared<Holdings>(std::move(snap.stock));
+    if (!b.equipped_slots || *b.equipped_slots != snap.equipped_slots)
+        b.equipped_slots = std::make_shared<std::vector<alvis::loadout::EquippedSlot>>(std::move(snap.equipped_slots));
 }
 
 std::string paste() {
@@ -577,6 +619,10 @@ struct Browser {
     Selection stars, marked;
     std::filesystem::path file;
     std::shared_ptr<const Holdings> stock = std::make_shared<Holdings>();
+    std::shared_ptr<const std::vector<alvis::loadout::EquippedSlot>> equipped_slots =
+        std::make_shared<std::vector<alvis::loadout::EquippedSlot>>();
+    std::vector<alvis::loadout::Preset> presets;
+    int preset_idx = 0, diff_page = 0;
     std::map<uint32_t, uint32_t> limits;
     std::vector<uint32_t> rows;
     int index = 0, group = 0;
@@ -614,6 +660,62 @@ struct Browser {
         plan = {};
         fill = over = reverting = false;
     }
+    std::filesystem::path loadouts_file() const {
+        return file.empty() ? std::filesystem::path{} : (file.parent_path() / "alvis_loadouts.txt");
+    }
+    void load_presets() {
+        presets.clear();
+        preset_idx = 0;
+        diff_page = 0;
+        const auto lf = loadouts_file();
+        if (lf.empty())
+            return;
+        std::ifstream in(lf);
+        if (in)
+            presets = alvis::loadout::parse_presets(in);
+    }
+    void save_presets() {
+        const auto lf = loadouts_file();
+        if (lf.empty())
+            return;
+        std::error_code ec;
+        std::filesystem::create_directories(lf.parent_path(), ec);
+        std::ofstream out(lf, std::ios::binary);
+        out << alvis::loadout::serialize_presets(presets);
+    }
+    void capture_preset(bool overwrite_selected) {
+        if (!equipped_slots || equipped_slots->empty()) {
+            msg = Message::Refused;
+            return;
+        }
+        if (overwrite_selected && !presets.empty() && preset_idx >= 0 && preset_idx < int(presets.size())) {
+            presets[preset_idx].slots = *equipped_slots;
+            save_presets();
+            diff_page = 0;
+            msg = Message::SnapSaved;
+            return;
+        }
+        if (presets.size() >= 12) {
+            msg = Message::SnapFull;
+            return;
+        }
+        const std::string name = "Loadout #" + std::to_string(presets.size() + 1);
+        presets.push_back({name, alvis::Title::XC2, *equipped_slots});
+        preset_idx = int(presets.size()) - 1;
+        diff_page = 0;
+        save_presets();
+        msg = Message::SnapSaved;
+    }
+    void delete_preset() {
+        if (presets.empty() || preset_idx < 0 || preset_idx >= int(presets.size()))
+            return;
+        presets.erase(presets.begin() + preset_idx);
+        if (preset_idx >= int(presets.size()))
+            preset_idx = presets.empty() ? 0 : int(presets.size()) - 1;
+        diff_page = 0;
+        save_presets();
+        msg = Message::SnapDeleted;
+    }
     void open() {
         if (!job.valid() && db.items.empty()) {
             failed = false;
@@ -623,6 +725,7 @@ struct Browser {
         std::ifstream in(file);
         for (uint32_t v; in >> v;)
             stars.insert(v);
+        load_presets();
         cancel();
         marked.clear();
         undo = {};
@@ -630,6 +733,7 @@ struct Browser {
         group = 0;
         epoch = 0;
         stock = std::make_shared<Holdings>();
+        equipped_slots = std::make_shared<std::vector<alvis::loadout::EquippedSlot>>();
         limits.clear();
         rows.clear();
         index = 0;
@@ -637,6 +741,7 @@ struct Browser {
         std::lock_guard lock(bridge.mu);
         bridge.input.clear();
         bridge.stock.reset();
+        bridge.equipped_slots.reset();
         bridge.next = {};
         bridge.lastVisit = bridge.lastBase = 0;
         bridge.gate = Gate::Waiting;
@@ -674,6 +779,8 @@ struct Browser {
                 stock = bridge.stock;
                 dirty = true;
             }
+            if (bridge.equipped_slots && equipped_slots != bridge.equipped_slots)
+                equipped_slots = bridge.equipped_slots;
             if (epoch != bridge.epoch) {
                 epoch = bridge.epoch;
                 undo = {};
@@ -721,10 +828,11 @@ struct Browser {
             cancel(result);
         }
         if (!edits_allowed()) {
-            if (!marked.empty() || !undo.lines.empty() || stage != Stage::Browse || q.filter == Filter::Marked) {
+            if (!marked.empty() || !undo.lines.empty() || stage == Stage::Edit || stage == Stage::Review ||
+                stage == Stage::Pending || q.filter == Filter::Marked) {
                 marked.clear();
                 undo = {};
-                if (stage != Stage::Browse)
+                if (stage == Stage::Edit || stage == Stage::Review || stage == Stage::Pending)
                     cancel();
                 if (q.filter == Filter::Marked)
                     q.filter = Filter::Owned;
@@ -885,6 +993,35 @@ struct Browser {
         for (int i = 0; i < 8; i++)
             if (hit(l.action(i)))
                 a = i;
+        if (stage == Stage::Snapshots) {
+            if (e.cancel || a == 7) {
+                stage = Stage::Browse;
+                msg = {};
+            } else if (a == 0 || e.confirm) {
+                capture_preset(false);
+            } else if (a == 1) {
+                capture_preset(true);
+            } else if (a == 2) {
+                delete_preset();
+            } else if ((a == 3 || e.up) && !presets.empty()) {
+                preset_idx = preset_idx ? preset_idx - 1 : int(presets.size()) - 1;
+                diff_page = 0;
+                msg = {};
+            } else if ((a == 4 || e.down) && !presets.empty()) {
+                preset_idx = (preset_idx + 1) % int(presets.size());
+                diff_page = 0;
+                msg = {};
+            } else if ((a == 5 || e.left || e.mouse_wheel_y > 0) && !presets.empty()) {
+                const auto diff = alvis::loadout::diff_preset(presets[preset_idx], *equipped_slots, *stock);
+                const int pages = (std::max)(1, int((diff.changes.size() + 3) / 4));
+                diff_page = diff_page ? diff_page - 1 : pages - 1;
+            } else if ((a == 6 || e.right || e.mouse_wheel_y < 0) && !presets.empty()) {
+                const auto diff = alvis::loadout::diff_preset(presets[preset_idx], *equipped_slots, *stock);
+                const int pages = (std::max)(1, int((diff.changes.size() + 3) / 4));
+                diff_page = (diff_page + 1) % pages;
+            }
+            return true;
+        }
         if (stage == Stage::Review) {
             if (e.cancel || a == 7)
                 cancel();
@@ -1007,6 +1144,11 @@ struct Browser {
                 rebuild();
             }
             if (a == 3) {
+                stage = Stage::Snapshots;
+                diff_page = 0;
+                msg = {};
+            }
+            if (a == 4) {
                 q.filter = q.filter == Filter::All ? Filter::Owned : Filter::All;
                 rebuild();
             }
@@ -1071,6 +1213,12 @@ struct Browser {
             return tr("每次最多选择 32 项", "Select up to 32");
         case Message::Protected:
             return tr("保护物品，仅可查看", "Protected item. Read only");
+        case Message::SnapSaved:
+            return tr("已保存当前装备快照", "Equipment snapshot saved");
+        case Message::SnapDeleted:
+            return tr("已删除装备快照", "Equipment snapshot deleted");
+        case Message::SnapFull:
+            return tr("最多保存 12 组装备快照", "Up to 12 snapshots allowed");
         default:
             return "";
         }
@@ -1188,8 +1336,80 @@ struct Browser {
                 btn(0, stars.contains(id()) ? tr("取消收藏", "Unfavorite") : tr("收藏  N", "Favorite  N"));
                 btn(1, tr("我的收藏", "Favorites"));
                 btn(2, tr("装备一览", "Equipped"));
-                btn(3, q.filter == Filter::All ? tr("只看已持有", "Owned only") : tr("查看全部", "All items"));
+                btn(3, tr("装备快照", "Loadouts"), !presets.empty());
+                btn(4, q.filter == Filter::All ? tr("只看已持有", "Owned only") : tr("查看全部", "All items"));
             }
+        } else if (stage == Stage::Snapshots) {
+            info(.123f,
+                 tr("装备快照  ", "Loadouts  ") +
+                     (presets.empty() ? "0 / 12"
+                                      : n(preset_idx + 1) + " / " + n(presets.size())),
+                 kGold, 20);
+            if (presets.empty()) {
+                info(.20f, tr("尚无装备快照", "No saved loadouts yet"), kWhite, 16);
+                info(.27f, tr("点击「保存当前」记录全队饰品与辅助核心", "Save current accessories & aux cores"), kDim, 14);
+                info(.34f,
+                     tr("当前已解析槽位：", "Live equipped slots: ") +
+                         n(equipped_slots ? equipped_slots->size() : 0u),
+                     kCyan, 15);
+            } else {
+                const auto &pr = presets[preset_idx];
+                const auto diff = alvis::loadout::diff_preset(pr, *equipped_slots, *stock);
+                const int pages = (std::max)(1, int((diff.changes.size() + 3) / 4));
+                const int pg = std::clamp(diff_page, 0, pages - 1);
+                info(.186f,
+                     pr.name + "   ·   " + n(pr.slots.size()) + tr(" 槽位", " slots") +
+                         (pages > 1 ? "   " + n(pg + 1) + "/" + n(pages) : ""),
+                     kCyan, 15);
+                if (diff.changes.empty()) {
+                    info(.252f, tr("与当前配装完全一致（无需变更）", "Matches current gear (no changes)"), kMint, 15);
+                } else {
+                    info(.248f,
+                         tr("装+", "Eq+") + n(diff.equip_count) + tr("  卸-", "  Un-") + n(diff.unequip_count) +
+                             tr("  换", "  Rep:") + n(diff.replace_count) + tr("  缺", "  Miss:") +
+                             n(diff.missing_count) +
+                             (diff.conflict_count ? tr("  转", "  Move:") + n(diff.conflict_count) : ""),
+                         diff.missing_count ? kCoral : kAmber, 14);
+                    auto owner_name = [&](uint32_t oid) {
+                        return db.owners.contains(oid) ? db.owners.at(oid).get(en) : "#" + n(oid);
+                    };
+                    auto item_name = [&](uint32_t iid) {
+                        return db.items.contains(iid) ? db.items.at(iid).name.get(en) : "#" + n(iid);
+                    };
+                    for (int i = 0; i < 4 && i + pg * 4 < int(diff.changes.size()); ++i) {
+                        const auto &ch = diff.changes[i + pg * 4];
+                        std::string line = owner_name(ch.owner_id) +
+                                           (ch.kind == alvis::loadout::SlotKind::Accessory ? tr(" 槽", " S")
+                                                                                           : tr(" 核", " C")) +
+                                           n(ch.slot_index + 1) + ": ";
+                        uint32_t col = kWhite;
+                        if (ch.diff == alvis::loadout::DiffKind::Missing) {
+                            line += tr("[缺] ", "[Miss] ") + item_name(ch.target_item_id);
+                            col = kCoral;
+                        } else if (ch.diff == alvis::loadout::DiffKind::Unequip) {
+                            line += tr("卸下 ", "Unequip ") + item_name(ch.current_item_id);
+                            col = kDim;
+                        } else if (ch.diff == alvis::loadout::DiffKind::Equip) {
+                            line += "+ " + item_name(ch.target_item_id);
+                            col = ch.conflict_owner_id ? kAmber : kMint;
+                        } else {
+                            line += item_name(ch.current_item_id) + " → " + item_name(ch.target_item_id);
+                            col = ch.conflict_owner_id ? kAmber : kWhite;
+                        }
+                        if (ch.conflict_owner_id)
+                            line += " (" + owner_name(ch.conflict_owner_id) + ")";
+                        info(.308f + i * .058f, std::move(line), col, 14);
+                    }
+                }
+            }
+            btn(0, tr("保存当前", "Save current"), true);
+            btn(1, tr("覆盖所选", "Overwrite"));
+            btn(2, tr("删除快照", "Delete"));
+            btn(3, tr("上一组", "Prev set"));
+            btn(4, tr("下一组", "Next set"));
+            btn(5, tr("差异上页", "Diff prev"));
+            btn(6, tr("差异下页", "Diff next"));
+            btn(7, tr("返回", "Back"));
         } else if (stage == Stage::Edit) {
             info(.13f,
                  plan.lines.size() == 1 ? db.items.at(plan.lines[0].id).name.get(en)
@@ -1253,6 +1473,9 @@ struct Browser {
         else if (stage == Stage::Review && plan.lines.size() > 1)
             info(.915f, tr("批量可能部分生效，备份仅含已存进度", "Partial edits possible. Backup is disk only."),
                  kAmber, 14);
+        else if (stage == Stage::Snapshots)
+            info(.915f, tr("P4.1 只读快照与差异预览 · 一键换装将于 P4.2 接入", "P4.1 read-only snapshots · Apply in P4.2"),
+                 kDim, 14);
         else if (stage == Stage::Browse)
             info(.915f, tr("可搜名称、效果、装备者和物品 ID", "Search by name, effect, wearer or ID"), kDim, 14);
         else

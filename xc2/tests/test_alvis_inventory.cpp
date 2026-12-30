@@ -162,8 +162,29 @@ int main() {
     word(1) = stack(2, 3);
     word(3) = 2 | (2u << 13) | (1u << 19) | (1u << 30);
     word(4) = 2 | (2u << 13) | (1u << 19);
-    auto gear = inspect(base).stock;
+    // Populate Driver 1 with Slot 0 (+0x560) and NG+ Slot 2 (+0x2d8) accessories, and Blade 1001 with Aux Core Slot 1 (+0x684).
+    const size_t drv0 = xc2::codex::kBaseOffDrivers;
+    data[(drv0 + 12) / 4] = (1u << 16) | 1u; // joined, did=1
+    base[drv0 + 0x55f] = 3;
+    data[(drv0 + 0x560) / 4] = (50u << 6) | 2u;
+    data[(drv0 + 0x564) / 4] = 85u;
+    data[(drv0 + 0x2d8) / 4] = (51u << 6) | 2u;
+    data[(drv0 + 0x2d4) / 4] = 86u;
+    const size_t bld0 = xc2::codex::kBaseOffBladeTable;
+    data[bld0 / 4] = 1u;
+    data[(bld0 + 4) / 4] = (1001u << 16);
+    base[bld0 + 0x822] = 2;
+    data[(bld0 + 0x684) / 4] = (60u << 6) | 3u;
+    uint16_t aux_id = 17005u;
+    std::memcpy(base + bld0 + 0x67a, &aux_id, 2);
+    auto snap0 = inspect(base);
+    auto gear = snap0.stock;
     assert(gear.at(2).copies == 2 && gear.at(2).equipped == 1);
+    assert(snap0.equipped_slots.size() == 5); // 3 driver acc slots + 2 blade aux slots
+    assert(snap0.equipped_slots[0].item_id == 85 && snap0.equipped_slots[0].serial == 50);
+    assert(snap0.equipped_slots[1].item_id == 0);
+    assert(snap0.equipped_slots[2].item_id == 86 && snap0.equipped_slots[2].serial == 51);
+    assert(snap0.equipped_slots[4].item_id == 17005 && snap0.equipped_slots[4].serial == 60);
     assert(!stackable(2, 2) && !stackable(6, 25001) && !stackable(11, 45002));
     uint64_t visit = 1;
     auto tick = [&](bool safe = true) {
