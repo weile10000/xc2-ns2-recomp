@@ -2,6 +2,7 @@
 // Host test of the actual panel, backed by a synthetic item box and mock native calls.
 #include "alvis/xc2_inventory.cpp"
 #include <cassert>
+#include <thread>
 
 using namespace xc2::inventory;
 #pragma comment(lib, "user32.lib")
@@ -84,7 +85,61 @@ void nxrt::dispatch_call(Ctx *c, uint64_t fn) {
         assert(false);
     }
 }
+static void test_search_pollers() {
+    std::array<bool, 256> pressed{};
+    bool focused = true;
+    auto poll = [&] {
+        xc2::ui::RawHubPoll hp{};
+        hp.focused = focused;
+        hp.pure_view_down = pressed['H'];
+        poll_search_keys(hp, [&](int vk) { return pressed[vk]; });
+    };
+    auto both = [&] {
+        poll();
+        std::thread(poll).join();
+    };
+    pressed['H'] = true;
+    both();
+    xc2::ui::HubInputEvent start{};
+    start.toggle_pure_view = true;
+    assert(browser.input(start, {}));
+    both();
+    assert(bridge.input.empty());
+    pressed['H'] = false;
+    pressed['G'] = true;
+    both();
+    assert(bridge.input == "g");
+    both();
+    assert(bridge.input == "g");
+    pressed['G'] = false;
+    both();
+    pressed['G'] = true;
+    both();
+    pressed.fill(false);
+    pressed[VK_BACK] = pressed[VK_SPACE] = pressed['4'] = true;
+    both();
+    pressed.fill(false);
+    pressed[VK_CONTROL] = pressed['V'] = true;
+    both();
+    assert(bridge.input == "gg\b 4\x16");
+    focused = false;
+    pressed.fill(false);
+    pressed['A'] = true;
+    both();
+    focused = true;
+    both();
+    assert(bridge.input == "gg\b 4\x16");
+    pressed['A'] = false;
+    both();
+    pressed['A'] = true;
+    both();
+    assert(bridge.input.back() == 'a');
+    bridge.typing = false;
+    bridge.input.clear();
+}
+
 int main() {
+    test_search_pollers();
     Ctx ctx{};
     Browser b;
     int backups = 0;

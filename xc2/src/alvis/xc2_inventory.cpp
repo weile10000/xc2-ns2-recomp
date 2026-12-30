@@ -327,6 +327,8 @@ struct Bridge {
     Message result{};
     bool undo = false;
     std::string input;
+    std::array<bool, 256> held{};
+    bool rearm = false;
 } bridge;
 void update(const Native &native, uint64_t visit, bool safe, bool supported) {
     auto &b = bridge;
@@ -806,6 +808,10 @@ struct Browser {
         if (e.cancel)
             return false;
         if (hit(l.tool(3)) || e.toggle_pure_view) {
+            std::lock_guard lock(bridge.mu);
+            bridge.held.fill(false);
+            bridge.held['H'] = e.toggle_pure_view;
+            bridge.rearm = false;
             bridge.typing = true;
             return true;
         }
@@ -1101,18 +1107,21 @@ bool active() {
 void sample(Ctx *c, uint64_t mb, uint64_t visit, uint64_t base, bool safe, bool supported) {
     update({c, mb, reinterpret_cast<uint8_t *>(base)}, visit, safe, supported);
 }
-void poll_search(ui::RawHubPoll &hp) {
-    static thread_local std::array<bool, 256> held{};
-    if (!bridge.typing || !hp.focused || !ui::quick_hub_open()) {
-        held.fill(false);
-        held['H'] = hp.pure_view_down;
+template <class Down> static void poll_search_keys(ui::RawHubPoll &hp, Down down) {
+    if (!bridge.typing)
+        return;
+    // HID can poll on multiple threads. Serialize sampling and edge detection per search session.
+    std::lock_guard lock(bridge.mu);
+    if (!bridge.typing)
+        return;
+    if (!hp.focused || !ui::quick_hub_open()) {
+        bridge.rearm = true;
         return;
     }
-    auto down = [](int vk) { return (GetAsyncKeyState(vk) & 0x8000) != 0; };
     std::string keys;
     auto edge = [&](int vk) {
         bool now = down(vk);
-        return std::exchange(held[vk], now) != now && now;
+        return !std::exchange(bridge.held[vk], now) && now && !bridge.rearm;
     };
     if (edge(VK_BACK))
         keys += '\b';
@@ -1127,13 +1136,13 @@ void poll_search(ui::RawHubPoll &hp) {
             } else
                 keys += char(vk >= 'A' ? vk + 32 : vk);
         }
-    if (!keys.empty()) {
-        std::lock_guard lock(bridge.mu);
-        if (bridge.typing)
-            bridge.input += keys;
-    }
+    bridge.rearm = false;
+    bridge.input += keys;
     hp.tab_prev_down = hp.tab_next_down = hp.language_down = hp.action_x_down = hp.action_l_down = false;
     hp.pure_view_down = hp.hud_hide_down = hp.screenshot_down = hp.voice_drawer_down = hp.reset_view_down = false;
+}
+void poll_search(ui::RawHubPoll &hp) {
+    poll_search_keys(hp, [](int vk) { return (GetAsyncKeyState(vk) & 0x8000) != 0; });
 }
 void init(std::function<bool()> backup, std::function<std::filesystem::path()> preferences) {
     browser.backup = std::move(backup);
