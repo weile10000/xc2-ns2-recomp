@@ -21,6 +21,10 @@ class AlvisTests(unittest.TestCase):
     def test_panel(self):
         self.build_and_run("test_alvis_panel")
 
+    @unittest.skipUnless(os.name == "nt", "XC2 runtime headers require Windows")
+    def test_inventory(self):
+        self.build_and_run("test_alvis_inventory")
+
     def build_and_run(self, name):
         if os.name == "nt":
             ensure_msvc_env()

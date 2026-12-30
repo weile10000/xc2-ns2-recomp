@@ -3,6 +3,7 @@
 #include "saves/xc2_save_slots.h"
 #include "saves/xc2_travel_sequence.h"
 #include "alvis/xc2_panel.h"
+#include "alvis/xc2_inventory.h"
 
 #include <algorithm>
 #include <array>
@@ -587,7 +588,7 @@ void wrap_game_applet_update(::Ctx* c) {
             }
         }
 
-        if (logos::panel.active.load()) {
+        if (logos::panel.active.load() || inventory::active()) {
             const bool live = !raw_on_title && map_id && !cur_ira && load_ph == int(HotLoadPhase::Idle);
             const auto gf = live ? game::deref_ptr(mb + kRvaGfDataSingleton) : 0;
             const bool safe = live && !busy && save_ph == int(NativeSavePhase::Idle) &&
@@ -598,9 +599,19 @@ void wrap_game_applet_update(::Ctx* c) {
             // Defer on contention, never block the guest or treat it as permission.
             const auto idle = alvis_io_idle();
             if (idle || !safe) {
-                std::scoped_lock guard(g.travel_mu, g.codex_prog_mu);
-                logos::panel.sample(mb, live ? g.codex_visit.load() : 0, gf ? gf + kGfDataOffBaseSave : 0,
-                                    safe && idle.value_or(false) && !g.pending_travel_ready, g.codex_prog);
+                const auto visit = live ? g.codex_visit.load() : 0;
+                const auto base = gf ? gf + kGfDataOffBaseSave : 0;
+                bool writable = safe && idle.value_or(false);
+                {
+                    std::lock_guard guard(g.travel_mu);
+                    writable = writable && !g.pending_travel_ready;
+                }
+                if (logos::panel.active.load()) {
+                    std::lock_guard guard(g.codex_prog_mu);
+                    logos::panel.sample(mb, visit, base, writable, g.codex_prog);
+                }
+                if (inventory::active())
+                    inventory::sample(c, mb, visit, base, writable, logos::panel.supported.load());
             }
         }
 
@@ -3668,18 +3679,27 @@ void init(SaveInitDeps deps) {
         logos::panel.open(logic::inspect_save_tree(state.save_root));
     };
     alvis_tab.on_close = [] { logos::panel.close(); };
-    alvis_tab.on_input = [](const ui::HubInputEvent& e, const nxrt::gfx::RectF& r, float) {
-        return logos::panel.input(e, r, [] {
-            auto& state = mod();
-            std::lock_guard lock(state.mu);
-            if (!logic::inspect_save_tree(state.save_root).base_header_valid) return false;
-            return create_manual_backup_locked(state);
-        });
+    auto backup = [] {
+        auto& state = mod();
+        std::lock_guard lock(state.mu);
+        if (!logic::inspect_save_tree(state.save_root).base_header_valid) return false;
+        return create_manual_backup_locked(state);
+    };
+    alvis_tab.on_input = [backup](const ui::HubInputEvent& e, const nxrt::gfx::RectF& r, float) {
+        return logos::panel.input(e, r, backup);
     };
     alvis_tab.on_draw = [](const nxrt::gfx::CanvasBuildCtx& c, const nxrt::gfx::RectF& r, float a) {
         logos::panel.draw(c, r, a);
     };
     ui::register_hub_module(std::move(alvis_tab));
+    inventory::init(backup, [] {
+        auto& state = mod();
+        std::lock_guard lock(state.mu);
+        refresh_paths_locked(state);
+        auto path = state.save_root;
+        path += "_codex";
+        return path / "alvis_favorites.txt";
+    });
     NXLOG_I(kTag, "modern multi-slot save manager registered (32 manual + 5 autosave)");
 }
 

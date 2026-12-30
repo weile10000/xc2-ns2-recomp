@@ -1,11 +1,55 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-#include "../src/alvis/editor.h"
+#include "../src/alvis/inventory.h"
 #include <cassert>
 #include <initializer_list>
 
 using namespace alvis;
 
+void inventory_tests() {
+    using namespace alvis::bag;
+    Catalog db;
+    db[10] = {10, 1, 2, 500, {"Chip", "Chip"}, "chip 10", true, false, {}};
+    db[11] = {11, 1, 0, 20, {"Low", "Low"}, "low 11", true, false, {}};
+    db[21] = {21, 2, 1, 90, {"Gear", "Gear"}, "gear 21", false, true, {}};
+    Holdings inv;
+    inv[10] = {10, 0, 1, {}, {}};
+    inv[21] = {2, 1, 2, {3}, {123, 234}};
+    Query q;
+    auto run = [&]() { return search(db, inv, q, {21}, {10}); };
+    assert(run().size() == 2);
+    q.filter = Filter::Missing;
+    assert(run().at(0) == 11);
+    q.filter = Filter::All;
+    q.text = "cHiP";
+    assert(run().at(0) == 10);
+    q.text = "21";
+    q.category = 1;
+    assert(run().empty());
+    q.text.clear();
+    q.sort = Sort::Price;
+    assert(run().at(0) == 10);
+    q.category = 0;
+    for (auto f : {Filter::Equipped, Filter::Spare, Filter::Favorites}) {
+        q.filter = f;
+        assert(run().size() == 1 && run()[0] == 21);
+    }
+    q.filter = Filter::Marked;
+    assert(run().at(0) == 10);
+    Plan plan{Title::XC2, 1, {{10, 10, 0, 20}, {11, 0, 9, 10}}, false};
+    assert(plan.valid(Title::XC2, 1, inv));
+    assert(!plan.valid(Title::XC3, 1, inv) && !plan.valid(Title::XC2, 2, inv));
+    plan.lines.push_back(plan.lines[0]);
+    assert(!plan.valid(Title::XC2, 1, inv));
+    plan.lines.pop_back();
+    inv[10].count = 11;
+    assert(!plan.valid(Title::XC2, 1, inv));
+    inv[10].count = 10;
+    plan.lines[1].after = 11;
+    assert(!plan.valid(Title::XC2, 1, inv));
+}
+
 int main() {
+    inventory_tests();
     for (auto title : {Title::XC1, Title::XC2, Title::XC3}) {
         // Synthetic adapters with distinct caps; no assumptions about XC1/3 layouts.
         Sample s{{title, Field::Currency, title == Title::XC2 ? 999999999u : 500u}, 1, 30, true};
@@ -33,13 +77,18 @@ int main() {
         e.confirm();
         e.tick(s, commit);
         assert(!writes);
-        for (int i=0; i<5; ++i) {
+        for (int i = 0; i < 5; ++i) {
             auto changed = s;
-            if (i == 0) ++changed.epoch;
-            if (i == 1) ++changed.value;
-            if (i == 2) changed.writable = false;
-            if (i == 3) changed.spec.title = title == Title::XC2 ? Title::XC3 : Title::XC2;
-            if (i == 4) --changed.spec.maximum;
+            if (i == 0)
+                ++changed.epoch;
+            if (i == 1)
+                ++changed.value;
+            if (i == 2)
+                changed.writable = false;
+            if (i == 3)
+                changed.spec.title = title == Title::XC2 ? Title::XC3 : Title::XC2;
+            if (i == 4)
+                --changed.spec.maximum;
             assert(e.preview(s, 0));
             e.confirm();
             e.tick(changed, commit);

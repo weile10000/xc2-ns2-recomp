@@ -1,0 +1,1176 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+#include "alvis/xc2_inventory.h"
+#include "alvis/inventory.h"
+#include "nxrt/cheats.h"
+#include "nxrt/dispatch.h"
+#include "nxrt/log.h"
+#include "ui/xc2_codex_progress.h"
+#include "ui/xc2_hub_language.h"
+#include "ui/xc2_sdf_widgets.h"
+#include "xc2_game_state.h"
+#include "xc2_nav_mesh.h"
+#include "ui/xc2_world_codex.h"
+#include <array>
+#include <atomic>
+#include <chrono>
+#include <fstream>
+#include <future>
+#include <mutex>
+#include <optional>
+#include <unordered_map>
+#include <utility>
+
+namespace xc2::inventory {
+namespace {
+using namespace alvis::bag;
+using ui::tr;
+using Clock = std::chrono::steady_clock;
+using Rect = nxrt::gfx::RectF;
+using Table = nav::ArchiveTable;
+struct Group {
+    uint32_t code, offset;
+    const char *cn, *en, *table, *messages;
+};
+constexpr Group groups[] = {{0, 0, "全部分类", "Categories", "", ""},
+                            {2, 0, "饰品", "Accessories", "PcEquip", "pcequip"},
+                            {3, 17000, "辅助核心", "Aux cores", "OrbEquip", "orb"},
+                            {9, 15000, "未精炼核心", "Unrefined", "Orb", "orb"},
+                            {1, 10000, "核心晶片", "Core chips", "PcWpnChip", "pcwpnchip_ms"},
+                            {10, 40000, "收纳包", "Pouch", "FavoriteList", "favorite"},
+                            {7, 30000, "收藏道具", "Collectibles", "CollectionList", "collection"},
+                            {8, 35000, "珍宝", "Treasure", "TresureList", "tresure"},
+                            {5, 20000, "气瓶", "Cylinders", "SalvageList", "salvage"},
+                            {11, 45000, "核心水晶", "Crystals", "CrystalList", "crystal"},
+                            {12, 50000, "增幅器", "Boosters", "BoosterList", "booster"},
+                            {6, 25000, "贵重品", "Key items", "PreciousList", "precious"},
+                            {14, 26000, "情报", "Information", "InfoList", "info"},
+                            {15, 27000, "事件物品", "Events", "EventList", "evt"},
+                            {16, 56000, "花 · 职阶", "Role CPU", "HanaRole", "hana_role_ms"},
+                            {17, 57000, "花 · 属性", "Element", "HanaAtr", "hana_atr_ms"},
+                            {18, 58000, "花 · 武技", "Arts", "HanaArtsEnh", "orb"},
+                            {19, 59000, "花 · 必杀技", "Specials", "HanaNArtsSet", "hana_narts_set_ms"},
+                            {20, 60000, "花 · 技能", "Skills", "HanaAssist", "orb"}};
+const Group &category(uint32_t code) {
+    for (auto &g : groups)
+        if (g.code == code)
+            return g;
+    return groups[0];
+}
+bool stackable(uint32_t cat, uint32_t id) {
+    return cat == 1 || cat == 5 || cat == 7 || cat == 8 || cat == 9 || cat == 10 || cat == 12 ||
+           (cat == 11 && (id == 45001 || (id >= 45011 && id <= 45013)));
+}
+struct Data {
+    Catalog items;
+    std::map<uint32_t, Name> owners;
+    std::map<uint32_t, std::string> owner_names;
+};
+std::string initials(const std::string &text) {
+    // GB2312 first-level ideographs are ordered by pronunciation. Other
+    // characters remain searchable by pasting the full name.
+    std::wstring wide(text.size(), 0);
+    int n = MultiByteToWideChar(CP_UTF8, 0, text.data(), int(text.size()), wide.data(), int(wide.size()));
+    std::string r;
+    constexpr int starts[] = {0xb0a1, 0xb0c5, 0xb2c1, 0xb4ee, 0xb6ea, 0xb7a2, 0xb8c1, 0xb9fe,
+                              0xbbf7, 0xbfa6, 0xc0ac, 0xc2e8, 0xc4c3, 0xc5b6, 0xc5be, 0xc6da,
+                              0xc8bb, 0xc8f6, 0xcbfa, 0xcdda, 0xcef4, 0xd1b9, 0xd4d1};
+    for (int i = 0; i < n; i++) {
+        char s[2];
+        if (wide[i] == L'鲣') {
+            r += 'j';
+            continue;
+        }
+        if (WideCharToMultiByte(936, 0, &wide[i], 1, s, 2, nullptr, nullptr) != 2)
+            continue;
+        int v = (uint8_t(s[0]) << 8) | uint8_t(s[1]);
+        if (v >= starts[0] && v <= 0xd7f9)
+            r += "abcdefghjklmnopqrstwxyz"[std::upper_bound(std::begin(starts), std::end(starts), v) - starts - 1];
+    }
+    return r;
+}
+std::string clean(std::string s) {
+    for (size_t i = 0; (i = s.find('[', i)) != s.npos;) {
+        auto end = s.find(']', i);
+        if (end == s.npos)
+            break;
+        s.erase(i, end - i + 1);
+    }
+    for (char &c : s)
+        if (c == '\n' || c == '\r')
+            c = ' ';
+    return s;
+}
+Data load() {
+    Data db;
+    std::vector<uint8_t> common, cn, en;
+    if (!nav::read_archive_file("/bdat/common.bdat", common) ||
+        !nav::read_archive_file("/bdat/cn/common_ms.bdat", cn) ||
+        !nav::read_archive_file("/bdat/gb/common_ms.bdat", en))
+        return db;
+    Table enhance, zhEff, enEff;
+    enhance.load(common, "BTL_Enhance");
+    zhEff.load(cn, "btl_enhance_cap");
+    enEff.load(en, "btl_enhance_cap");
+    auto effect = [&](uint32_t id, const Table &msg) {
+        if (!id || id < enhance.first || id - enhance.first >= enhance.count)
+            return std::string{};
+        auto row = id - enhance.first, cap = enhance.number(row, "Caption");
+        if (!cap || cap < msg.first || cap - msg.first >= msg.count)
+            return std::string{};
+        auto s = msg.text(cap - msg.first, "name");
+        for (auto key : {"Param1", "Param2"}) {
+            auto token = std::string("[ML:Enhance kind=") + key + " ]";
+            auto value = guide::world::format_shop_float(guide::world::bdat_read_float(enhance, row, key));
+            for (auto at = s.find(token); at != s.npos; at = s.find(token))
+                s.replace(at, token.size(), value);
+        }
+        return clean(s);
+    };
+    auto read = [&](const std::string &table, const std::string &messages, const Group *group) {
+        Table data, zh, gb;
+        if (!data.load(common, table))
+            return;
+        if (!messages.empty()) {
+            zh.load(cn, messages);
+            gb.load(en, messages);
+        }
+        for (uint32_t i = 0; i < data.count; i++) {
+            uint32_t id = data.first + i, msg = data.number(i, "Name");
+            auto name = [&](Table &t) {
+                return msg && msg >= t.first && msg - t.first < t.count ? clean(t.text(msg - t.first, "name"))
+                                                                        : std::string{};
+            };
+            Name names{name(zh), name(gb)};
+            if (names.cn.empty())
+                names.cn = names.en;
+            if (!group) {
+                if (!names.cn.empty()) {
+                    db.owners[id] = names;
+                    db.owner_names[id] = fold(names.cn + " " + names.en + " " + initials(names.cn));
+                }
+                continue;
+            }
+            if (names.cn.empty())
+                continue;
+            auto cat = group->code;
+            Item it{id, cat, data.number(i, "Rarity"), data.number(i, "Price"), names};
+            it.stack = stackable(cat, id);
+            it.gear = cat == 2 || cat == 3 || cat >= 16;
+            it.keywords = fold(names.cn + " " + names.en + " " + initials(names.cn) + " " + std::to_string(id) +
+                               " " + group->cn + " " + group->en);
+            if (cat == 2 || cat == 3 || cat == 18 || cat == 20) {
+                auto ref = data.number(i, cat == 2 ? "Enhance1" : "Enhance");
+                it.effect = {effect(ref, zhEff), effect(ref, enEff)};
+            } else if (cat == 10) {
+                auto trust = std::to_string(data.number(i, "TrustPoint"));
+                auto time = std::to_string(data.number(i, "Time"));
+                it.effect = {"信赖度 +" + trust + "   /   " + time + " 分钟",
+                             "Trust +" + trust + "   /   " + time + " min"};
+            }
+            it.keywords += " " + fold(it.effect.cn + " " + it.effect.en + " " + initials(it.effect.cn));
+            if (guide::world::shop_is_placeholder_text(names.cn))
+                continue;
+            db.items.emplace(id, std::move(it));
+        }
+    };
+    for (auto &g : groups)
+        if (g.code)
+            read(std::string("ITM_") + g.table, *g.messages ? std::string("itm_") + g.messages : "", &g);
+    read("ITM_PreciousListIra", "itm_precious", &category(6));
+    read("CHR_Dr", "chr_dr_ms", nullptr);
+    read("CHR_Bl", "chr_bl_ms", nullptr);
+    return db;
+}
+
+struct Slot {
+    uint32_t word, meta, serial;
+};
+static_assert(sizeof(Slot) == codex::kItemSlotStride);
+constexpr size_t slots = codex::kItemBoxSlotsBytes / sizeof(Slot);
+constexpr size_t extent = codex::kBaseOffItemBox + codex::kItemBoxSlotsBytes;
+struct Snapshot {
+    Holdings stock;
+    std::map<uint32_t, size_t> positions;
+};
+Snapshot inspect(const uint8_t *bytes) {
+    Snapshot out;
+    auto get = [&](size_t off) {
+        uint32_t v;
+        std::memcpy(&v, bytes + off, 4);
+        return v;
+    };
+    std::unordered_map<uint32_t, uint32_t> owners;
+    for (unsigned i = 0; i < 16; i++) {
+        const auto off = codex::kBaseOffDrivers + codex::kDriverStride * i;
+        uint32_t did = get(off + 12) >> 16;
+        if (did && did <= 16 && (get(off + 12) & 65535))
+            owners[get(off + 0x560)] = did;
+    }
+    for (unsigned i = 0; i < codex::kBladeSlotCount; i++) {
+        auto off = codex::kBaseOffBladeTable + codex::kBladeSlotStride * i;
+        if (get(off) & 65535)
+            owners[get(off + 0x680)] = get(off + 4) >> 16;
+    }
+    for (size_t i = 0; i < slots; i++) {
+        auto off = codex::kBaseOffItemBox + i * sizeof(Slot);
+        auto word = get(off), cat = (word >> 13) & 63, lid = word & 8191, count = (word >> 19) & 1023;
+        const auto &g = category(cat);
+        if (!lid || !count || !g.code)
+            continue;
+        auto id = g.offset + lid;
+        auto &s = out.stock[id];
+        s.count += count;
+        ++s.copies;
+        if (cat == 2 || cat == 3 || cat >= 16)
+            s.serials.push_back(get(off + 8));
+        if (word & (1u << 30)) {
+            ++s.equipped;
+            auto it = owners.find((get(off + 8) << 6) | cat);
+            if (it != owners.end() && it->second && (cat == 2 || cat == 3))
+                s.owners.push_back(it->second);
+        }
+        out.positions[id] = off;
+    }
+    return out;
+}
+
+// Game thread only. Native insert/erase preserves slot bookkeeping. Never
+// synthesize a slot or erase by zeroing the quantity bits.
+struct Native {
+    Ctx *ctx;
+    uint64_t mb;
+    uint8_t *base;
+    uint32_t call(uint32_t rva, uint32_t id, uint32_t arg = 0) const {
+        const auto saved = *ctx;
+        ctx->x[0] = id;
+        ctx->x[1] = arg;
+        nxrt::dispatch_call(ctx, mb + rva);
+        uint32_t result = uint32_t(ctx->x[0]);
+        *ctx = saved;
+        return result;
+    }
+    uint32_t cap(uint32_t id) const {
+        auto v = call(0x35ec20, id);
+        return v > 0 && v <= 1023 ? v : 0;
+    }
+    uint32_t count(uint32_t id) const { return call(0x35e6d0, id); }
+    bool ready() const {
+        for (auto fn : {0x35ec20, 0x35e6d0, 0x35eb30, 0x35dfc0, 0x35e080})
+            if (!nxrt::fn_lookup(mb + fn))
+                return false;
+        return true;
+    }
+    bool change(const Line &line, const Snapshot &snap, bool restoring = false) const {
+        auto [id, old, n, limit] = line;
+        if (count(id) != old)
+            return false;
+        if (!old || !n) {
+            if (!old && restoring && n > cap(id)) {
+                // The native add path cannot recreate a previously overfull stack.
+                // Ask it to allocate one unit, then restore quantity on its fresh slot.
+                if (!(call(0x35eb30, id, 1) & 1u) || !(call(0x35dfc0, id, 1) & 1u))
+                    return false;
+                auto fresh = inspect(base);
+                if (lookup(fresh.stock, id).copies != 1 || lookup(fresh.stock, id).count != 1)
+                    return false;
+                return change({id, 1, n, limit}, fresh);
+            }
+            if (!old && !(call(0x35eb30, id, n) & 1u))
+                return false;
+            if (!(call(n ? 0x35dfc0 : 0x35e080, id, n ? n : old) & 1u))
+                return false;
+        } else {
+            const auto pos = snap.positions.find(id);
+            if (pos == snap.positions.end())
+                return false;
+            std::atomic_ref<uint32_t> slot(*reinterpret_cast<uint32_t *>(base + pos->second));
+            uint32_t w = slot.load(), cat = (w >> 13) & 63;
+            if (!category(cat).code || category(cat).offset + (w & 8191) != id || ((w >> 19) & 1023) != old ||
+                (w & (1u << 30)))
+                return false;
+            if (!slot.compare_exchange_strong(w, (w & ~(1023u << 19)) | (n << 19)))
+                return false;
+        }
+        return count(id) == n;
+    }
+};
+
+// Cross-thread mailbox. Only value snapshots cross it. The renderer never
+// dereferences guest memory and the applet never waits for presentation.
+enum class Stage { Browse, Edit, Review, Pending };
+enum class Message {
+    None,
+    Saved,
+    Undone,
+    Refused,
+    Failed,
+    NoBackup,
+    Stale,
+    Full,
+    NoUndo,
+    MarkLimit,
+    Partial,
+    Protected
+};
+enum class Gate { Waiting, Unsupported, NoField, Busy, Conflict, Ready };
+struct Bridge {
+    std::mutex mu;
+    std::atomic<bool> open{false}, typing{false};
+    std::shared_ptr<const Holdings> stock;
+    uint64_t epoch = 0, lastVisit = 0, lastBase = 0;
+    Gate gate = Gate::Waiting;
+    Selection interest;
+    std::map<uint32_t, uint32_t> limits;
+    Clock::time_point next{};
+    std::optional<Plan> request;
+    Clock::time_point expires{};
+    Message result{};
+    bool undo = false;
+    std::string input;
+} bridge;
+void update(const Native &native, uint64_t visit, bool safe, bool supported) {
+    auto &b = bridge;
+    std::unique_lock lock(b.mu, std::try_to_lock);
+    if (!lock || !b.open)
+        return;
+    auto now = Clock::now();
+    if (!b.request && now < b.next && visit == b.lastVisit && (!b.lastBase || uint64_t(native.base) == b.lastBase))
+        return;
+    b.next = now + std::chrono::milliseconds(250);
+    uint32_t mode = 0;
+    auto obj = supported && visit && native.base ? game::deref_ptr(native.mb + 0xf26a78ull) : 0;
+    const bool live = obj && game::read_guest(obj + 8, mode) && mode == 0 && !(uint64_t(native.base) & 3) &&
+                      nxrt::mem::is_mapped(uint64_t(native.base), extent);
+    auto key = live ? uint64_t(native.base) : 0;
+    if (b.lastVisit != visit || b.lastBase != key) {
+        ++b.epoch;
+        b.lastVisit = visit;
+        b.lastBase = key;
+    }
+    b.gate = !supported                     ? Gate::Unsupported
+             : !live                        ? Gate::NoField
+             : !safe                        ? Gate::Busy
+             : nxrt::cheats::loaded_count() ? Gate::Conflict
+             : !native.ready()              ? Gate::Unsupported
+                                            : Gate::Ready;
+    b.limits.clear();
+    auto snap = live ? inspect(native.base) : Snapshot{};
+    if (b.gate == Gate::Ready)
+        for (auto id : b.interest)
+            b.limits[id] = native.cap(id);
+    if (b.request) {
+        auto plan = std::move(*b.request);
+        b.request.reset();
+        bool valid =
+            b.gate == Gate::Ready && now <= b.expires && plan.valid(alvis::Title::XC2, b.epoch, snap.stock);
+        if (valid)
+            for (auto l : plan.lines) {
+                // Re-check the title-specific whitelist on the game thread.
+                bool allowed = false;
+                for (const auto &g : groups)
+                    if (l.id > g.offset && l.id - g.offset <= 1000 && stackable(g.code, l.id)) {
+                        allowed = true;
+                        break;
+                    }
+                if (!allowed) {
+                    valid = false;
+                    break;
+                }
+                uint32_t cap = native.cap(l.id);
+                const auto limit = b.undo ? 1023u : (plan.override_cap && l.before && l.after ? 999u : cap);
+                if (!cap || l.after > limit || native.count(l.id) != l.before ||
+                    (!l.before && !(native.call(0x35eb30, l.id, b.undo && l.after > cap ? 1u : l.after) & 1u))) {
+                    valid = false;
+                    break;
+                }
+            }
+        b.result = Message::Stale;
+        if (valid) {
+            size_t done = 0;
+            for (auto &l : plan.lines) {
+                const bool ok = native.change(l, snap, b.undo);
+                NXLOG_I("alvis", "item %u: %u -> %u, observed %u (%s)", l.id, l.before, l.after, native.count(l.id),
+                        ok ? "ok" : "check inventory");
+                if (!ok)
+                    break;
+                ++done;
+                if (!l.before || !l.after)
+                    snap = inspect(native.base);
+            }
+            snap = inspect(native.base);
+            b.result = done == plan.lines.size() ? (b.undo ? Message::Undone : Message::Saved)
+                       : done                    ? Message::Partial
+                                                 : Message::Failed;
+        }
+    }
+    if (!b.stock || *b.stock != snap.stock)
+        b.stock = std::make_shared<Holdings>(std::move(snap.stock));
+}
+
+std::string paste() {
+    std::string result;
+    if (!OpenClipboard(nullptr))
+        return result;
+    if (auto handle = GetClipboardData(CF_UNICODETEXT)) {
+        if (auto text = static_cast<const wchar_t *>(GlobalLock(handle))) {
+            char out[256];
+            int len = int(wcsnlen(text, (std::min)(size_t(60), GlobalSize(handle) / sizeof(wchar_t))));
+            auto n = WideCharToMultiByte(CP_UTF8, 0, text, len, out, sizeof out, nullptr, nullptr);
+            if (n > 0)
+                result.assign(out, n);
+            GlobalUnlock(handle);
+        }
+    }
+    CloseClipboard();
+    return result;
+}
+constexpr int perPage = 10;
+struct Layout {
+    Rect r;
+    Rect at(float x, float y, float w, float h) const { return {r.x + x * r.w, r.y + y * r.h, r.w * w, r.h * h}; }
+    Rect tool(int i) const {
+        constexpr float edge[] = {0, .195f, .381f, .557f, .835f, 1};
+        return at(edge[i], .005f, edge[i + 1] - edge[i] - .008f, .072f);
+    }
+    Rect row(int i) const { return at(.004f, .152f + i * .073f, .544f, .068f); }
+    Rect page(int i) const { return at(.005f + i * .414f, .91f, .13f, .069f); }
+    Rect action(int i) const { return at(.582f + (i % 2) * .204f, .56f + (i / 2) * .085f, .194f, .075f); }
+};
+struct Browser {
+    std::future<Data> job;
+    Data db;
+    bool failed = false;
+    Query q;
+    Selection stars, marked;
+    std::filesystem::path file;
+    std::shared_ptr<const Holdings> stock = std::make_shared<Holdings>();
+    std::map<uint32_t, uint32_t> limits;
+    std::vector<uint32_t> rows;
+    int index = 0, group = 0;
+    uint64_t epoch = 0;
+    Gate gate = Gate::Waiting;
+    Message msg{};
+    Stage stage{};
+    Plan plan, undo;
+    Clock::time_point deadline{};
+    uint32_t target = 0;
+    bool over = false, fill = false, reverting = false;
+    int step = 0;
+    std::function<bool()> backup;
+    uint32_t id() const { return index >= 0 && index < int(rows.size()) ? rows[index] : 0; }
+    uint32_t cap(uint32_t key) const {
+        auto i = limits.find(key);
+        return i == limits.end() ? 0 : i->second;
+    }
+    bool editable(uint32_t key) const {
+        const auto &s = lookup(*stock, key);
+        return db.items.contains(key) && db.items.at(key).stack && !s.equipped && s.copies <= 1;
+    }
+    void rebuild(bool keep = false) {
+        auto last = id();
+        q.english = ui::hub_english();
+        rows = search(db.items, *stock, q, stars, marked, db.owner_names);
+        auto found = keep ? std::find(rows.begin(), rows.end(), last) : rows.end();
+        index = found != rows.end() ? int(found - rows.begin()) : 0;
+    }
+    void cancel(Message note = Message::None) {
+        stage = Stage::Browse;
+        msg = note;
+        plan = {};
+        fill = over = reverting = false;
+    }
+    void open() {
+        if (!job.valid() && db.items.empty()) {
+            failed = false;
+            job = std::async(std::launch::async, load);
+        }
+        stars.clear();
+        std::ifstream in(file);
+        for (uint32_t v; in >> v;)
+            stars.insert(v);
+        cancel();
+        marked.clear();
+        undo = {};
+        q = {};
+        group = 0;
+        epoch = 0;
+        stock = std::make_shared<Holdings>();
+        limits.clear();
+        rows.clear();
+        index = 0;
+        gate = Gate::Waiting;
+        std::lock_guard lock(bridge.mu);
+        bridge.input.clear();
+        bridge.stock.reset();
+        bridge.next = {};
+        bridge.lastVisit = bridge.lastBase = 0;
+        bridge.gate = Gate::Waiting;
+        bridge.result = {};
+        bridge.interest.clear();
+        bridge.limits.clear();
+        bridge.open = true;
+    }
+    void close() {
+        std::lock_guard lock(bridge.mu);
+        bridge.open = false;
+        bridge.typing = false;
+        bridge.request.reset();
+        bridge.input.clear();
+    }
+    void tick() {
+        if (!bridge.open)
+            return;
+        bool dirty = q.english != ui::hub_english();
+        if (job.valid() && job.wait_for(std::chrono::seconds(0)) == std::future_status::ready) {
+            try {
+                db = job.get();
+            } catch (...) {
+                db = {};
+            }
+            failed = db.items.empty();
+            dirty = true;
+        }
+        std::string keys;
+        Message result{};
+        {
+            std::lock_guard lock(bridge.mu);
+            gate = bridge.gate;
+            if (bridge.stock && stock != bridge.stock) {
+                stock = bridge.stock;
+                dirty = true;
+            }
+            if (epoch != bridge.epoch) {
+                epoch = bridge.epoch;
+                undo = {};
+                marked.clear();
+                dirty = true;
+            }
+            limits = bridge.limits;
+            keys.swap(bridge.input);
+            result = std::exchange(bridge.result, Message::None);
+        }
+        if (!keys.empty()) {
+            for (char ch : keys) {
+                if (ch == '\b') {
+                    if (!q.text.empty()) {
+                        auto n = q.text.size() - 1;
+                        while (n && (uint8_t(q.text[n]) & 192) == 128)
+                            --n;
+                        q.text.resize(n);
+                    }
+                } else if (ch == 22) {
+                    auto s = paste();
+                    if (!s.empty())
+                        q.text = clean(s);
+                } else if (q.text.size() < 80)
+                    q.text += ch;
+            }
+            dirty = true;
+            index = 0;
+        }
+        if (dirty) {
+            for (auto &[key, s] : *stock)
+                if (!db.items.empty() && !db.items.contains(key)) {
+                    // Unknown IDs remain visible but are never editable.
+                    for (auto &g : groups)
+                        if (g.code && key > g.offset && key <= g.offset + 1000) {
+                            auto num = std::to_string(key);
+                            db.items.emplace(key,
+                                             Item{key,
+                                                  g.code,
+                                                  0,
+                                                  0,
+                                                  {std::string(g.cn) + " #" + num, std::string(g.en) + " #" + num},
+                                                  num,
+                                                  false,
+                                                  g.code >= 16});
+                            break;
+                        }
+                }
+            rebuild(keys.empty());
+        }
+        if (result != Message::None) {
+            undo = {};
+            if (result == Message::Saved) {
+                undo = plan;
+                undo.override_cap = true;
+                for (auto &l : undo.lines) {
+                    std::swap(l.before, l.after);
+                    l.limit = 1023;
+                }
+                marked.clear();
+                rebuild(true);
+            }
+            cancel(result);
+        }
+        if (!undo.lines.empty() && !undo.valid(alvis::Title::XC2, epoch, *stock))
+            undo = {};
+        if ((stage == Stage::Edit || stage == Stage::Review) &&
+            (gate != Gate::Ready || epoch != plan.epoch || (stage == Stage::Review && Clock::now() > deadline) ||
+             std::any_of(plan.lines.begin(), plan.lines.end(),
+                         [&](auto l) { return l.before != lookup(*stock, l.id).count; })))
+            cancel(Message::Stale);
+        Selection interest = marked;
+        if (editable(id()))
+            interest.insert(id());
+        for (auto l : plan.lines)
+            interest.insert(l.id);
+        std::lock_guard lock(bridge.mu);
+        if (bridge.interest != interest) {
+            bridge.interest = std::move(interest);
+            bridge.next = {};
+        }
+    }
+    void favorite() {
+        if (!id())
+            return;
+        if (!stars.erase(id()))
+            stars.insert(id());
+        std::error_code ec;
+        std::filesystem::create_directories(file.parent_path(), ec);
+        std::ofstream f(file);
+        for (auto v : stars)
+            f << v << '\n';
+        f.close();
+        if (!f)
+            ui::push_toast("Alvis", tr("收藏仅本次有效", "Favorites saved for this session only"));
+        rebuild(true);
+    }
+    void mark() {
+        if (!id())
+            return;
+        if (!marked.erase(id())) {
+            if (!editable(id())) {
+                msg = Message::Protected;
+                return;
+            }
+            if (marked.size() >= 32) {
+                msg = Message::MarkLimit;
+                return;
+            }
+            marked.insert(id());
+        }
+        msg = {};
+        rebuild(true);
+    }
+    void start(bool restore) {
+        msg = {};
+        if (gate != Gate::Ready) {
+            msg = Message::Refused;
+            return;
+        }
+        if (restore) {
+            if (undo.lines.empty()) {
+                msg = Message::NoUndo;
+                return;
+            }
+            plan = undo;
+            reverting = true;
+            stage = Stage::Review;
+            deadline = Clock::now() + std::chrono::seconds(20);
+            return;
+        }
+        auto ids = marked.empty() ? Selection{id()} : marked;
+        plan = {alvis::Title::XC2, epoch};
+        for (auto key : ids) {
+            if (!editable(key)) {
+                cancel(Message::Protected);
+                return;
+            }
+            auto n = lookup(*stock, key).count;
+            plan.lines.push_back({key, n, n, 0});
+        }
+        fill = ids.size() > 1;
+        target = plan.lines.front().before;
+        over = false;
+        step = 0;
+        stage = Stage::Edit;
+    }
+    void review() {
+        if (stage != Stage::Edit)
+            return;
+        Plan preview{alvis::Title::XC2, epoch, {}, over};
+        for (auto l : plan.lines) {
+            auto limit = cap(l.id);
+            if (!limit) {
+                msg = Message::Refused;
+                return;
+            }
+            l.limit = over && l.before ? 999 : limit;
+            l.after = fill ? limit : target;
+            if (l.after == l.before || (fill && l.before > limit))
+                continue;
+            if (l.after > l.limit) {
+                msg = Message::Full;
+                return;
+            }
+            preview.lines.push_back(l);
+        }
+        if (!preview.valid(alvis::Title::XC2, epoch, *stock)) {
+            msg = Message::Refused;
+            return;
+        }
+        plan = std::move(preview);
+        stage = Stage::Review;
+        msg = {};
+        deadline = Clock::now() + std::chrono::seconds(20);
+    }
+    void submit() {
+        if (stage != Stage::Review || gate != Gate::Ready || Clock::now() > deadline) {
+            cancel(Message::Stale);
+            return;
+        }
+        if (!backup()) {
+            cancel(Message::NoBackup);
+            return;
+        }
+        std::lock_guard lock(bridge.mu);
+        if (bridge.gate != Gate::Ready || !bridge.stock || Clock::now() > deadline ||
+            !plan.valid(alvis::Title::XC2, bridge.epoch, *bridge.stock)) {
+            cancel(Message::Stale);
+            return;
+        }
+        bridge.request = plan;
+        bridge.undo = reverting;
+        bridge.expires = Clock::now() + std::chrono::seconds(2);
+        stage = Stage::Pending;
+    }
+
+    int reviewPage = 0;
+    static int amount(int step) { return step == 0 ? 1 : step == 1 ? 10 : 100; }
+    bool input(const ui::HubInputEvent &e, Rect area) {
+        if (stage == Stage::Pending)
+            return true;
+        Layout l{area};
+        auto hit = [&](Rect b) {
+            return e.mouse_click && e.mouse_in_safe && e.mouse_x >= b.x && e.mouse_x < b.x + b.w &&
+                   e.mouse_y >= b.y && e.mouse_y < b.y + b.h;
+        };
+        if (bridge.typing) {
+            if (e.confirm || e.cancel || e.mouse_click)
+                bridge.typing = false;
+            return true;
+        }
+        int a = -1;
+        for (int i = 0; i < 8; i++)
+            if (hit(l.action(i)))
+                a = i;
+        if (stage == Stage::Review) {
+            if (e.cancel || a == 7)
+                cancel();
+            else if (e.confirm || a == 6)
+                submit();
+            else if (e.down || e.right || e.mouse_wheel_y < 0 || a == 5)
+                reviewPage = (reviewPage + 1) % int((plan.lines.size() + 3) / 4);
+            else if (e.up || e.left || e.mouse_wheel_y > 0 || a == 4)
+                reviewPage = reviewPage ? reviewPage - 1 : int((plan.lines.size() - 1) / 4);
+            return true;
+        }
+        reviewPage = 0;
+        if (stage == Stage::Edit) {
+            if (e.cancel || a == 7) {
+                cancel();
+                return true;
+            }
+            if (e.confirm || a == 6) {
+                review();
+                return true;
+            }
+            if (e.left || e.right || e.action_l || a == 2)
+                step = (step + (e.left ? 2 : 1)) % 3;
+            if (e.up || a == 1 || e.mouse_wheel_y > 0) {
+                fill = false;
+                target = (std::min)(999u, target + amount(step));
+                msg = {};
+            }
+            if (e.down || a == 0 || e.mouse_wheel_y < 0) {
+                fill = false;
+                target -= (std::min)(target, uint32_t(amount(step)));
+                msg = {};
+            }
+            if (e.action_x || a == 3) {
+                fill = true;
+                msg = {};
+            }
+            if (e.action_y || a == 4) {
+                fill = false;
+                target = 0;
+                msg = {};
+            }
+            if (a == 5 || e.reset_view || e.toggle_pure_view) {
+                over = !over;
+                msg = {};
+            }
+            return true;
+        }
+        if (e.cancel)
+            return false;
+        if (hit(l.tool(3)) || e.toggle_pure_view) {
+            bridge.typing = true;
+            return true;
+        }
+        if (hit(l.tool(4))) {
+            q = {};
+            marked.clear();
+            group = 0;
+            msg = {};
+            rebuild();
+            return true;
+        }
+        if (e.left || e.right || hit(l.tool(0))) {
+            group = (group + (e.left ? int(std::size(groups)) - 1 : 1)) % int(std::size(groups));
+            q.category = groups[group].code;
+            rebuild();
+            msg = {};
+        }
+        if (e.action_y || hit(l.tool(1))) {
+            q.filter = Filter((int(q.filter) + 1) % int(Filter::Count));
+            rebuild();
+            msg = {};
+        }
+        if (hit(l.tool(2)) || e.toggle_hud_hide) {
+            q.sort = Sort((int(q.sort) + 1) % int(Sort::Count));
+            rebuild(true);
+        }
+        if (e.action_x || a == 0)
+            favorite();
+        if (e.action_l || a == 1)
+            mark();
+        if (a == 2) {
+            marked.clear();
+            rebuild(true);
+        }
+        if (a == 3) {
+            q.filter = Filter::Favorites;
+            rebuild();
+        }
+        if (a == 4) {
+            q.filter = Filter::Marked;
+            rebuild();
+        }
+        if (a == 5 || e.reset_view)
+            start(true);
+        if (a == 6 || e.confirm)
+            start(false);
+        if (a == 7) {
+            q.filter = Filter::Equipped;
+            q.category = 0;
+            group = 0;
+            rebuild();
+        }
+        if (!rows.empty()) {
+            int p = index / perPage * perPage;
+            for (int i = 0; i < perPage && p + i < int(rows.size()); i++)
+                if (hit(l.row(i))) {
+                    index = p + i;
+                    msg = {};
+                }
+            int delta = e.up                                                  ? -1
+                        : e.down                                              ? 1
+                        : e.mouse_wheel_y > 0 || hit(l.page(0)) || e.zoom_out ? -perPage
+                        : e.mouse_wheel_y < 0 || hit(l.page(1)) || e.zoom_in  ? perPage
+                                                                              : 0;
+            if (delta) {
+                index = std::clamp(index + delta, 0, int(rows.size()) - 1);
+                msg = {};
+            }
+        }
+        return true;
+    }
+    const char *status() const {
+        if (failed)
+            return tr("物品表读取失败", "Catalog unavailable");
+        if (db.items.empty())
+            return tr("正在读取物品资料…", "Loading catalog...");
+        switch (gate) {
+        case Gate::Unsupported:
+            return tr("版本或原生函数不支持", "Unsupported game build");
+        case Gate::Waiting:
+        case Gate::NoField:
+            return tr("请进入本篇自由探索", "Enter the base game field");
+        case Gate::Busy:
+            return tr("当前状态只读", "Read only while busy");
+        case Gate::Conflict:
+            return tr("运行时金手指开启，只读", "Read only with runtime cheats");
+        default:
+            break;
+        }
+        switch (msg) {
+        case Message::Saved:
+            return tr("已修改并核对数量", "Quantities verified");
+        case Message::Undone:
+            return tr("已撤销数量修改", "Quantities restored");
+        case Message::Refused:
+            return tr("请核对上限或更改目标值", "Check limit or change target");
+        case Message::Failed:
+            return tr("操作失败，请核对背包和备份", "Failed. Check bag and backup");
+        case Message::Partial:
+            return tr("部分生效，请核对备份", "Partial change. Check backup");
+        case Message::NoBackup:
+            return tr("备份失败，已取消", "Backup failed. Cancelled");
+        case Message::NoUndo:
+            return tr("没有可撤销的操作", "No valid undo");
+        case Message::Stale:
+            return tr("状态已变或超时，已取消", "Expired or changed. Cancelled");
+        case Message::Full:
+            return tr("超过上限或已有超限堆叠", "Limit exceeded or overfull");
+        case Message::MarkLimit:
+            return tr("每次最多选择 32 项", "Select up to 32");
+        case Message::Protected:
+            return tr("保护物品，仅可查看", "Protected item. Read only");
+        default:
+            return "";
+        }
+    }
+    void draw(const nxrt::gfx::CanvasBuildCtx &c, Rect area, float alpha) const {
+        using namespace ui::sdf;
+        Layout l{area};
+        const bool en = ui::hub_english();
+        auto txt = [&](float x, float y, float w, float size, uint32_t col, std::string value) {
+            label(c, area.x + x * area.w, area.y + y * area.h, size, col, std::move(value), area.w * w);
+        };
+        auto n = [](auto v) { return std::to_string(v); };
+        auto btn = [&](int i, std::string name, bool accent = false) {
+            pill_button(c, l.action(i), name, accent, alpha, 15);
+        };
+        const char *filters[] = {tr("已持有", "Owned"),          tr("全部物品", "All items"),
+                                 tr("未持有", "Missing"),        tr("装备中", "Equipped"),
+                                 tr("有闲置装备", "Spare gear"), tr("我的收藏", "Favorites"),
+                                 tr("已勾选", "Selected")};
+        const char *sorts[] = {tr("物品编号", "Item ID"), tr("名称", "Name"), tr("数量降序", "Quantity"),
+                               tr("稀有度", "Rarity"), tr("基础价格", "Base price")};
+        std::string searchLabel = bridge.typing    ? "> " + q.text + "_"
+                                  : q.text.empty() ? tr("搜索  [H]", "Search  [H]")
+                                                   : q.text;
+        pill_button(c, l.tool(0), en ? groups[group].en : groups[group].cn, group != 0, alpha, 15);
+        pill_button(c, l.tool(1), filters[int(q.filter)], q.filter != Filter::Owned, alpha, 15);
+        pill_button(c, l.tool(2), sorts[int(q.sort)], false, alpha, 15);
+        pill_button(c, l.tool(3), searchLabel, bridge.typing, alpha, 15);
+        pill_button(c, l.tool(4), tr("重置筛选", "Reset"), false, alpha, 15);
+        const int p = index / perPage * perPage;
+        txt(.012f, .098f, .39f, 15, kDim, tr("物品", "Item"));
+        txt(.399f, .098f, .14f, 15, kDim, tr("持有 / 装备", "Qty / Worn"));
+        if (rows.empty())
+            txt(.025f, .2f, .49f, 18, kDim, tr("无匹配结果，试试全部物品", "No matches. Try All items."));
+        for (int i = 0; i < perPage && p + i < int(rows.size()); i++) {
+            auto key = rows[p + i];
+            const auto &item = db.items.at(key);
+            auto &s = lookup(*stock, key);
+            auto r = l.row(i);
+            if (index == p + i || marked.contains(key))
+                pill(c, r, index == p + i, alpha);
+            float y = .168f + i * .073f;
+            txt(.013f, y, .052f, 16, kGold,
+                std::string(marked.contains(key) ? "+ " : "") + (stars.contains(key) ? "★" : ""));
+            txt(.068f, y, .324f, 16, index == p + i ? kGold : s.count ? kWhite : kDim, item.name.get(en));
+            txt(.405f, y, .13f, 16, s.equipped ? kMint : kCyan,
+                n(s.count) + (item.gear ? " / " + n(s.equipped) : ""));
+        }
+        pill_button(c, l.page(0), tr("上一页", "Prev"), false, alpha, 15);
+        pill_button(c, l.page(1), tr("下一页", "Next"), false, alpha, 15);
+        txt(.158f, .925f, .257f, 15, kDim,
+            n(rows.empty() ? 0 : p / perPage + 1) + " / " + n((rows.size() + perPage - 1) / perPage) + "    ·    " +
+                n(rows.size()) + tr(" 项", " items"));
+        flat_panel(c, l.at(.567f, .094f, .43f, .895f), alpha);
+        auto info = [&](float y, std::string s, uint32_t color = kWhite, float size = 16.f) {
+            txt(.59f, y, .387f, size, color, std::move(s));
+        };
+        if (stage == Stage::Browse) {
+            if (id()) {
+                auto &t = db.items.at(id());
+                auto &s = lookup(*stock, id());
+                auto &g = category(t.category);
+                info(.127f, t.name.get(en), kGold, 21);
+                info(.193f, t.effect.cn.empty() ? t.name.get(!en) : t.effect.get(en), kDim, 15);
+                auto identity = std::string(en ? g.en : g.cn) + "   /   #" + n(id());
+                if (!s.serials.empty()) {
+                    identity += tr("   实例 ", "   Copies ");
+                    for (size_t i = 0; i < s.serials.size(); ++i)
+                        identity += (i ? "," : "") + n(s.serials[i]);
+                }
+                info(.257f, identity, kCyan);
+                auto maximum = cap(id());
+                info(.324f,
+                     tr("持有  ", "Owned  ") + n(s.count) +
+                         (maximum ? tr("     实际上限  ", "     Limit  ") + n(maximum) : ""),
+                     maximum && s.count > maximum ? kCoral : kWhite);
+                info(.393f,
+                     tr("基础价格  ", "Base price  ") + n(t.price) + " G    " + tr("稀有度  ", "Rarity  ") +
+                         n(t.rarity),
+                     kDim, 15);
+                std::string detail;
+                if (t.gear) {
+                    detail = tr("装备中 ", "Worn ") + n(s.equipped) + tr("   闲置 ", "   Spare ") +
+                             n(s.copies - s.equipped);
+                    for (auto owner : s.owners)
+                        detail += "  " + (db.owners.contains(owner) ? db.owners.at(owner).get(en) : "#" + n(owner));
+                } else if (maximum && s.count > maximum)
+                    detail = tr("已超限，商店可能拒绝购买", "Over limit. Shops may refuse sales.");
+                else
+                    detail = editable(id()) ? tr("可调整数量", "Editable stack")
+                                            : tr("受保护 · 仅查看", "Protected / read only");
+                info(.46f, detail, kMint, 15);
+            }
+            btn(0, stars.contains(id()) ? tr("取消收藏", "Unfavorite") : tr("收藏  N", "Favorite  N"));
+            btn(1, marked.contains(id()) ? tr("取消勾选", "Unselect") : tr("勾选  L", "Select  L"));
+            btn(2, tr("清空勾选", "Deselect all"));
+            btn(3, tr("我的收藏", "Favorites"));
+            btn(4, tr("已勾选  ", "Selected  ") + n(marked.size()));
+            btn(5, tr("撤销  R", "Undo  R"), !undo.lines.empty());
+            btn(6,
+                marked.empty() ? tr("调整数量", "Edit quantity")
+                               : tr("批量修改 ", "Batch edit ") + n(marked.size()),
+                true);
+            btn(7, tr("装备一览", "Equipped"));
+        } else if (stage == Stage::Edit) {
+            info(.13f,
+                 plan.lines.size() == 1 ? db.items.at(plan.lines[0].id).name.get(en)
+                                        : tr("批量设置  ", "Batch  ") + n(plan.lines.size()),
+                 kGold, 20);
+            info(.21f,
+                 over ? tr("LOGOS · 已有堆叠最高 999", "LOGOS / existing stacks to 999")
+                      : tr("正常模式 · 原生持有上限", "Normal / native limits"),
+                 over ? kCoral : kMint);
+            info(.29f, fill ? tr("补至各自上限", "Fill to limits") : tr("目标数量   ", "Target   ") + n(target),
+                 kWhite, 23);
+            if (plan.lines.size() == 1) {
+                const auto l1 = plan.lines.front();
+                info(.39f,
+                     tr("当前  ", "Current  ") + n(l1.before) + tr("    原生上限  ", "    Native limit  ") +
+                         n(cap(l1.id)),
+                     kCyan, 15);
+            } else
+                info(.39f, tr("补满会跳过已超限的物品", "Fill skips overfull stacks"), kCyan, 14);
+            info(.46f, tr("0 会移除物品，新增受原生上限约束", "Zero removes. New stacks use native limits."), kDim,
+                 15);
+            btn(0, "- " + n(amount(step)));
+            btn(1, "+ " + n(amount(step)));
+            btn(2, tr("步长  ", "Step  ") + n(amount(step)));
+            btn(3, tr("补满", "Fill"), fill);
+            btn(4, tr("清零", "Zero"));
+            btn(5, over ? tr("切回正常", "Normal") : tr("超限 Logos", "Logos"), over);
+            btn(6, tr("预览", "Preview"), true);
+            btn(7, tr("取消", "Cancel"));
+        } else {
+            info(.123f,
+                 stage == Stage::Pending ? tr("正在处理", "Applying")
+                 : reverting             ? tr("确认撤销", "Undo changes")
+                                         : tr("确认修改", "Review changes"),
+                 kGold, 20);
+            info(
+                .19f,
+                n(plan.lines.size()) + tr(" 项 · 20 秒内确认", " changes / 20s to confirm") +
+                    (plan.lines.size() > 4 ? "   " + n(reviewPage + 1) + "/" + n((plan.lines.size() + 3) / 4) : ""),
+                kCyan);
+            for (int i = 0; i < 4 && i + reviewPage * 4 < int(plan.lines.size()); i++) {
+                auto l1 = plan.lines[i + reviewPage * 4];
+                info(.26f + i * .064f, n(l1.before) + " → " + n(l1.after) + "   " + db.items.at(l1.id).name.get(en),
+                     kWhite, 15);
+            }
+            if (plan.lines.size() > 4) {
+                btn(4, tr("上一页", "Prev"));
+                btn(5, tr("下一页", "Next"));
+            }
+            btn(6, tr("备份并确认", "Back up & apply"), true);
+            btn(7, tr("取消", "Cancel"));
+        }
+        if (bridge.typing)
+            info(.915f, tr("拼音首字母 / 英文 / ID / Ctrl+V", "Initials / English / ID / Ctrl+V"), kCyan, 14);
+        else if (*status())
+            info(.915f, status(), kAmber, 14);
+        else if (stage == Stage::Edit)
+            info(.915f,
+                 tr("↑↓ 数量  ←→ 步长  N 补满  Del 清零  R 超限", "↑↓ Qty   ←→ Step   N Fill   Del Zero   R Logos"),
+                 kDim, 14);
+        else if (stage == Stage::Review && plan.lines.size() > 1)
+            info(.915f, tr("批量可能部分生效，备份仅含已存进度", "Partial edits possible. Backup is disk only."),
+                 kAmber, 14);
+        else if (stage == Stage::Browse)
+            info(.915f, tr("可搜名称、效果、装备者和物品 ID", "Search by name, effect, wearer or ID"), kDim, 14);
+        else
+            info(.915f, tr("备份仅包含已存盘进度", "Backup covers saved progress only"), kDim, 14);
+    }
+};
+Browser browser;
+std::mutex browser_mutex;
+} // namespace
+
+bool active() {
+    return bridge.open.load();
+}
+void sample(Ctx *c, uint64_t mb, uint64_t visit, uint64_t base, bool safe, bool supported) {
+    update({c, mb, reinterpret_cast<uint8_t *>(base)}, visit, safe, supported);
+}
+void poll_search(ui::RawHubPoll &hp) {
+    static thread_local std::array<bool, 256> held{};
+    if (!bridge.typing || !hp.focused || !ui::quick_hub_open()) {
+        held.fill(false);
+        held['H'] = hp.pure_view_down;
+        return;
+    }
+    auto down = [](int vk) { return (GetAsyncKeyState(vk) & 0x8000) != 0; };
+    std::string keys;
+    auto edge = [&](int vk) {
+        bool now = down(vk);
+        return std::exchange(held[vk], now) != now && now;
+    };
+    if (edge(VK_BACK))
+        keys += '\b';
+    if (edge(VK_SPACE))
+        keys += ' ';
+    hp.enter_down = down(VK_RETURN);
+    for (int vk = '0'; vk <= 'Z'; ++vk)
+        if ((vk <= '9' || vk >= 'A') && edge(vk)) {
+            if (down(VK_CONTROL)) {
+                if (vk == 'V')
+                    keys += char(22);
+            } else
+                keys += char(vk >= 'A' ? vk + 32 : vk);
+        }
+    if (!keys.empty()) {
+        std::lock_guard lock(bridge.mu);
+        if (bridge.typing)
+            bridge.input += keys;
+    }
+    hp.tab_prev_down = hp.tab_next_down = hp.language_down = hp.action_x_down = hp.action_l_down = false;
+    hp.pure_view_down = hp.hud_hide_down = hp.screenshot_down = hp.voice_drawer_down = hp.reset_view_down = false;
+}
+void init(std::function<bool()> backup, std::function<std::filesystem::path()> preferences) {
+    browser.backup = std::move(backup);
+    ui::HubModuleDesc d{};
+    d.id = "alvis_inventory";
+    d.title = "物品管理";
+    d.title_en = "Inventory";
+    d.order = 91;
+    d.subtitle = "Alvis   /   背包与装备";
+    d.subtitle_en = "Alvis   /   Inventory & equipment";
+    d.footer_hint =
+        "[←→] 分类  [↑↓] 选择  [H] 搜索  [Del/Y] 筛选  [U] 排序  [N/X] 收藏  [L/−] 勾选  [Enter/A] 编辑";
+    d.footer_en =
+        "[←→] Group   [↑↓] Item   [H] Search   [Del/Y] Filter   [U] Sort   [N/X] Star   [L/−] Select   [A] Edit";
+    d.on_open = [preferences] {
+        std::lock_guard lock(browser_mutex);
+        browser.file = preferences();
+        browser.open();
+    };
+    d.on_close = [] {
+        std::lock_guard lock(browser_mutex);
+        browser.close();
+    };
+    d.on_tick = [](float, bool) {
+        if (!bridge.open)
+            return;
+        std::lock_guard lock(browser_mutex);
+        browser.tick();
+    };
+    d.on_input = [](const ui::HubInputEvent &e, const Rect &r, float) {
+        std::lock_guard lock(browser_mutex);
+        return browser.input(e, r);
+    };
+    d.on_draw = [](const nxrt::gfx::CanvasBuildCtx &c, const Rect &r, float a) {
+        std::lock_guard lock(browser_mutex);
+        browser.draw(c, r, a);
+    };
+    ui::register_hub_module(std::move(d));
+}
+} // namespace xc2::inventory

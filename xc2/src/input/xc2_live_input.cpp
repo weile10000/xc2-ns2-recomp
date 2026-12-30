@@ -39,6 +39,7 @@
 
 #include "camera/xc2_freecam.h"
 #include "ui/xc2_quick_hub.h"
+#include "alvis/xc2_inventory.h"
 #include "voice/xc2_voice_overlay.h"
 #include "xc2_gfx_enhance.h"
 #include "xc2_nav_overlay.h"
@@ -748,6 +749,7 @@ void LiveInput::live(nxrt::hid::InputSnapshot &out) {
             hp.mouse_middle_down = down(VK_MBUTTON);
             hp.mouse_wheel_y = static_cast<float>(wheel.dy);
         }
+        xc2::inventory::poll_search(hp);
         xc2::ui::poll_quick_hub_input(hp);
     }
     // Synchronous lock-free InputArbiter routing before writing Guest Npad slots 0 & 9:
