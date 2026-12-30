@@ -87,6 +87,12 @@ int main() {
     };
     click(3); click(4); click(4); tick();
     assert(wallet[0] > spent && wallet[1] == 123);
+    assert(!p.inventory_edits.load());
+    send({.action_y=true});
+    assert(p.inventory_edits.load());
+    auto tb = logos::Panel::inventory_toggle_button({0,0,1200,600});
+    send({.mouse_in_safe=true,.mouse_x=tb.x+1,.mouse_y=tb.y+1,.mouse_click=true});
+    assert(!p.inventory_edits.load());
     for (auto lang : {ui::HubLanguage::Chinese, ui::HubLanguage::English}) {
         ui::hub_language.store(lang);
         labels.clear();

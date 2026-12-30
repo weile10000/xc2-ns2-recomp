@@ -50,6 +50,7 @@ class Panel {
 public:
     std::atomic<bool> active{false};
     std::atomic<bool> supported{false}; // set before the applet hook is installed
+    std::atomic<bool> inventory_edits{false}; // session toggle: unlocks Logos editing inside Inventory tab
 
     void open(const saves::logic::SavePreview& disk) {
         std::lock_guard lock(mu);
@@ -101,16 +102,23 @@ public:
     static Rect button(Rect r, int i) {
         return {r.x + r.w * (.04f + .155f * i), r.y + r.h * .66f, r.w * .145f, r.h * .095f};
     }
+    static Rect inventory_toggle_button(Rect r) {
+        return {r.x + r.w * .60f, r.y + r.h * .315f, r.w * .36f, r.h * .072f};
+    }
     template<class Backup>
     bool input(const ui::HubInputEvent& e, Rect r, Backup backup) {
         std::unique_lock lock(mu);
         if (!active || v.editor.status() == Result::Pending) return false;
         int hit = -1;
+        bool hit_inv_toggle = false;
         if (e.mouse_click && e.mouse_in_safe) {
             for (int i = 0; i < 6; ++i) {
                 const auto b = button(r,i);
                 if (e.mouse_x >= b.x && e.mouse_x < b.x+b.w && e.mouse_y >= b.y && e.mouse_y < b.y+b.h) hit = i;
             }
+            const auto tb = inventory_toggle_button(r);
+            if (e.mouse_x >= tb.x && e.mouse_x < tb.x + tb.w && e.mouse_y >= tb.y && e.mouse_y < tb.y + tb.h)
+                hit_inv_toggle = true;
         }
         if (v.editor.plan()) {
             if (e.cancel || hit == 5) { v.editor.cancel(); return true; }
@@ -128,6 +136,10 @@ public:
                     v.deadline = Clock::now() + std::chrono::seconds(1);
                 }
             }
+            return true;
+        }
+        if (hit_inv_toggle || e.action_y) {
+            inventory_edits.store(!inventory_edits.load());
             return true;
         }
         if (!v.live.writable || e.cancel) return false;
@@ -175,8 +187,13 @@ public:
                 + tr("    晶片种类 ","    Chips ") + number(s.chips) + tr("    收纳包种类 ","    Pouch ") + number(s.pouch);
             label_at(x+.018f,.212f,.41f,16,kDim,info);
         }
-        label_at(.04f,.34f,.92f,19,kGold,plan && plan->undo ? tr("LOGOS   /   撤销金额","LOGOS   /   RESTORE BALANCE") :
+        label_at(.04f,.34f,.54f,19,kGold,plan && plan->undo ? tr("LOGOS   /   撤销金额","LOGOS   /   RESTORE BALANCE") :
                  tr("LOGOS   /   目标金额","LOGOS   /   TARGET BALANCE"));
+        const bool inv_on = inventory_edits.load();
+        pill_button(c, inventory_toggle_button(r),
+                    inv_on ? tr("物品修改：已开启 [Y]", "Item edits: ON [Y]")
+                           : tr("物品修改：只读 [Y]", "Item edits: OFF [Y]"),
+                    inv_on, alpha, 15);
         const auto digits = number(1000000000u + (plan ? plan->target : s.target)).substr(1);
         for (int i = 0; i < 9; ++i)
             pill_button(c,{r.x+r.w*(.04f+i*.103f),r.y+r.h*.41f,r.w*.094f,r.h*.12f},

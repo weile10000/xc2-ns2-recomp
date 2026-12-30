@@ -611,7 +611,8 @@ void wrap_game_applet_update(::Ctx* c) {
                     logos::panel.sample(mb, visit, base, writable, g.codex_prog);
                 }
                 if (inventory::active())
-                    inventory::sample(c, mb, visit, base, writable, logos::panel.supported.load());
+                    inventory::sample(c, mb, visit, base, writable, logos::panel.supported.load(),
+                                      logos::panel.inventory_edits.load());
             }
         }
 
@@ -3798,14 +3799,17 @@ void init(SaveInitDeps deps) {
         logos::panel.draw(c, r, a);
     };
     ui::register_hub_module(std::move(alvis_tab));
-    inventory::init(backup, [] {
-        auto& state = mod();
-        std::lock_guard lock(state.mu);
-        refresh_paths_locked(state);
-        auto path = state.save_root;
-        path += "_codex";
-        return path / "alvis_favorites.txt";
-    });
+    inventory::init(
+        backup,
+        [] {
+            auto& state = mod();
+            std::lock_guard lock(state.mu);
+            refresh_paths_locked(state);
+            auto path = state.save_root;
+            path += "_codex";
+            return path / "alvis_favorites.txt";
+        },
+        [] { return logos::panel.inventory_edits.load(); });
     NXLOG_I(kTag, "modern multi-slot save manager registered (32 manual + 5 autosave)");
 }
 

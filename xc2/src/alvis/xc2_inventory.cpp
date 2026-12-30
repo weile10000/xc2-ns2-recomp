@@ -461,7 +461,7 @@ struct Bridge {
     std::array<bool, 256> held{};
     bool rearm = false;
 } bridge;
-void update(const Native &native, uint64_t visit, bool safe, bool supported) {
+void update(const Native &native, uint64_t visit, bool safe, bool supported, bool logos_enabled) {
     auto &b = bridge;
     std::unique_lock lock(b.mu, std::try_to_lock);
     if (!lock || !b.open)
@@ -494,8 +494,8 @@ void update(const Native &native, uint64_t visit, bool safe, bool supported) {
     if (b.request) {
         auto plan = std::move(*b.request);
         b.request.reset();
-        bool valid =
-            b.gate == Gate::Ready && now <= b.expires && plan.valid(alvis::Title::XC2, b.epoch, snap.stock);
+        bool valid = logos_enabled && b.gate == Gate::Ready && now <= b.expires &&
+                     plan.valid(alvis::Title::XC2, b.epoch, snap.stock);
         if (valid)
             for (auto l : plan.lines) {
                 // Re-check the title-specific whitelist on the game thread.
@@ -590,6 +590,8 @@ struct Browser {
     bool over = false, fill = false, reverting = false;
     int step = 0;
     std::function<bool()> backup;
+    std::function<bool()> logos_enabled = [] { return false; };
+    bool edits_allowed() const { return logos_enabled && logos_enabled(); }
     uint32_t id() const { return index >= 0 && index < int(rows.size()) ? rows[index] : 0; }
     uint32_t cap(uint32_t key) const {
         auto i = limits.find(key);
@@ -718,6 +720,17 @@ struct Browser {
             }
             cancel(result);
         }
+        if (!edits_allowed()) {
+            if (!marked.empty() || !undo.lines.empty() || stage != Stage::Browse || q.filter == Filter::Marked) {
+                marked.clear();
+                undo = {};
+                if (stage != Stage::Browse)
+                    cancel();
+                if (q.filter == Filter::Marked)
+                    q.filter = Filter::Owned;
+                rebuild(true);
+            }
+        }
         if (!undo.lines.empty() && !undo.valid(alvis::Title::XC2, epoch, *stock))
             undo = {};
         if ((stage == Stage::Edit || stage == Stage::Review) &&
@@ -752,7 +765,7 @@ struct Browser {
         rebuild(true);
     }
     void mark() {
-        if (!id())
+        if (!edits_allowed() || !id())
             return;
         if (!marked.erase(id())) {
             if (!editable(id())) {
@@ -770,6 +783,8 @@ struct Browser {
     }
     void start(bool restore) {
         msg = {};
+        if (!edits_allowed())
+            return;
         if (gate != Gate::Ready) {
             msg = Message::Refused;
             return;
@@ -944,6 +959,8 @@ struct Browser {
         }
         if (e.action_y || hit(l.tool(1))) {
             q.filter = Filter((int(q.filter) + 1) % int(Filter::Count));
+            if (!edits_allowed() && q.filter == Filter::Marked)
+                q.filter = Filter((int(q.filter) + 1) % int(Filter::Count));
             rebuild();
             msg = {};
         }
@@ -953,29 +970,46 @@ struct Browser {
         }
         if (e.action_x || a == 0)
             favorite();
-        if (e.action_l || a == 1)
-            mark();
-        if (a == 2) {
-            marked.clear();
-            rebuild(true);
-        }
-        if (a == 3) {
-            q.filter = Filter::Favorites;
-            rebuild();
-        }
-        if (a == 4) {
-            q.filter = Filter::Marked;
-            rebuild();
-        }
-        if (a == 5 || e.reset_view)
-            start(true);
-        if (a == 6 || e.confirm)
-            start(false);
-        if (a == 7) {
-            q.filter = Filter::Equipped;
-            q.category = 0;
-            group = 0;
-            rebuild();
+        if (edits_allowed()) {
+            if (e.action_l || a == 1)
+                mark();
+            if (a == 2) {
+                marked.clear();
+                rebuild(true);
+            }
+            if (a == 3) {
+                q.filter = Filter::Favorites;
+                rebuild();
+            }
+            if (a == 4) {
+                q.filter = Filter::Marked;
+                rebuild();
+            }
+            if (a == 5 || e.reset_view)
+                start(true);
+            if (a == 6 || e.confirm)
+                start(false);
+            if (a == 7) {
+                q.filter = Filter::Equipped;
+                q.category = 0;
+                group = 0;
+                rebuild();
+            }
+        } else {
+            if (a == 1) {
+                q.filter = Filter::Favorites;
+                rebuild();
+            }
+            if (a == 2) {
+                q.filter = Filter::Equipped;
+                q.category = 0;
+                group = 0;
+                rebuild();
+            }
+            if (a == 3) {
+                q.filter = q.filter == Filter::All ? Filter::Owned : Filter::All;
+                rebuild();
+            }
         }
         if (!rows.empty()) {
             int p = index / perPage * perPage;
@@ -1073,16 +1107,18 @@ struct Browser {
         txt(.399f, .098f, .14f, 15, kDim, tr("持有 / 装备", "Qty / Worn"));
         if (rows.empty())
             txt(.025f, .2f, .49f, 18, kDim, tr("无匹配结果，试试全部物品", "No matches. Try All items."));
+        const bool allow_edit = edits_allowed();
         for (int i = 0; i < perPage && p + i < int(rows.size()); i++) {
             auto key = rows[p + i];
             const auto &item = db.items.at(key);
             auto &s = lookup(*stock, key);
             auto r = l.row(i);
-            if (index == p + i || marked.contains(key))
+            const bool is_marked = allow_edit && marked.contains(key);
+            if (index == p + i || is_marked)
                 pill(c, r, index == p + i, alpha);
             float y = .168f + i * .073f;
             txt(.012f, y, .045f, 15, kGold,
-                std::string(marked.contains(key) ? "+" : "") + (stars.contains(key) ? "★" : ""));
+                std::string(is_marked ? "+" : "") + (stars.contains(key) ? "★" : ""));
             const float icon_sz = r.h * 0.62f;
             draw_category_icon(c, area.x + area.w * .058f, r.y + (r.h - icon_sz) * 0.5f, icon_sz, item.category, en,
                                alpha);
@@ -1129,22 +1165,31 @@ struct Browser {
                         detail += "  " + (db.owners.contains(owner) ? db.owners.at(owner).get(en) : "#" + n(owner));
                 } else if (maximum && s.count > maximum)
                     detail = tr("已超限，商店可能拒绝购买", "Over limit. Shops may refuse sales.");
+                else if (!allow_edit)
+                    detail = tr("只读浏览 · 修改请前往 Alvis 开启", "Read only · Enable edits in Alvis");
                 else
-                    detail = editable(id()) ? tr("可调整数量", "Editable stack")
+                    detail = editable(id()) ? tr("LOGOS · 可调整数量", "LOGOS · Editable stack")
                                             : tr("受保护 · 仅查看", "Protected / read only");
-                info(.46f, detail, kMint, 15);
+                info(.46f, detail, allow_edit && editable(id()) ? kGold : kMint, 15);
             }
-            btn(0, stars.contains(id()) ? tr("取消收藏", "Unfavorite") : tr("收藏  N", "Favorite  N"));
-            btn(1, marked.contains(id()) ? tr("取消勾选", "Unselect") : tr("勾选  L", "Select  L"));
-            btn(2, tr("清空勾选", "Deselect all"));
-            btn(3, tr("我的收藏", "Favorites"));
-            btn(4, tr("已勾选  ", "Selected  ") + n(marked.size()));
-            btn(5, tr("撤销  R", "Undo  R"), !undo.lines.empty());
-            btn(6,
-                marked.empty() ? tr("调整数量", "Edit quantity")
-                               : tr("批量修改 ", "Batch edit ") + n(marked.size()),
-                true);
-            btn(7, tr("装备一览", "Equipped"));
+            if (allow_edit) {
+                btn(0, stars.contains(id()) ? tr("取消收藏", "Unfavorite") : tr("收藏  N", "Favorite  N"));
+                btn(1, marked.contains(id()) ? tr("取消勾选", "Unselect") : tr("勾选  L", "Select  L"));
+                btn(2, tr("清空勾选", "Deselect all"));
+                btn(3, tr("我的收藏", "Favorites"));
+                btn(4, tr("已勾选  ", "Selected  ") + n(marked.size()));
+                btn(5, tr("撤销  R", "Undo  R"), !undo.lines.empty());
+                btn(6,
+                    marked.empty() ? tr("调整数量", "Edit quantity")
+                                   : tr("批量修改 ", "Batch edit ") + n(marked.size()),
+                    true);
+                btn(7, tr("装备一览", "Equipped"));
+            } else {
+                btn(0, stars.contains(id()) ? tr("取消收藏", "Unfavorite") : tr("收藏  N", "Favorite  N"));
+                btn(1, tr("我的收藏", "Favorites"));
+                btn(2, tr("装备一览", "Equipped"));
+                btn(3, q.filter == Filter::All ? tr("只看已持有", "Owned only") : tr("查看全部", "All items"));
+            }
         } else if (stage == Stage::Edit) {
             info(.13f,
                  plan.lines.size() == 1 ? db.items.at(plan.lines[0].id).name.get(en)
@@ -1221,8 +1266,8 @@ std::mutex browser_mutex;
 bool active() {
     return bridge.open.load();
 }
-void sample(Ctx *c, uint64_t mb, uint64_t visit, uint64_t base, bool safe, bool supported) {
-    update({c, mb, reinterpret_cast<uint8_t *>(base)}, visit, safe, supported);
+void sample(Ctx *c, uint64_t mb, uint64_t visit, uint64_t base, bool safe, bool supported, bool logos_enabled) {
+    update({c, mb, reinterpret_cast<uint8_t *>(base)}, visit, safe, supported, logos_enabled);
 }
 template <class Down> static void poll_search_keys(ui::RawHubPoll &hp, Down down) {
     if (!bridge.typing)
@@ -1261,8 +1306,10 @@ template <class Down> static void poll_search_keys(ui::RawHubPoll &hp, Down down
 void poll_search(ui::RawHubPoll &hp) {
     poll_search_keys(hp, [](int vk) { return (GetAsyncKeyState(vk) & 0x8000) != 0; });
 }
-void init(std::function<bool()> backup, std::function<std::filesystem::path()> preferences) {
+void init(std::function<bool()> backup, std::function<std::filesystem::path()> preferences,
+          std::function<bool()> logos_enabled) {
     browser.backup = std::move(backup);
+    browser.logos_enabled = std::move(logos_enabled);
     ui::HubModuleDesc d{};
     d.id = "alvis_inventory";
     d.title = "物品管理";
@@ -1271,9 +1318,9 @@ void init(std::function<bool()> backup, std::function<std::filesystem::path()> p
     d.subtitle = "Alvis   /   背包与装备";
     d.subtitle_en = "Alvis   /   Inventory & equipment";
     d.footer_hint =
-        "[←→] 分类  [↑↓] 选择  [H] 搜索  [Del/Y] 筛选  [U] 排序  [N/X] 收藏  [L/−] 勾选  [Enter/A] 编辑";
+        "[←→] 分类  [↑↓] 选择  [H] 搜索  [Del/Y] 筛选  [U] 排序  [N/X] 收藏";
     d.footer_en =
-        "[←→] Group   [↑↓] Item   [H] Search   [Del/Y] Filter   [U] Sort   [N/X] Star   [L/−] Select   [A] Edit";
+        "[←→] Group   [↑↓] Item   [H] Search   [Del/Y] Filter   [U] Sort   [N/X] Star";
     d.on_open = [preferences] {
         std::lock_guard lock(browser_mutex);
         browser.file = preferences();

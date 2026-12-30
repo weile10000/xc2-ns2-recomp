@@ -144,10 +144,12 @@ int main() {
     Browser b;
     int backups = 0;
     bool ok = true;
+    bool logos_on = false;
     b.backup = [&] {
         ++backups;
         return ok;
     };
+    b.logos_enabled = [&] { return logos_on; };
     for (unsigned i = 1; i <= 3; i++) {
         auto &t = b.db.items[40000 + i];
         t.id = 40000 + i;
@@ -166,7 +168,7 @@ int main() {
     uint64_t visit = 1;
     auto tick = [&](bool safe = true) {
         bridge.next = {};
-        sample(&ctx, mb, visit, uint64_t(base), safe, true);
+        sample(&ctx, mb, visit, uint64_t(base), safe, true, logos_on);
         b.tick();
     };
     auto draw = [&] { b.draw({}, {0, 0, 932, 540}, 1); };
@@ -175,6 +177,14 @@ int main() {
     tick();
     tick();
     assert(b.rows.size() == 2 && b.cap(40001) == 10);
+    // Default read-only mode: mark/start/writes are gated off until Logos enables inventory edits.
+    draw();
+    b.mark();
+    assert(b.marked.empty());
+    b.start(false);
+    assert(b.stage == Stage::Browse);
+    logos_on = true;
+    tick();
     draw();
     b.start(false);
     b.target = 100;
@@ -255,6 +265,13 @@ int main() {
     tick(false);
     b.start(false);
     assert(b.stage == Stage::Browse);
+    // Turning Logos off clears any pending marks/undo and returns to read-only.
+    tick(true);
+    b.mark();
+    assert(!b.marked.empty());
+    logos_on = false;
+    tick(true);
+    assert(b.marked.empty() && b.undo.lines.empty() && b.stage == Stage::Browse);
     mode[2] = 1;
     tick();
     assert(b.stock->empty());
