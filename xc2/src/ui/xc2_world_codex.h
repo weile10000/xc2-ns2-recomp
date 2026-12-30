@@ -781,6 +781,7 @@ struct Index {
     std::unordered_map<uint32_t, Text> driver_arts;
     std::unordered_map<uint32_t, BladeCombatInfo> blade_combat;
     std::unordered_map<uint32_t, WeaponStatInfo> weapon_stats;
+    std::map<uint32_t, std::array<uint32_t, 38>> chip_weapons;
     std::unordered_map<uint32_t, Text> wpn_type_names;
 };
 
@@ -2876,7 +2877,10 @@ inline Index load_index() {
                         char col[24]{};
                         std::snprintf(col, sizeof col, "CreateWpn%d", k);
                         const uint32_t wid = t_chip.number(i, col);
-                        if (wid) wpn_to_chip.try_emplace(wid, cid, cname);
+                        if (wid) {
+                            index.chip_weapons[cid][k - 1] = wid;
+                            wpn_to_chip.try_emplace(wid, cid, cname);
+                        }
                     }
                 }
             }

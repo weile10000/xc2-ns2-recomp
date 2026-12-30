@@ -434,6 +434,80 @@ struct Native {
         *ctx = saved;
         return result;
     }
+    // Retail manual-use actions. Never enter either mutator with zero stock:
+    // the pouch path may clear a slot and the chip path can still change the weapon.
+    ReplaceResult replace(const Replacement &p) const {
+        constexpr auto no = ReplaceResult::Refused;
+        auto u16 = [&](size_t off) {
+            uint16_t v;
+            std::memcpy(&v, base + off, 2);
+            return v;
+        };
+        auto available = [&](std::initializer_list<uint32_t> entries) {
+            for (auto rva : entries)
+                if (!nxrt::fn_lookup(mb + rva)) return false;
+            return true;
+        };
+        if (!p.count || p.count > 999 || !p.owner || p.before == p.after) return no;
+        bool applied = false;
+        if (p.weapon_type) {
+            if (p.item < 10001 || p.item > 10100 || p.weapon_type > 38 || !p.before ||
+                !p.after || p.after > 65535 || p.slot || !available({0x287810, 0x287870, 0x360ab0}))
+                return no;
+            // Match the retail slot mapping; reject the native fallback to slot zero.
+            size_t index;
+            if ((p.owner >= 1001 && p.owner <= 1013) || (p.owner >= 1197 && p.owner <= 1422))
+                index = p.owner - 1001;
+            else if (p.owner >= 1014 && p.owner <= 1189)
+                index = p.owner - 994;
+            else return no;
+            const size_t off = codex::kBaseOffBladeTable + index * codex::kBladeSlotStride;
+            if (!u16(off) || u16(off + 6) != p.owner || base[off + 0x821] != p.weapon_type ||
+                u16(off + 0x82c) != p.before || count(p.item) != p.count ||
+                call(0x287810, p.owner) != p.before || call(0x287870, p.owner, p.item) != p.after)
+                return no;
+            call(0x360ab0, p.owner, p.item);
+            applied = u16(off + 0x82c) == p.after && call(0x287810, p.owner) == p.after;
+        } else {
+            if (p.owner > 16 || p.slot >= 3 || p.item < 40001 || p.item > 40500 ||
+                p.after != p.item || !available({0x362d40, 0x362ef0, 0x362da0})) return no;
+            const auto off = codex::kBaseOffDrivers + (p.owner - 1) * codex::kDriverStride;
+            const auto slot = off + 0x570 + p.slot * 8;
+            if (!u16(off + 12) || u16(off + 14) != p.owner || !base[slot + 6] ||
+                u16(slot + 4) != p.before || count(p.item) != p.count) return no;
+            const auto saved = *ctx;
+            auto invoke = [&](uint32_t fn, uint64_t arg) {
+                *ctx = saved;
+                ctx->x[0] = p.owner;
+                ctx->x[1] = p.slot;
+                ctx->x[2] = arg;
+                nxrt::dispatch_call(ctx, mb + fn);
+                auto result = ctx->x[0];
+                *ctx = saved;
+                return result;
+            };
+            // Match the menu: copy the existing 8-byte slot, replace only the ID.
+            // Reserve guest stack space above the callee's frame.
+            const auto scratch = (saved.x[31] & ~0xfull) - 16;
+            if (!nxrt::mem::is_mapped(scratch, 16) ||
+                invoke(0x362d40, 0) != reinterpret_cast<uint64_t>(base + slot) ||
+                !(invoke(0x362ef0, p.item) & 1)) return no;
+            auto *buf = reinterpret_cast<uint8_t *>(scratch);
+            const uint16_t id = uint16_t(p.item);
+            std::memcpy(buf, base + slot, 8);
+            std::memcpy(buf + 4, &id, 2);
+            ctx->x[31] = scratch;
+            ctx->x[0] = p.owner;
+            ctx->x[1] = p.slot;
+            ctx->x[2] = scratch;
+            nxrt::dispatch_call(ctx, mb + 0x362da0);
+            *ctx = saved;
+            float seconds;
+            std::memcpy(&seconds, base + slot, 4);
+            applied = u16(slot + 4) == id && base[slot + 6] && std::isfinite(seconds) && seconds > 0;
+        }
+        return applied && count(p.item) == p.count - 1 ? ReplaceResult::Applied : ReplaceResult::Mismatch;
+    }
     uint32_t cap(uint32_t id) const {
         auto v = call(0x35ec20, id);
         return v > 0 && v <= 1023 ? v : 0;
@@ -601,7 +675,10 @@ enum class Message {
 enum class Gate { Waiting, Unsupported, NoField, Busy, Conflict, Ready };
 struct Bridge {
     std::mutex mu;
-    std::atomic<bool> open{false}, gear_open{false}, typing{false};
+    std::atomic<bool> open{false}, gear_open{false}, typing{false}, status_open{false};
+    std::optional<Replacement> replacement;
+    ReplaceResult replace_result{};
+    Clock::time_point replace_until{};
     std::shared_ptr<const Holdings> stock;
     std::shared_ptr<const std::vector<alvis::loadout::EquippedSlot>> equipped_slots;
     std::shared_ptr<const Selection> party_owners;
@@ -625,10 +702,10 @@ struct Bridge {
 void update(const Native &native, uint64_t visit, bool safe, bool supported, bool logos_enabled) {
     auto &b = bridge;
     std::unique_lock lock(b.mu, std::try_to_lock);
-    if (!lock || (!b.open && !b.gear_open))
+    if (!lock || (!b.open && !b.gear_open && !b.status_open))
         return;
     auto now = Clock::now();
-    if (!b.request && !b.loadout_request && !b.sell_request && now < b.next && visit == b.lastVisit &&
+    if (!b.request && !b.loadout_request && !b.sell_request && !b.replacement && now < b.next && visit == b.lastVisit &&
         (!b.lastBase || uint64_t(native.base) == b.lastBase))
         return;
     b.next = now + std::chrono::milliseconds(250);
@@ -649,6 +726,16 @@ void update(const Native &native, uint64_t visit, bool safe, bool supported, boo
              : !native.ready()              ? Gate::Unsupported
                                             : Gate::Ready;
     b.limits.clear();
+    if (b.replacement) {
+        const auto p = *b.replacement;
+        b.replacement.reset();
+        const bool valid = b.status_open && b.gate == Gate::Ready && p.epoch == b.epoch &&
+                           now <= b.replace_until && !b.request && !b.sell_request && !b.loadout_request;
+        b.replace_result = valid ? native.replace(p) : ReplaceResult::Refused;
+        NXLOG_I("alvis", "status replacement owner=%u item=%u slot=%u result=%d",
+                p.owner, p.item, p.slot, int(b.replace_result));
+    }
+    if (!b.open && !b.gear_open) return;
     auto snap = live ? inspect(native.base) : Snapshot{};
     if (b.gate == Gate::Ready)
         for (auto id : b.interest)
@@ -2705,7 +2792,7 @@ std::mutex browser_mutex;
 } // namespace
 
 bool active() {
-    return bridge.open.load() || bridge.gear_open.load();
+    return bridge.open.load() || bridge.gear_open.load() || bridge.status_open.load();
 }
 void sample(Ctx *c, uint64_t mb, uint64_t visit, uint64_t base, bool safe, bool supported, bool logos_enabled) {
     update({c, mb, reinterpret_cast<uint8_t *>(base)}, visit, safe, supported, logos_enabled);
@@ -2787,6 +2874,36 @@ void init(std::function<bool()> backup, std::function<std::filesystem::path()> p
         browser.draw(c, r, a);
     };
     ui::register_hub_module(std::move(d));
+}
+void status_active(bool open) {
+    std::lock_guard lock(bridge.mu);
+    if (bridge.status_open == open) return;
+    bridge.status_open = open;
+    bridge.replacement.reset();
+    bridge.replace_result = ReplaceResult::Idle;
+    bridge.next = {};
+    if (open) bridge.gate = Gate::Waiting;
+}
+uint64_t status_epoch() {
+    std::lock_guard lock(bridge.mu);
+    return bridge.status_open && bridge.gate == Gate::Ready ? bridge.epoch : 0;
+}
+ReplaceResult replacement_result() {
+    std::lock_guard lock(bridge.mu);
+    return bridge.replace_result;
+}
+ReplaceResult submit_replacement(const Replacement &p) {
+    std::lock_guard lock(browser_mutex);
+    if (!p.epoch || status_epoch() != p.epoch || replacement_result() == ReplaceResult::Pending)
+        return ReplaceResult::Refused;
+    if (!browser.backup || !browser.backup()) return ReplaceResult::NoBackup;
+    std::lock_guard bl(bridge.mu);
+    if (!bridge.status_open || bridge.epoch != p.epoch || bridge.gate != Gate::Ready ||
+        bridge.request || bridge.sell_request || bridge.loadout_request || bridge.replacement)
+        return ReplaceResult::Refused;
+    bridge.replacement = p;
+    bridge.replace_until = Clock::now() + std::chrono::seconds(2);
+    return bridge.replace_result = ReplaceResult::Pending;
 }
 void open_gear_drawer() {
     std::lock_guard lock(browser_mutex);

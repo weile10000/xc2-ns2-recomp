@@ -14,6 +14,9 @@
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <chrono>
+#include <optional>
+#include <tuple>
 #include <cstdio>
 #include <memory>
 #include <mutex>
@@ -996,8 +999,8 @@ struct StandaloneWardrobePanel {
     bool status_open() const { return active_drawer() == Drawer::FittingStatus; }
     bool gear_drawer_was_open = false;
 
-    // Read-only [Status] drawer state (Drawer::FittingStatus)
-    int status_tab = 0;               // 0=Overview (Chip/Pouch/Arts), 1=Affinity Chart
+    // [Status] drawer state (Drawer::FittingStatus)
+    int status_tab = 0;               // 0=Overview, 1=Affinity Chart, 2=Replacement
     bool status_incomplete_only = true;
     int status_scroll = 0;
     int status_affinity_sel = 0;
@@ -1213,6 +1216,184 @@ struct StandaloneWardrobePanel {
         return rows;
     }
 
+    using Plan = xc2::inventory::Replacement;
+    using Result = xc2::inventory::ReplaceResult;
+    struct Choice {
+        Plan plan;
+        std::string name, current, detail, effect;
+    };
+    int replace_slot = 0, replace_index = 0;
+    std::optional<Plan> review;
+    std::chrono::steady_clock::time_point review_until{};
+    Result feedback = Result::Idle;
+
+    void reset_picker() {
+        review.reset();
+        replace_index = replace_slot = 0;
+        feedback = Result::Idle;
+    }
+    // Rebuild formatted options only when the live snapshot, selection or safety gate changes.
+    using ChoiceKey = std::tuple<uint64_t, uint64_t, uint64_t, uint32_t, int, bool, bool>;
+    std::optional<ChoiceKey> choice_key;
+    std::vector<Choice> cached_choices;
+    std::vector<Choice> choices(const CodexStore &store, uint32_t oid, bool drv, uint64_t epoch) const {
+        std::vector<Choice> rows;
+        const auto &live = store.live_prog;
+        const auto &db = store.index;
+        if (!oid || !live.valid || live.is_torna || !live.in_game) return rows;
+        const bool en = ui::hub_english();
+        if (drv) {
+            auto it = live.driver_status.find(oid);
+            if (it == live.driver_status.end()) return rows;
+            const auto &slots = it->second.pouch;
+            const auto &slot = slots[replace_slot];
+            if (!slot.unlocked) return rows;
+            auto old = db.shops.pouch_items.find(slot.item_id);
+            if (slot.item_id && old == db.shops.pouch_items.end()) return rows;
+            const std::string current = slot.item_id ? old->second.name.get(en) : tr("空", "Empty");
+            for (auto [id, n] : live.owned_pouch) {
+                auto item = db.shops.pouch_items.find(id);
+                if (!n || item == db.shops.pouch_items.end() ||
+                    std::any_of(slots.begin(), slots.end(), [id](auto &v) { return v.item_id == id; })) continue;
+                const auto &p = item->second;
+                rows.push_back({{epoch, oid, unsigned(replace_slot), id, n, slot.item_id, id, 0},
+                    p.name.get(en), current, p.category.get(en) + "  ·  " + std::to_string(p.duration_min) +
+                    tr(" 分钟  ·  基础信赖 +", " min  ·  Base trust +") + std::to_string(p.trust), p.effects.get(en)});
+            }
+        } else {
+            auto it = live.blade_status.find(oid);
+            if (it == live.blade_status.end()) return rows;
+            const auto wt = it->second.weapon_type;
+            auto old = db.weapon_stats.find(it->second.wpn_id);
+            if (!wt || wt > 38 || old == db.weapon_stats.end()) return rows;
+            const auto &a = old->second;
+            auto diff = [](int x, int y) { return std::to_string(x) + "→" + std::to_string(y); };
+            for (auto [id, n] : live.owned_chips) {
+                auto item = db.shops.chips.find(id);
+                auto map = db.chip_weapons.find(id);
+                if (!n || item == db.shops.chips.end() || map == db.chip_weapons.end()) continue;
+                auto wid = map->second[wt - 1];
+                auto next = db.weapon_stats.find(wid);
+                if (!wid || wid == it->second.wpn_id || next == db.weapon_stats.end()) continue;
+                const auto &b = next->second;
+                rows.push_back({{epoch, oid, 0, id, n, it->second.wpn_id, wid, wt},
+                    item->second.name.get(en), a.name.get(en), b.name.get(en),
+                    tr("攻击 ", "ATK ") + diff(a.damage, b.damage) + tr("   暴击 ", "   Crit ") +
+                    diff(a.crit_rate, b.crit_rate) + tr("%   格挡 ", "%   Block ") + diff(a.guard_rate, b.guard_rate) + "%"});
+            }
+        }
+        std::sort(rows.begin(), rows.end(), [](const Choice &a, const Choice &b) { return a.plan.item < b.plan.item; });
+        return rows;
+    }
+
+    // Shared layout for drawing and hit testing. Confirmation is tied to the complete preview, never a row index.
+    void replacement_picker(const CodexStore &store, uint32_t oid, bool drv, Rect box, float y, float s,
+                const Canvas *canvas, const Event *event, float alpha) {
+        const float x = box.x + 12*s, w = box.w - 24*s, bottom = box.y + box.h;
+        auto pill = [&](Rect r, const std::string &name, bool selected) {
+            if (canvas) ui::sdf::mini_pill(*canvas, r, name, selected, alpha);
+            return event && hit_click(*event, r);
+        };
+        auto label = [&](float top, const std::string &text, uint32_t color) {
+            if (canvas) ui::sdf::label(*canvas, x, top, 12.f, color, text, w);
+        };
+        if (drv) {
+            auto it = store.live_prog.driver_status.find(oid);
+            if (it == store.live_prog.driver_status.end()) {
+                label(y, tr("该御刃者未入队", "Driver not in party"), kDim);
+                return;
+            }
+            for (int i = 0; i < 3; ++i) {
+                auto &slot = it->second.pouch[i];
+                auto name = std::string(tr("槽 ", "Slot ")) + std::to_string(i+1);
+                if (!slot.unlocked) name += tr(" · 锁定", " · Locked");
+                if (pill({x+i*w/3, y, w/3-2*s, 22*s}, name, replace_slot == i)) {
+                    reset_picker();
+                    replace_slot = i;
+                    return;
+                }
+            }
+            y += 28*s;
+        }
+        const auto epoch = xc2::inventory::status_epoch();
+        const ChoiceKey key{store.data_rev, store.state_rev, epoch, oid, replace_slot, drv, ui::hub_english()};
+        if (choice_key != key) {
+            cached_choices = choices(store, oid, drv, epoch);
+            choice_key = key;
+        }
+        const auto &rows = cached_choices;
+        const int n = int(rows.size());
+        const int vis = std::max(1, int((bottom - y - 130*s)/(25*s)));
+        const int idx = std::clamp(replace_index, 0, std::max(0,n-1));
+        const int first = std::clamp(idx-vis/2, 0, std::max(0,n-vis));
+        const auto now = std::chrono::steady_clock::now();
+        const auto state = xc2::inventory::replacement_result();
+        const auto result = state == Result::Pending || feedback == Result::Pending ? state : feedback;
+        if (review && (now > review_until || !n || rows[idx].plan != *review)) {
+            review.reset();
+            feedback = Result::Refused;
+            if (event) return;
+        }
+        if (event && !review && (event->up || event->down || event->mouse_wheel_y)) {
+            int delta = int(event->down) - int(event->up) + int(event->mouse_wheel_y < 0) - int(event->mouse_wheel_y > 0);
+            replace_index = std::clamp(idx + delta, 0, std::max(0,n-1));
+            feedback = Result::Idle;
+            return;
+        }
+        if (!n) label(y, tr("没有可替换的库存，或当前目标不可用", "No compatible stock or unavailable target"), kDim);
+        for (int i = first; i < std::min(n, first + vis); ++i) {
+            const auto &r = rows[i];
+            if (pill({x,y+(i-first)*25*s,w,23*s}, r.name + "   ×" + std::to_string(r.plan.count), i == idx)) {
+                review.reset();
+                replace_index = i;
+                feedback = Result::Idle;
+                return;
+            }
+        }
+        if (n) {
+            const auto &r = rows[idx];
+            const auto count = std::to_string(r.plan.count) + "→" + std::to_string(r.plan.count - 1);
+            label(bottom-126*s, (review ? tr("库存 ", "Stock ") + count :
+                  std::to_string(idx+1)+"/"+std::to_string(n))+"   "+r.current+" → "+r.name, kCyan);
+            label(bottom-108*s, r.detail, kWhite);
+            label(bottom-90*s, r.effect, kMint);
+            const bool ready = r.plan.epoch && result != Result::Pending;
+            if (!review) {
+                label(bottom-71*s, drv ? tr("同一物品不能重复放入 · ← → 切换槽位", "No duplicate items · ← → Change slot")
+                                       : tr("显示武器基础值 · 外观幻化保持不变", "Base weapon stats · Appearance overrides stay active"), kDim);
+            }
+            if (review) {
+                label(bottom-71*s, drv ? tr("消耗 1 件，原效果及剩余时间将被覆盖", "Uses one item. Replaces the current effect and timer.")
+                                       : tr("消耗 1 枚，旧晶片不会返还", "Uses one chip. The old chip will be lost."), kWarn);
+            }
+            const bool press = pill({x,bottom-49*s,w,23*s},
+                !ready ? tr("等待安全的探索状态", "Waiting for safe field state") :
+                review ? tr("确认替换 · 自动备份", "Confirm replacement · Auto backup") :
+                         tr("检查替换 · 消耗 1 件", "Review · Uses one item"), review.has_value());
+            if (ready && event && (press || event->confirm)) {
+                if (review) {
+                    feedback = xc2::inventory::submit_replacement(*review);
+                    review.reset();
+                } else {
+                    review = r.plan;
+                    review_until = now + std::chrono::seconds(20);
+                    feedback = Result::Idle;
+                }
+                return;
+            }
+        }
+        const char *msg = tr("↑↓ 选择 · Esc/B 返回", "↑↓ Select · Esc/B Back");
+        switch (result) {
+        case Result::Pending: msg = tr("正在替换…", "Applying…"); break;
+        case Result::Applied: msg = tr("已替换，库存已核对", "Applied and stock verified"); break;
+        case Result::NoBackup: msg = tr("备份失败，未替换", "Backup failed. No changes."); break;
+        case Result::Refused: msg = tr("条件变化或超时，请重新选择", "Unavailable or expired. Select again."); break;
+        case Result::Mismatch: msg = tr("结果异常，请核对物品和备份", "Unexpected result. Check stock and backup."); break;
+        default: break;
+        }
+        label(bottom-20*s, msg, result == Result::Applied ? kMint : kGold);
+    }
+
     bool handle_status_input(const CodexStore &store, const Event &e, Rect box, float s) {
         const bool in_box = e.mouse_in_safe && ui::sdf::rect_contains(e.mouse_x, e.mouse_y, box);
         const bool drawer_mouse = (e.mouse_click || e.mouse_wheel_y != 0) && in_box;
@@ -1220,6 +1401,8 @@ struct StandaloneWardrobePanel {
         if (!drawer_mouse && !drawer_key) return false;
 
         if (e.cancel) {
+            if (review) { review.reset(); return true; }
+            if (status_tab == 2) { reset_picker(); status_tab = 0; return true; }
             ui::shared_studio_viewport().close_drawers();
             return true;
         }
@@ -1228,6 +1411,7 @@ struct StandaloneWardrobePanel {
         std::string oname;
         current_gear_owner(store, oid, drv, oname);
         if (oid != status_last_owner || drv != status_last_driver) {
+            reset_picker();
             status_last_owner = oid;
             status_last_driver = drv;
             status_scroll = 0;
@@ -1238,16 +1422,29 @@ struct StandaloneWardrobePanel {
         const float pad = 12.f * s;
         const float iw = box.w - pad * 2.f;
 
-        const Rect tab0{box.x + pad, box.y + 8.f * s, (iw - 34.f * s) * 0.5f, 24.f * s};
+        const Rect tab0{box.x + pad, box.y + 8.f * s, (iw - 38.f * s) / 3.f, 24.f * s};
         const Rect tab1{tab0.x + tab0.w + 4.f * s, box.y + 8.f * s, tab0.w, 24.f * s};
         const Rect close_b{box.x + box.w - pad - 24.f * s, box.y + 8.f * s, 24.f * s, 24.f * s};
         if (hit_click(e, close_b)) {
             ui::shared_studio_viewport().close_drawers();
             return true;
         }
-        if (hit_click(e, tab0)) { status_tab = 0; status_scroll = 0; return true; }
-        if (hit_click(e, tab1)) { status_tab = 1; status_scroll = 0; status_affinity_sel = 0; return true; }
-        if (e.left || e.right) { status_tab = 1 - status_tab; status_scroll = 0; return true; }
+        const Rect tab2{tab1.x + tab1.w + 4*s, tab1.y, tab1.w, tab1.h};
+        if (hit_click(e, tab2)) { reset_picker(); status_tab = 2; return true; }
+        if (hit_click(e, tab0)) { reset_picker(); status_tab = 0; status_scroll = 0; return true; }
+        if (hit_click(e, tab1)) { reset_picker(); status_tab = 1; status_scroll = 0; status_affinity_sel = 0; return true; }
+        if (e.left || e.right) {
+            const int next_slot = replace_slot + (e.right ? 1 : -1);
+            if (status_tab == 2 && drv && next_slot >= 0 && next_slot < 3) {
+                reset_picker();
+                replace_slot = next_slot;
+                return true;
+            }
+            reset_picker();
+            status_tab = (status_tab + (e.right ? 1 : 2)) % 3;
+            status_scroll = 0;
+            return true;
+        }
 
         const auto partners = collect_status_partners(store, oid, drv, en);
         float y = box.y + 40.f * s;
@@ -1266,7 +1463,16 @@ struct StandaloneWardrobePanel {
         }
 
         const int wheel = (e.mouse_wheel_y < 0.f) - (e.mouse_wheel_y > 0.f);
+        if (status_tab == 2) {
+            if (!oid || !store.live_prog.valid || !store.live_prog.in_game || store.live_prog.is_torna) {
+                reset_picker();
+                return true;
+            }
+            replacement_picker(store, oid, drv, box, y, s, nullptr, &e, 1.f);
+            return true;
+        }
         if (status_tab == 0) {
+            if (e.confirm) { reset_picker(); status_tab = 2; return true; }
             if (wheel || e.up || e.down) {
                 status_scroll = std::max(0, status_scroll + wheel + int(e.down) - int(e.up));
             }
@@ -1339,7 +1545,7 @@ struct StandaloneWardrobePanel {
         return true;
     }
 
-    void draw_status_drawer(const CodexStore &store, const Canvas &c, Rect box, float s, float alpha) const {
+    void draw_status_drawer(const CodexStore &store, const Canvas &c, Rect box, float s, float alpha) {
         ui::sdf::flat_panel(c, box, alpha);
         const bool en = ui::hub_english();
         const float pad = 12.f * s;
@@ -1350,9 +1556,11 @@ struct StandaloneWardrobePanel {
         std::string oname;
         current_gear_owner(store, oid, drv, oname);
 
-        const Rect tab0{box.x + pad, box.y + 8.f * s, (iw - 34.f * s) * 0.5f, 24.f * s};
+        const Rect tab0{box.x + pad, box.y + 8.f * s, (iw - 38.f * s) / 3.f, 24.f * s};
         const Rect tab1{tab0.x + tab0.w + 4.f * s, box.y + 8.f * s, tab0.w, 24.f * s};
         const Rect close_b{box.x + box.w - pad - 24.f * s, box.y + 8.f * s, 24.f * s, 24.f * s};
+        const Rect tab2{tab1.x + tab1.w + 4*s, tab1.y, tab1.w, tab1.h};
+        ui::sdf::mini_pill(c, tab2, drv ? tr("换收纳包", "Pouch") : tr("换晶片", "Chip"), status_tab == 2, alpha);
         ui::sdf::mini_pill(c, tab0, tr("状态概览", "Overview"), status_tab == 0, alpha);
         ui::sdf::mini_pill(c, tab1, tr("牵绊圆环", "Affinity"), status_tab == 1, alpha);
         ui::sdf::mini_pill(c, close_b, "×", false, alpha);
@@ -1376,12 +1584,22 @@ struct StandaloneWardrobePanel {
         }
 
         if (!oid || !store.live_prog.valid || store.live_prog.is_torna) {
+            reset_picker();
             ui::sdf::label(c, box.x + pad, y + 8.f * s, 13.f, kDim,
-                           tr("仅本篇实机存档可用只读状态概览。", "Read-only status overview requires a base-game live save."),
+                           tr("仅本篇存档可用。", "Requires a base-game save."),
                            iw);
             return;
         }
 
+        if (status_tab == 2) {
+            if (!store.live_prog.in_game) {
+                ui::sdf::label(c, box.x + pad, y, 12.f, kDim,
+                               tr("请进入本篇探索后再替换", "Enter the base game field to replace items."), iw);
+                return;
+            }
+            replacement_picker(store, oid, drv, box, y, s, &c, nullptr, alpha);
+            return;
+        }
         if (status_tab == 0) {
             struct RowLine {
                 std::string text;
@@ -1412,6 +1630,7 @@ struct StandaloneWardrobePanel {
                                 std::snprintf(tb, sizeof tb, "  (%d:%02d)", mins, secs);
                                 nm += tb;
                             }
+                            nm += tr("  ·  库存 ", "  ·  Stock ") + std::to_string(store.live_prog.pouch_owned_count(ps.item_id));
                             lines.push_back({s_line + nm, kMint, 12.5f});
                             if (pit != store.index.shops.pouch_items.end() && !pit->second.effects.cn.empty()) {
                                 lines.push_back({"      " + pit->second.effects.get(en), kDim, 11.f});
@@ -1553,7 +1772,7 @@ struct StandaloneWardrobePanel {
                 ui::sdf::scrollbar(c, {box.x + box.w - pad - 4.f * s, y, 3.f * s, list_h}, vis, n, scr, alpha, sb);
             }
             ui::sdf::label(c, box.x + pad, box.y + box.h - 20.f * s, 11.f, kDim,
-                           tr("只读状态概览 · 滚轮滚动 · Esc/B 关闭", "Read-only overview · Wheel to scroll · Esc/B close"),
+                           tr("确认键查看替换选项 · 滚轮滚动 · Esc/B 关闭", "Confirm to browse replacements · Wheel to scroll · Esc/B close"),
                            iw);
             return;
         }
@@ -2512,6 +2731,8 @@ struct StandaloneWardrobePanel {
         auto &vp = ui::shared_studio_viewport();
         active = value;
         if (!value) {
+            xc2::inventory::status_active(false);
+            reset_picker();
             if (gear_drawer_was_open) {
                 xc2::inventory::close_gear_drawer();
                 gear_drawer_was_open = false;
@@ -2538,6 +2759,11 @@ struct StandaloneWardrobePanel {
         auto &vp = ui::shared_studio_viewport();
         if (!active) return;
 
+        xc2::inventory::status_active(status_open() && status_tab == 2);
+        if (!status_open() || status_tab != 2) {
+            reset_picker();
+            choice_key.reset();
+        }
         const bool gopen = gear_open();
         if (gopen && !gear_drawer_was_open) {
             xc2::inventory::open_gear_drawer();
@@ -2693,6 +2919,8 @@ struct StandaloneWardrobePanel {
                 xc2::inventory::close_gear_drawer();
                 gear_drawer_was_open = false;
             }
+            reset_picker();
+            status_tab = status_scroll = 0;
             vp.toggle_drawer(Drawer::FittingStatus);
             return false;
         }
@@ -2839,7 +3067,7 @@ struct StandaloneWardrobePanel {
         return false;
     }
 
-    void draw(const Canvas &c, Rect r, float alpha) const {
+    void draw(const Canvas &c, Rect r, float alpha) {
         if (!active) return;
         const auto s = c.scale;
         auto &store = shared_codex_store();

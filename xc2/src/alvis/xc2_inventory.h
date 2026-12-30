@@ -14,6 +14,18 @@ void sample(Ctx *ctx, uint64_t mb, uint64_t visit, uint64_t base, bool safe, boo
             bool logos_enabled = false);
 void poll_search(ui::RawHubPoll &hp);
 
+// Immutable preview. The game thread verifies every field again before consuming one item.
+struct Replacement {
+    uint64_t epoch{};
+    uint32_t owner{}, slot{}, item{}, count{}, before{}, after{}, weapon_type{};
+    bool operator==(const Replacement &) const = default;
+};
+enum class ReplaceResult { Idle, Pending, Refused, NoBackup, Applied, Mismatch };
+void status_active(bool open);
+uint64_t status_epoch();
+ReplaceResult submit_replacement(const Replacement &plan);
+ReplaceResult replacement_result();
+
 // Fitting Room full-height Gear & Loadouts drawer hooks (reuses Alvis catalog, snapshots & native equip).
 void open_gear_drawer();
 void close_gear_drawer();

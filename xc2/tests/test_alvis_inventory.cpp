@@ -61,8 +61,37 @@ static uint32_t &word(unsigned i) {
     return data[xc2::codex::kBaseOffItemBox / 4 + i * 3];
 }
 static uint64_t mb = uint64_t(&object) - 0xf26a78ull;
+static unsigned chip_stock = 2, native_changes = 0;
+static bool compatible = true, debit = true;
 void nxrt::dispatch_call(Ctx *c, uint64_t fn) {
     const uint64_t rva = fn - mb;
+    const auto slot = xc2::codex::kBaseOffDrivers + 0x570;
+    auto &weapon = data[(xc2::codex::kBaseOffBladeTable + 0x82c) / 4];
+    if (rva == 0x35e6d0 && c->x[0] == 10001) { c->x[0] = chip_stock; return; }
+    if (rva == 0x287810) { c->x[0] = weapon; return; }
+    if (rva == 0x287870) { c->x[0] = compatible ? 99 : 0; return; }
+    if (rva == 0x360ab0) {
+        assert(c->x[0] == 1001 && c->x[1] == 10001);
+        ++native_changes;
+        if (debit) --chip_stock;
+        weapon = 99;
+        return;
+    }
+    if (rva == 0x362d40) { c->x[0] = uint64_t(base + slot); return; }
+    if (rva == 0x362ef0) { c->x[0] = compatible; return; }
+    if (rva == 0x362da0) {
+        assert(c->x[0] == 1 && !c->x[1] && is_mock_stack(c->x[2]));
+        auto *buf = reinterpret_cast<const uint8_t *>(c->x[2]);
+        uint16_t id;
+        std::memcpy(&id, buf + 4, 2);
+        assert(id == 40002 && buf[6] == 1);
+        ++native_changes;
+        float sec = 180;
+        std::memcpy(base + slot, &sec, 4);
+        std::memcpy(base + slot + 4, buf + 4, 4);
+        word(1) -= 1u << 19;
+        return;
+    }
     if (rva == 0x360b60) {
         // Mock f_7100360b60(driver_id, slot_idx, item_id, &handle)
         const uint32_t did = uint32_t(c->x[0]);
@@ -392,6 +421,69 @@ int main() {
     assert(b.stage == Stage::Pending);
     tick(true);
     assert(b.msg == Message::Sold && !word(1) && data[0] == 1400u && b.gold == 1400u);
+
+    status_active(true);
+    tick();
+    browser.backup = b.backup;
+    const auto sp = ctx.x[31];
+    const auto slot = drv0 + 0x570;
+    word(1) = stack(2, 3);
+    using R = ReplaceResult;
+    Replacement pouch{status_epoch(), 1, 0, 40002, 3, 0, 40002, 0};
+    auto run = [&](Replacement p, R result, bool safe = true) {
+        assert(submit_replacement(p) == R::Pending);
+        assert(submit_replacement(p) == R::Refused);
+        tick(safe);
+        assert(replacement_result() == result && ctx.x[31] == sp);
+    };
+    ok = false;
+    assert(submit_replacement(pouch) == R::NoBackup);
+    ok = true;
+    run(pouch, R::Refused); // locked
+    base[slot + 6] = 1;
+    compatible = false;
+    run(pouch, R::Refused);
+    compatible = true;
+    run(pouch, R::Refused, false);
+    tick();
+    assert(submit_replacement(pouch) == R::Pending);
+    ++visit;
+    tick();
+    assert(replacement_result() == R::Refused && native_changes == 0);
+    pouch.epoch = status_epoch();
+    run(pouch, R::Applied);
+    assert(native_changes == 1 && word(1) == stack(2, 2));
+    run(pouch, R::Refused); // stale count
+    Replacement chip{status_epoch(), 1001, 0, 10001, 2, 77, 99, 1};
+    base[bld0 + 0x821] = 1;
+    data[(bld0 + 0x82c) / 4] = 77;
+    compatible = false;
+    run(chip, R::Refused);
+    compatible = true;
+    chip_stock = 0;
+    run(chip, R::Refused);
+    chip_stock = 2;
+    run(chip, R::Applied);
+    assert(chip_stock == 1 && native_changes == 2);
+    debit = false;
+    chip.count = 1;
+    data[(bld0 + 0x82c) / 4] = 77;
+    run(chip, R::Mismatch);
+    assert(native_changes == 3);
+    assert(submit_replacement(chip) == R::Pending);
+    status_active(false);
+    tick();
+    assert(native_changes == 3 && replacement_result() == R::Idle);
+    // Decode a nonzero padding byte independently of the unlock byte.
+    std::vector<uint8_t> bytes(xc2::codex::kBaseOffNgPlus + 1);
+    std::memcpy(bytes.data(), base, extent);
+    bytes[slot + 8 + 7] = 1;
+    xc2::codex::LiveProgressSnapshot parsed;
+    assert(xc2::codex::parse_base_progress(bytes.data(), bytes.size(), parsed, xc2::codex::ProgressSource::Live));
+    const auto &slots_read = parsed.driver_status.at(1).pouch;
+    assert(slots_read[0].unlocked && slots_read[0].item_id == 40002 && slots_read[0].remaining_sec == 180);
+    assert(!slots_read[1].unlocked && parsed.blade_status.at(1001).weapon_type == 1);
+    assert(parsed.blade_status.at(1001).wpn_id == 99);
 
     mode[2] = 1;
     tick();

@@ -165,7 +165,7 @@ struct DriverPouchSlot {
 
 struct DriverLiveStatus {
     std::array<uint16_t, 3> blades{};                // +0x12 engaged blade IDs
-    std::array<DriverPouchSlot, 3> pouch{};          // +0x570..+0x587 (stride 8: f32 sec, u16 id, u16 unlocked)
+    std::array<DriverPouchSlot, 3> pouch{};          // +0x570..+0x587 (stride 8: f32 sec, u16 id, u8 unlocked, padding)
     std::map<uint8_t, std::array<uint16_t, 3>> arts; // +0xc0 + (wt-1)*0x14 (3x u32 -> u16 BTL_Arts_Dr ID)
     bool operator==(const DriverLiveStatus&) const = default;
 };
@@ -173,6 +173,7 @@ struct DriverLiveStatus {
 struct BladeLiveStatus {
     uint16_t owner_driver = 0; // +0x004 owner driver_id
     uint16_t wpn_id = 0;       // +0x82c ITM_PcWpn ID (verified retail 3.0.1 c_0036.cpp)
+    uint8_t weapon_type = 0;  // Retail chip selector, independent of weapon appearance.
     bool operator==(const BladeLiveStatus&) const = default;
 };
 
@@ -516,11 +517,10 @@ inline bool parse_base_progress(const uint8_t* base, size_t base_sz, LiveProgres
                 for (size_t s = 0; s < 3u; ++s) {
                     const size_t poff = off + 0x570u + s * 8u;
                     float rem = 0.f;
-                    uint16_t pid = 0, unl = 0;
+                    uint16_t pid = 0;
                     std::memcpy(&rem, base + poff, 4);
                     std::memcpy(&pid, base + poff + 4u, 2);
-                    std::memcpy(&unl, base + poff + 6u, 2);
-                    ds.pouch[s].unlocked = (unl != 0u) || (pid != 0u);
+                    ds.pouch[s].unlocked = base[poff + 6u] != 0;
                     if (pid >= 40001u && pid <= 40500u) {
                         ds.pouch[s].item_id = pid;
                         ds.pouch[s].remaining_sec = (std::isfinite(rem) && rem > 0.f && rem < 100000.f) ? rem : 0.f;
@@ -556,6 +556,7 @@ inline bool parse_base_progress(const uint8_t* base, size_t base_sz, LiveProgres
                 BladeLiveStatus bs{};
                 std::memcpy(&bs.owner_driver, base + off + 4u, 2);
                 std::memcpy(&bs.wpn_id, base + off + 0x82cu, 2);
+                bs.weapon_type = base[off + 0x821u];
                 out.blade_status[bid] = bs;
             }
             // Common Blade instances live in GfDataBlade slots 196..421 (bid 1197..1422).
