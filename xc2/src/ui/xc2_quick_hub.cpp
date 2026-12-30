@@ -121,6 +121,7 @@ struct HubState {
     std::mutex mu;
     std::vector<HubModuleDesc> modules;
     int active_tab = 0;
+    std::string pending_module_id;
     bool open_notified = false;
     logic::ToastQueue toasts;
     std::vector<logic::ToastItem> draw_toasts;
@@ -474,6 +475,19 @@ void register_hub_module(HubModuleDesc desc) {
     s.modules.push_back(std::move(desc));
     std::stable_sort(s.modules.begin(), s.modules.end(),
                      [](const HubModuleDesc& a, const HubModuleDesc& b) { return a.order < b.order; });
+}
+
+bool switch_hub_module(const char* id) {
+    if (!id || !*id) return false;
+    auto& s = st();
+    std::lock_guard<std::mutex> lk(s.mu);
+    for (const auto& m : s.modules) {
+        if (m.id && std::string(m.id) == id) {
+            s.pending_module_id = id;
+            return true;
+        }
+    }
+    return false;
 }
 
 void push_toast(std::string title, std::string subtitle, uint32_t accent_rgba,
@@ -850,6 +864,22 @@ void tick_quick_hub(float dt_sec) {
             if (close_cb) close_cb();
             if (open_cb) open_cb();
         };
+        {
+            int target_idx = -1;
+            {
+                std::lock_guard<std::mutex> lk(s.mu);
+                if (!s.pending_module_id.empty()) {
+                    for (size_t i = 0; i < s.modules.size(); ++i) {
+                        if (s.modules[i].id && s.pending_module_id == s.modules[i].id) {
+                            target_idx = static_cast<int>(i);
+                            break;
+                        }
+                    }
+                    s.pending_module_id.clear();
+                }
+            }
+            if (target_idx >= 0) switch_tab(target_idx);
+        }
 
         const bool has_analog = (std::fabs(stick_rx) > 0.001f) || (std::fabs(stick_ry) > 0.001f) ||
                                 (std::fabs(stick_lx) > 0.001f) || (std::fabs(stick_ly) > 0.001f) ||

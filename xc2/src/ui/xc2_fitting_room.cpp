@@ -5,6 +5,7 @@
 // shared by World Codex Quick Fitting drawer and the peer Standalone Fitting Room module ("wardrobe", order 30).
 #include "ui/xc2_fitting_room.h"
 #include "alvis/xc2_inventory.h"
+#include "ui/xc2_guide.h"
 #include "ui/xc2_hub_language.h"
 #include "ui/xc2_sdf_widgets.h"
 #include "xc2_game_actions.h"
@@ -846,6 +847,7 @@ struct RosterItem {
 struct WardrobeLayout {
     std::array<Rect, 6> filter_tabs{};  // Party / All / Drivers / Blades / Common / Mods
     Rect state_banner{};
+    Rect status_btn{};
     Rect gear_btn{};
     Rect free_view_btn{};
     Rect list_panel{};
@@ -890,9 +892,10 @@ struct WardrobeLayout {
 
         const float dx = r.x + lw + 14.f * s;
         const float dw = r.w - lw - 14.f * s;
-        free_view_btn = {r.x + r.w - 168.f * s, r.y, 168.f * s, top_h};
-        gear_btn = {free_view_btn.x - 186.f * s - 8.f * s, r.y, 186.f * s, top_h};
-        state_banner = {dx, r.y, std::max(80.f * s, gear_btn.x - dx - 8.f * s), top_h};
+        free_view_btn = {r.x + r.w - 156.f * s, r.y, 156.f * s, top_h};
+        gear_btn = {free_view_btn.x - 142.f * s - 6.f * s, r.y, 142.f * s, top_h};
+        status_btn = {gear_btn.x - 86.f * s - 6.f * s, r.y, 86.f * s, top_h};
+        state_banner = {dx, r.y, std::max(80.f * s, status_btn.x - dx - 8.f * s), top_h};
 
         const float body_y = r.y + top_h + 10.f * s;
         const float body_h = r.h - top_h - 10.f * s;
@@ -990,7 +993,632 @@ struct StandaloneWardrobePanel {
     bool presets_open() const { return active_drawer() == Drawer::FittingPresets; }
     bool tools_open() const { return active_drawer() == Drawer::FittingTools; }
     bool gear_open() const { return active_drawer() == Drawer::FittingGear; }
+    bool status_open() const { return active_drawer() == Drawer::FittingStatus; }
     bool gear_drawer_was_open = false;
+
+    // Read-only [Status] drawer state (Drawer::FittingStatus)
+    int status_tab = 0;               // 0=Overview (Chip/Pouch/Arts), 1=Affinity Chart
+    bool status_incomplete_only = true;
+    int status_scroll = 0;
+    int status_affinity_sel = 0;
+    uint32_t status_last_owner = 0;
+    bool status_last_driver = false;
+
+    struct StatusPartnerChip {
+        uint32_t id = 0;
+        bool is_driver = false;
+        std::string name;
+        bool current = false;
+    };
+
+    struct StatusAffinityRow {
+        size_t row = 0;
+        size_t monster_dest = world::AffinityLink::none;
+        uint32_t material_id = 0;
+        uint32_t pouch_id = 0;
+        uint32_t talk_id = 0;
+        uint32_t quest_id = 0;
+        bool can_travel = false;
+        bool unlocked = false;
+        uint32_t cur = 0;
+        uint32_t target = 0;
+        std::string title;
+        std::string detail;
+    };
+
+    static std::string status_node_label(const world::AffinityNode &a) {
+        std::string label = a.role == 0 ? tr("关键牵绊", "Key Affinity") :
+                            a.role <= 3 ? tr("必杀技 ", "Special ") :
+                            a.role <= 6 ? tr("战斗技能 ", "Battle Skill ") : tr("场景技能 ", "Field Skill ");
+        if (a.role) label += std::to_string((a.role - 1) % 3 + 1);
+        return label + " Lv." + std::to_string(a.level);
+    }
+
+    static std::string status_req_label(world::Requirement k) {
+        using R = world::Requirement;
+        switch (k) {
+        case R::NoTask: return tr("无额外任务", "No extra task");
+        case R::Battle: return tr("讨伐", "Defeat");
+        case R::Collect: return tr("收集", "Collect");
+        case R::Use: return tr("使用道具", "Use pouch item");
+        case R::Reach: return tr("到达地点", "Reach location");
+        case R::Talk: return tr("牵绊对话", "Heart-to-Heart");
+        case R::BladeQuest: return tr("异刃任务", "Blade Quest");
+        case R::Quest: return tr("任务", "Quest");
+        case R::Trust: return tr("信赖度", "Trust");
+        case R::FieldSkill: return tr("场景技能", "Field Skill");
+        case R::Chart: return tr("牵绊环等级", "Affinity Chart");
+        case R::Party: return tr("队伍编成", "Party");
+        case R::Craft: return tr("手艺制作", "Craft items");
+        case R::MercRank: return tr("佣兵团等级", "Merc Rank");
+        case R::MercMission: return tr("佣兵团任务", "Merc Mission");
+        case R::Development: return tr("地区发展度", "Dev Level");
+        case R::Unique: return tr("珍稀种讨伐", "Unique Monsters");
+        case R::Delivery: return tr("食物箱", "Food box");
+        case R::Dig: return tr("采掘", "Excavate");
+        case R::Deeds: return tr("善行", "Good deeds");
+        case R::Visit: return tr("前往地点", "Visit location");
+        case R::Stat: return tr("累计记录", "Activity record");
+        default: return tr("查看图鉴条件", "Check Codex");
+        }
+    }
+
+    std::string lookup_person_name(const CodexStore &store, uint32_t id, bool is_driver, bool en) const {
+        if (!id) return {};
+        if (is_driver) {
+            for (const auto &d : store.index.showcase.drivers)
+                if (d.id == id) return d.name.get(en);
+        } else {
+            for (const auto &b : store.index.showcase.blades)
+                if (b.id == id) return b.name.get(en);
+            for (const auto &cb : store.live_common_blades)
+                if (cb.id == id) return cb.name.get(en);
+        }
+        return "#" + std::to_string(id);
+    }
+
+    bool select_character_by_id(uint32_t target_id, bool want_driver) {
+        auto find_in_roster = [&]() -> int {
+            for (size_t i = 0; i < roster.size(); ++i) {
+                const auto &ri = roster[i];
+                const bool is_d = (ri.kind == FittingTargetKind::Driver);
+                if (is_d == want_driver && ri.id == target_id) return static_cast<int>(i);
+            }
+            return -1;
+        };
+        int idx = find_in_roster();
+        if (idx < 0) {
+            filter_tab = 1; // Switch to All tab so any attached Blade/Driver is selectable
+            user_picked_tab = true;
+            rebuild_roster();
+            idx = find_in_roster();
+        }
+        if (idx < 0) return false;
+        selected = idx;
+        focus_current_character(false);
+        return true;
+    }
+
+    std::vector<StatusPartnerChip> collect_status_partners(const CodexStore &store, uint32_t owner_id,
+                                                           bool is_driver, bool en) const {
+        std::vector<StatusPartnerChip> out;
+        if (!owner_id || !store.live_prog.valid || store.live_prog.is_torna) return out;
+        uint16_t driver_id = 0;
+        if (is_driver) {
+            driver_id = static_cast<uint16_t>(owner_id);
+        } else {
+            if (auto it = store.live_prog.blade_status.find(static_cast<uint16_t>(owner_id));
+                it != store.live_prog.blade_status.end() && it->second.owner_driver) {
+                driver_id = it->second.owner_driver;
+            }
+            if (!driver_id) {
+                for (const auto &[did, ds] : store.live_prog.driver_status) {
+                    for (uint16_t bid : ds.blades) {
+                        if (bid == owner_id) { driver_id = did; break; }
+                    }
+                    if (driver_id) break;
+                }
+            }
+        }
+        if (!driver_id) return out;
+        if (!is_driver) {
+            out.push_back({driver_id, true, lookup_person_name(store, driver_id, true, en), false});
+        }
+        if (auto it = store.live_prog.driver_status.find(driver_id); it != store.live_prog.driver_status.end()) {
+            for (uint16_t bid : it->second.blades) {
+                if (!bid) continue;
+                out.push_back({bid, false, lookup_person_name(store, bid, false, en),
+                               !is_driver && bid == owner_id});
+            }
+        }
+        return out;
+    }
+
+    std::vector<StatusAffinityRow> collect_status_affinity(const CodexStore &store, uint32_t blade_id,
+                                                           bool en, codex::LiveProgressSnapshot::ChartTotals &totals_out) const {
+        std::vector<StatusAffinityRow> rows;
+        totals_out = {};
+        if (!blade_id || !store.loaded) return rows;
+        const auto &a = store.index.affinity;
+        const auto scenario = store.live_prog.valid && store.live_prog.in_game ? store.live_prog.scenario_flag : 0u;
+        const uint32_t chart_id = a.chart_for(blade_id, [&](uint32_t bid) {
+            return store.live_prog.valid && store.live_prog.charts.contains(bid);
+        });
+        auto links = a.resolve(true, chart_id, [&](size_t j) {
+            return store.monster_unlock(store.index.entries[j]).unlocked;
+        }, store.free_view, scenario, [&](const auto &node, const auto &gate) {
+            const auto *need = a.prerequisite(node, gate);
+            const auto *state = need ? store.live_prog.affinity(*need) : nullptr;
+            return store.live_prog.in_game && state && state->unlocked;
+        });
+        totals_out = store.live_prog.chart_totals(a, links);
+
+        auto monster_has_discovered_lm = [&](size_t dest) -> bool {
+            if (!store.live_prog.in_game || dest >= store.index.entries.size()) return false;
+            const auto &e = store.index.entries[dest];
+            const auto it = store.index.landmarks.find(e.map);
+            if (it == store.index.landmarks.end()) return false;
+            for (const auto &lm : it->second) {
+                if (lm.jump && (store.live_prog.discovered(lm.row) || store.free_view)) return true;
+            }
+            return false;
+        };
+
+        std::array<bool, 50> seen_node{};
+        for (const auto &lk : links) {
+            if (lk.partner || lk.row >= a.rows.size()) continue;
+            const auto &node = a.rows[lk.row];
+            if (node.role >= 10 || !node.level || node.level > 5) continue;
+            const auto *st = store.live_prog.affinity(node);
+            const bool unl = st && st->unlocked;
+            if (status_incomplete_only && unl) continue;
+            const size_t slot_key = node.role * 5 + (node.level - 1);
+            if (lk.destination == world::AffinityLink::none && seen_node[slot_key]) continue;
+            seen_node[slot_key] = true;
+
+            StatusAffinityRow row{};
+            row.row = lk.row;
+            row.monster_dest = lk.destination;
+            row.unlocked = unl;
+            if (st) {
+                row.cur = st->current;
+                row.target = st->target;
+            }
+            row.title = status_node_label(node);
+            if (node.material && store.index.materials.contains(node.material)) {
+                row.material_id = node.material;
+            } else if (node.pouch_item && store.index.shops.pouch_items.contains(node.pouch_item)) {
+                row.pouch_id = node.pouch_item;
+            } else if (node.kind == world::Requirement::Talk && node.task_id) {
+                row.talk_id = node.task_id;
+            } else if ((node.kind == world::Requirement::Quest || node.kind == world::Requirement::BladeQuest) &&
+                       node.quest) {
+                row.quest_id = node.quest;
+            }
+            if (row.monster_dest != world::AffinityLink::none && row.monster_dest < store.index.entries.size()) {
+                row.can_travel = monster_has_discovered_lm(row.monster_dest);
+                row.detail = tr("讨伐 ", "Defeat ") + store.index.entries[row.monster_dest].name.get(en);
+            } else if (row.material_id) {
+                row.detail = tr("收集 ", "Collect ") + store.index.materials.at(row.material_id).name.get(en);
+            } else if (row.pouch_id) {
+                row.detail = tr("收纳包 ", "Pouch ") + store.index.shops.pouch_items.at(row.pouch_id).name.get(en);
+            } else {
+                row.detail = status_req_label(node.kind);
+            }
+            if (!row.unlocked && row.target > 0u) {
+                row.detail += "  (" + std::to_string(row.cur) + "/" + std::to_string(row.target) + ")";
+            }
+            rows.push_back(std::move(row));
+        }
+        return rows;
+    }
+
+    bool handle_status_input(const CodexStore &store, const Event &e, Rect box, float s) {
+        const bool in_box = e.mouse_in_safe && ui::sdf::rect_contains(e.mouse_x, e.mouse_y, box);
+        const bool drawer_mouse = (e.mouse_click || e.mouse_wheel_y != 0) && in_box;
+        const bool drawer_key = e.cancel || e.up || e.down || e.left || e.right || e.confirm;
+        if (!drawer_mouse && !drawer_key) return false;
+
+        if (e.cancel) {
+            ui::shared_studio_viewport().close_drawers();
+            return true;
+        }
+        uint32_t oid = 0;
+        bool drv = false;
+        std::string oname;
+        current_gear_owner(store, oid, drv, oname);
+        if (oid != status_last_owner || drv != status_last_driver) {
+            status_last_owner = oid;
+            status_last_driver = drv;
+            status_scroll = 0;
+            status_affinity_sel = 0;
+        }
+
+        const bool en = ui::hub_english();
+        const float pad = 12.f * s;
+        const float iw = box.w - pad * 2.f;
+
+        const Rect tab0{box.x + pad, box.y + 8.f * s, (iw - 34.f * s) * 0.5f, 24.f * s};
+        const Rect tab1{tab0.x + tab0.w + 4.f * s, box.y + 8.f * s, tab0.w, 24.f * s};
+        const Rect close_b{box.x + box.w - pad - 24.f * s, box.y + 8.f * s, 24.f * s, 24.f * s};
+        if (hit_click(e, close_b)) {
+            ui::shared_studio_viewport().close_drawers();
+            return true;
+        }
+        if (hit_click(e, tab0)) { status_tab = 0; status_scroll = 0; return true; }
+        if (hit_click(e, tab1)) { status_tab = 1; status_scroll = 0; status_affinity_sel = 0; return true; }
+        if (e.left || e.right) { status_tab = 1 - status_tab; status_scroll = 0; return true; }
+
+        const auto partners = collect_status_partners(store, oid, drv, en);
+        float y = box.y + 40.f * s;
+        if (!partners.empty()) {
+            const float chip_y = y + 18.f * s;
+            const float gap = 4.f * s;
+            const float cw = (iw - gap * float(partners.size() - 1)) / float(partners.size());
+            for (size_t i = 0; i < partners.size(); ++i) {
+                const Rect cr{box.x + pad + float(i) * (cw + gap), chip_y, cw, 24.f * s};
+                if (hit_click(e, cr) && !partners[i].current) {
+                    select_character_by_id(partners[i].id, partners[i].is_driver);
+                    return true;
+                }
+            }
+            y += 50.f * s;
+        }
+
+        const int wheel = (e.mouse_wheel_y < 0.f) - (e.mouse_wheel_y > 0.f);
+        if (status_tab == 0) {
+            if (wheel || e.up || e.down) {
+                status_scroll = std::max(0, status_scroll + wheel + int(e.down) - int(e.up));
+            }
+            return true;
+        }
+
+        if (drv) return true;
+        const Rect filt_btn{box.x + box.w - pad - 108.f * s, y, 108.f * s, 22.f * s};
+        if (hit_click(e, filt_btn)) {
+            status_incomplete_only = !status_incomplete_only;
+            status_scroll = 0;
+            status_affinity_sel = 0;
+            return true;
+        }
+
+        codex::LiveProgressSnapshot::ChartTotals totals{};
+        const auto rows = collect_status_affinity(store, oid, en, totals);
+        const float list_top = y + 28.f * s;
+        const float foot_h = 34.f * s;
+        const float list_h = std::max(60.f * s, box.y + box.h - list_top - foot_h);
+        const float row_h = 46.f * s;
+        const int vis = std::max(1, static_cast<int>(list_h / row_h));
+        const int n = static_cast<int>(rows.size());
+        if (n > 0) {
+            status_affinity_sel = std::clamp(status_affinity_sel + int(e.down) - int(e.up) + wheel, 0, n - 1);
+            status_scroll = std::clamp(status_scroll, 0, std::max(0, n - vis));
+            if (status_affinity_sel < status_scroll) status_scroll = status_affinity_sel;
+            if (status_affinity_sel >= status_scroll + vis) status_scroll = status_affinity_sel - vis + 1;
+
+            auto trigger_codex = [&](const StatusAffinityRow &r) {
+                if (r.monster_dest != world::AffinityLink::none) xc2::guide::jump_to_monster(r.monster_dest, false);
+                else if (r.material_id) xc2::guide::jump_to_material(r.material_id);
+                else if (r.pouch_id) xc2::guide::jump_to_pouch(r.pouch_id);
+                else if (r.talk_id) xc2::guide::jump_to_talk(r.talk_id);
+                else if (r.quest_id) xc2::guide::jump_to_quest(r.quest_id);
+                else xc2::guide::jump_to_blade_affinity(oid);
+            };
+
+            for (int i = 0; i < vis && status_scroll + i < n; ++i) {
+                const auto &r = rows[static_cast<size_t>(status_scroll + i)];
+                const Rect rr{box.x + pad, list_top + float(i) * row_h, iw - 8.f * s, row_h - 4.f * s};
+                const Rect codex_b{rr.x + rr.w - 64.f * s, rr.y + 4.f * s, 60.f * s, 18.f * s};
+                const Rect trav_b{rr.x + rr.w - 64.f * s, rr.y + 23.f * s, 60.f * s, 18.f * s};
+                if (hit_click(e, codex_b)) {
+                    status_affinity_sel = status_scroll + i;
+                    trigger_codex(r);
+                    return true;
+                }
+                if (r.can_travel && hit_click(e, trav_b)) {
+                    status_affinity_sel = status_scroll + i;
+                    xc2::guide::jump_to_monster(r.monster_dest, true);
+                    return true;
+                }
+                if (hit_click(e, rr)) {
+                    status_affinity_sel = status_scroll + i;
+                    return true;
+                }
+            }
+            if (e.confirm && status_affinity_sel >= 0 && status_affinity_sel < n) {
+                trigger_codex(rows[static_cast<size_t>(status_affinity_sel)]);
+                return true;
+            }
+        }
+
+        const Rect open_all_b{box.x + pad, box.y + box.h - 28.f * s, iw, 22.f * s};
+        if (hit_click(e, open_all_b)) {
+            xc2::guide::jump_to_blade_affinity(oid);
+            return true;
+        }
+        return true;
+    }
+
+    void draw_status_drawer(const CodexStore &store, const Canvas &c, Rect box, float s, float alpha) const {
+        ui::sdf::flat_panel(c, box, alpha);
+        const bool en = ui::hub_english();
+        const float pad = 12.f * s;
+        const float iw = box.w - pad * 2.f;
+
+        uint32_t oid = 0;
+        bool drv = false;
+        std::string oname;
+        current_gear_owner(store, oid, drv, oname);
+
+        const Rect tab0{box.x + pad, box.y + 8.f * s, (iw - 34.f * s) * 0.5f, 24.f * s};
+        const Rect tab1{tab0.x + tab0.w + 4.f * s, box.y + 8.f * s, tab0.w, 24.f * s};
+        const Rect close_b{box.x + box.w - pad - 24.f * s, box.y + 8.f * s, 24.f * s, 24.f * s};
+        ui::sdf::mini_pill(c, tab0, tr("状态概览", "Overview"), status_tab == 0, alpha);
+        ui::sdf::mini_pill(c, tab1, tr("牵绊圆环", "Affinity"), status_tab == 1, alpha);
+        ui::sdf::mini_pill(c, close_b, "×", false, alpha);
+
+        const auto partners = collect_status_partners(store, oid, drv, en);
+        float y = box.y + 40.f * s;
+        if (!partners.empty()) {
+            ui::sdf::label(c, box.x + pad, y, 11.5f, kCyan,
+                           drv ? tr("同调异刃 · 点击快切 3D 视图", "Engaged Blades · Click to view 3D")
+                               : tr("所属御刃者 / 同调搭档 · 点击快切", "Driver & Engaged Blades · Click to switch"),
+                           iw);
+            const float chip_y = y + 18.f * s;
+            const float gap = 4.f * s;
+            const float cw = (iw - gap * float(partners.size() - 1)) / float(partners.size());
+            for (size_t i = 0; i < partners.size(); ++i) {
+                const Rect cr{box.x + pad + float(i) * (cw + gap), chip_y, cw, 24.f * s};
+                const std::string lbl = (partners[i].is_driver ? tr("御 ", "D ") : "") + partners[i].name;
+                ui::sdf::mini_pill(c, cr, lbl, partners[i].current, alpha);
+            }
+            y += 50.f * s;
+        }
+
+        if (!oid || !store.live_prog.valid || store.live_prog.is_torna) {
+            ui::sdf::label(c, box.x + pad, y + 8.f * s, 13.f, kDim,
+                           tr("仅本篇实机存档可用只读状态概览。", "Read-only status overview requires a base-game live save."),
+                           iw);
+            return;
+        }
+
+        if (status_tab == 0) {
+            struct RowLine {
+                std::string text;
+                uint32_t col = kWhite;
+                float size = 12.5f;
+            };
+            std::vector<RowLine> lines;
+            if (drv) {
+                lines.push_back({oname + tr(" · 收纳包", " · Pouch Items"), kGold, 13.5f});
+                auto it = store.live_prog.driver_status.find(static_cast<uint16_t>(oid));
+                if (it != store.live_prog.driver_status.end()) {
+                    const auto &ds = it->second;
+                    for (size_t i = 0; i < 3; ++i) {
+                        const auto &ps = ds.pouch[i];
+                        std::string s_line = tr("  槽 ", "  Slot ") + std::to_string(i + 1) + ": ";
+                        if (!ps.unlocked) {
+                            lines.push_back({s_line + tr("未解锁", "Locked"), kDim, 12.f});
+                        } else if (!ps.item_id) {
+                            lines.push_back({s_line + tr("（空）", "(Empty)"), kDim, 12.f});
+                        } else {
+                            auto pit = store.index.shops.pouch_items.find(ps.item_id);
+                            std::string nm = pit != store.index.shops.pouch_items.end()
+                                ? pit->second.name.get(en) : ("#" + std::to_string(ps.item_id));
+                            if (ps.remaining_sec > 0.f) {
+                                const int mins = static_cast<int>(ps.remaining_sec / 60.f);
+                                const int secs = static_cast<int>(ps.remaining_sec) % 60;
+                                char tb[24]{};
+                                std::snprintf(tb, sizeof tb, "  (%d:%02d)", mins, secs);
+                                nm += tb;
+                            }
+                            lines.push_back({s_line + nm, kMint, 12.5f});
+                            if (pit != store.index.shops.pouch_items.end() && !pit->second.effects.cn.empty()) {
+                                lines.push_back({"      " + pit->second.effects.get(en), kDim, 11.f});
+                            }
+                        }
+                    }
+
+                    lines.push_back({"", kDim, 6.f});
+                    lines.push_back({tr("当前同调武器 · 御刃者武技", "Engaged Weapons · Driver Arts"), kGold, 13.5f});
+                    bool any_arts = false;
+                    std::unordered_set<uint8_t> shown_wt;
+                    for (uint16_t bid : ds.blades) {
+                        if (!bid) continue;
+                        uint8_t wt = 0;
+                        if (auto bit = store.live_prog.blade_status.find(bid);
+                            bit != store.live_prog.blade_status.end() && bit->second.wpn_id) {
+                            if (auto wit = store.index.weapon_stats.find(bit->second.wpn_id);
+                                wit != store.index.weapon_stats.end()) {
+                                wt = static_cast<uint8_t>(wit->second.wpn_type);
+                            }
+                        }
+                        if (!wt) {
+                            for (const auto &b : store.index.showcase.blades)
+                                if (b.id == bid) { wt = b.wpn_type; break; }
+                        }
+                        if (!wt || !shown_wt.insert(wt).second) continue;
+                        auto ait = ds.arts.find(wt);
+                        if (ait == ds.arts.end()) continue;
+                        std::string arts_str;
+                        for (int k = 0; k < 3; ++k) {
+                            const uint16_t aid = ait->second[static_cast<size_t>(k)];
+                            if (!aid) continue;
+                            auto mit = store.index.driver_arts.find(aid);
+                            if (mit == store.index.driver_arts.end() || mit->second.cn.empty()) continue;
+                            if (!arts_str.empty()) arts_str += " · ";
+                            arts_str += mit->second.get(en);
+                        }
+                        if (arts_str.empty()) continue;
+                        any_arts = true;
+                        std::string wt_nm = lookup_person_name(store, bid, false, en);
+                        if (auto wnit = store.index.wpn_type_names.find(wt); wnit != store.index.wpn_type_names.end()) {
+                            wt_nm += " (" + wnit->second.get(en) + ")";
+                        }
+                        lines.push_back({"  " + wt_nm, kCyan, 12.f});
+                        lines.push_back({"    " + arts_str, kWhite, 12.f});
+                    }
+                    if (!any_arts) {
+                        lines.push_back({tr("  （未检测到已装备武技）", "  (No equipped Driver Arts)"), kDim, 12.f});
+                    }
+                } else {
+                    lines.push_back({tr("  当前御刃者尚未入队", "  Driver not joined yet"), kDim, 12.f});
+                }
+            } else {
+                lines.push_back({oname + tr(" · 核心晶片与武器", " · Core Chip & Weapon"), kGold, 13.5f});
+                auto bit = store.live_prog.blade_status.find(static_cast<uint16_t>(oid));
+                if (bit != store.live_prog.blade_status.end() && bit->second.wpn_id) {
+                    auto wit = store.index.weapon_stats.find(bit->second.wpn_id);
+                    if (wit != store.index.weapon_stats.end()) {
+                        const auto &ws = wit->second;
+                        const std::string chip_lbl = !ws.chip_name.cn.empty()
+                            ? ws.chip_name.get(en) : tr("专属 / 初始武器", "Signature / Default");
+                        lines.push_back({tr("  晶片: ", "  Chip: ") + chip_lbl, kCyan, 12.5f});
+                        if (!ws.name.cn.empty())
+                            lines.push_back({tr("  武器: ", "  Weapon: ") + ws.name.get(en), kWhite, 12.f});
+                        lines.push_back({tr("  攻击 ", "  ATK ") + std::to_string(ws.damage) +
+                                         tr("  ·  暴击 ", "  ·  Crit ") + std::to_string(ws.crit_rate) + "%" +
+                                         tr("  ·  格挡 ", "  ·  Block ") + std::to_string(ws.guard_rate) + "%",
+                                         kMint, 12.f});
+                    } else {
+                        lines.push_back({tr("  武器 ID #", "  Weapon #") + std::to_string(bit->second.wpn_id), kDim, 12.f});
+                    }
+                } else {
+                    lines.push_back({tr("  （未持有或无实时晶片数据）", "  (Not owned or no live chip data)"), kDim, 12.f});
+                }
+
+                auto chart_lvl = [&](unsigned role) -> int {
+                    auto cit = store.live_prog.charts.find(oid);
+                    if (cit == store.live_prog.charts.end() || role >= 10) return -1;
+                    int lv = 0;
+                    for (int k = 0; k < 5; ++k)
+                        if (cit->second[role * 5 + k].unlocked) lv = k + 1;
+                    return lv;
+                };
+
+                if (auto cit = store.index.blade_combat.find(oid); cit != store.index.blade_combat.end()) {
+                    const auto &ci = cit->second;
+                    lines.push_back({"", kDim, 6.f});
+                    lines.push_back({tr("必杀技 (Specials)", "Specials"), kGold, 13.f});
+                    for (int k = 0; k < 3; ++k) {
+                        if (ci.specials[k].cn.empty()) continue;
+                        const int lv = chart_lvl(static_cast<unsigned>(k + 1));
+                        std::string s_line = "  " + std::to_string(k + 1) + ". " + ci.specials[k].get(en);
+                        if (lv >= 0) s_line += "   Lv." + std::to_string(lv) + "/5";
+                        lines.push_back({s_line, kWhite, 12.f});
+                    }
+                    lines.push_back({"", kDim, 6.f});
+                    lines.push_back({tr("战斗技能 (Battle Skills)", "Battle Skills"), kGold, 13.f});
+                    for (int k = 0; k < 3; ++k) {
+                        if (ci.battle_skills[k].cn.empty()) continue;
+                        const int lv = chart_lvl(static_cast<unsigned>(k + 4));
+                        std::string s_line = "  · " + ci.battle_skills[k].get(en);
+                        if (lv >= 0) s_line += "   Lv." + std::to_string(lv) + "/5";
+                        lines.push_back({s_line, kWhite, 12.f});
+                    }
+                    bool any_ba = false;
+                    for (int k = 0; k < 3; ++k) if (!ci.blade_arts[k].cn.empty()) any_ba = true;
+                    if (any_ba) {
+                        lines.push_back({"", kDim, 6.f});
+                        lines.push_back({tr("异刃武技 (Blade Arts)", "Blade Arts"), kGold, 13.f});
+                        std::string ba = "  ";
+                        for (int k = 0; k < 3; ++k) {
+                            if (ci.blade_arts[k].cn.empty()) continue;
+                            if (ba.size() > 2) ba += " · ";
+                            ba += ci.blade_arts[k].get(en);
+                        }
+                        lines.push_back({ba, kCyan, 12.f});
+                    }
+                }
+            }
+
+            const float list_h = std::max(60.f * s, box.y + box.h - y - 24.f * s);
+            const float row_h = 20.f * s;
+            const int vis = std::max(1, static_cast<int>(list_h / row_h));
+            const int n = static_cast<int>(lines.size());
+            const int scr = std::clamp(status_scroll, 0, std::max(0, n - vis));
+            for (int i = 0; i < vis && scr + i < n; ++i) {
+                const auto &ln = lines[static_cast<size_t>(scr + i)];
+                if (!ln.text.empty()) {
+                    ui::sdf::label(c, box.x + pad, y + float(i) * row_h, ln.size, ln.col, ln.text, iw - 8.f * s);
+                }
+            }
+            if (n > vis) {
+                ui::sdf::ScrollbarStyle sb{};
+                sb.mode = nxrt::gfx::SdfMode::ChamferBox;
+                sb.min_thumb_h = 20.f * s;
+                sb.track_rgba = 0x26445866u;
+                sb.thumb_rgba0 = 0x70DEEDBBu;
+                sb.thumb_rgba1 = 0x70DEEDBBu;
+                ui::sdf::scrollbar(c, {box.x + box.w - pad - 4.f * s, y, 3.f * s, list_h}, vis, n, scr, alpha, sb);
+            }
+            ui::sdf::label(c, box.x + pad, box.y + box.h - 20.f * s, 11.f, kDim,
+                           tr("只读状态概览 · 滚轮滚动 · Esc/B 关闭", "Read-only overview · Wheel to scroll · Esc/B close"),
+                           iw);
+            return;
+        }
+
+        if (drv) {
+            ui::sdf::label(c, box.x + pad, y + 8.f * s, 13.f, kDim,
+                           tr("请点击上方同调异刃快切，查看其牵绊圆环并直达图鉴或跳跃旅行。",
+                              "Click an engaged Blade above to inspect its Affinity Chart and jump to Codex / Skip Travel."),
+                           iw);
+            return;
+        }
+        codex::LiveProgressSnapshot::ChartTotals totals{};
+        const auto rows = collect_status_affinity(store, oid, en, totals);
+        const std::string hdr = totals.known
+            ? (tr("已解锁 ", "Unlocked ") + std::to_string(totals.unlocked) + "/" + std::to_string(totals.known))
+            : tr("牵绊圆环", "Affinity Chart");
+        ui::sdf::label(c, box.x + pad, y + 3.f * s, 13.f, kGold, hdr, iw - 114.f * s);
+        const Rect filt_btn{box.x + box.w - pad - 108.f * s, y, 108.f * s, 22.f * s};
+        ui::sdf::mini_pill(c, filt_btn,
+                           status_incomplete_only ? tr("仅未完成", "Incomplete") : tr("全部节点", "All Nodes"),
+                           status_incomplete_only, alpha);
+
+        const float list_top = y + 28.f * s;
+        const float foot_h = 34.f * s;
+        const float list_h = std::max(60.f * s, box.y + box.h - list_top - foot_h);
+        const float row_h = 46.f * s;
+        const int vis = std::max(1, static_cast<int>(list_h / row_h));
+        const int n = static_cast<int>(rows.size());
+        if (n == 0) {
+            ui::sdf::label(c, box.x + pad, list_top + 10.f * s, 13.f, kMint,
+                           status_incomplete_only ? tr("当前异刃牵绊圆环已全部完成或无可追踪节点。",
+                                                       "All Affinity nodes completed or none trackable.")
+                                                  : tr("当前异刃无牵绊圆环记录。", "No Affinity Chart records."),
+                           iw);
+        } else {
+            const int scr = std::clamp(status_scroll, 0, std::max(0, n - vis));
+            for (int i = 0; i < vis && scr + i < n; ++i) {
+                const auto &r = rows[static_cast<size_t>(scr + i)];
+                const bool sel = (scr + i == status_affinity_sel);
+                const Rect rr{box.x + pad, list_top + float(i) * row_h, iw - 8.f * s, row_h - 4.f * s};
+                ui::sdf::pill(c, rr, sel, alpha);
+                const float text_w = rr.w - 72.f * s;
+                ui::sdf::label(c, rr.x + 8.f * s, rr.y + 4.f * s, 12.5f, r.unlocked ? kMint : kGold, r.title, text_w);
+                ui::sdf::label(c, rr.x + 8.f * s, rr.y + 22.f * s, 11.5f, r.unlocked ? kDim : kWhite, r.detail, text_w);
+
+                const Rect codex_b{rr.x + rr.w - 64.f * s, rr.y + 4.f * s, 60.f * s, 18.f * s};
+                ui::sdf::mini_pill(c, codex_b, tr("图鉴", "Codex"), false, alpha);
+                if (r.can_travel) {
+                    const Rect trav_b{rr.x + rr.w - 64.f * s, rr.y + 23.f * s, 60.f * s, 18.f * s};
+                    ui::sdf::mini_pill(c, trav_b, tr("跳跃", "Travel"), true, alpha);
+                }
+            }
+            if (n > vis) {
+                ui::sdf::ScrollbarStyle sb{};
+                sb.mode = nxrt::gfx::SdfMode::ChamferBox;
+                sb.min_thumb_h = 20.f * s;
+                sb.track_rgba = 0x26445866u;
+                sb.thumb_rgba0 = 0x70DEEDBBu;
+                sb.thumb_rgba1 = 0x70DEEDBBu;
+                ui::sdf::scrollbar(c, {box.x + box.w - pad - 4.f * s, list_top, 3.f * s, list_h}, vis, n, scr, alpha, sb);
+            }
+        }
+        const Rect open_all_b{box.x + pad, box.y + box.h - 28.f * s, iw, 22.f * s};
+        ui::sdf::mini_pill(c, open_all_b, tr("在世界图鉴中打开完整牵绊环 ›", "Open Full Affinity Chart in Codex ›"), false, alpha);
+    }
     void current_gear_owner(const CodexStore &store, uint32_t &owner_id, bool &is_driver,
                             std::string &owner_name) const {
         owner_id = 0;
@@ -1247,7 +1875,7 @@ struct StandaloneWardrobePanel {
     Rect model_view_rect(const WardrobeLayout &w, float s) const {
         const auto &vp = ui::shared_studio_viewport();
         if (vp.pure_view()) return w.view_rect;
-        if (picker_open() || presets_open() || gear_open()) {
+        if (picker_open() || presets_open() || gear_open() || status_open()) {
             const Rect dbox = vp.quick_fit_drawer_rect(w.view_rect, s);
             const float left_w = dbox.x - w.view_rect.x - 8.f * s;
             if (left_w >= 200.f * s) {
@@ -2035,6 +2663,8 @@ struct StandaloneWardrobePanel {
                     }
                     return true;
                 }
+            } else if (status_open()) {
+                if (handle_status_input(store, e, vp.quick_fit_drawer_rect(w.view_rect, s), s)) return true;
             } else if (tools_open()) {
                 if (handle_tools_input(store, e, w.tools_pop, s)) return true;
             }
@@ -2056,7 +2686,16 @@ struct StandaloneWardrobePanel {
             return true;
         }
 
-        // Top filter tabs, Gear drawer & Free View toggle
+        // Top filter tabs, Status / Gear drawers & Free View toggle
+        if (hit_click(e, w.status_btn)) {
+            session.pending = -1;
+            if (gear_drawer_was_open) {
+                xc2::inventory::close_gear_drawer();
+                gear_drawer_was_open = false;
+            }
+            vp.toggle_drawer(Drawer::FittingStatus);
+            return false;
+        }
         if (hit_click(e, w.gear_btn)) {
             session.pending = -1;
             vp.toggle_drawer(Drawer::FittingGear);
@@ -2264,6 +2903,7 @@ struct StandaloneWardrobePanel {
             ui::sdf::label(c, w.state_banner.x + 10.f * s, w.state_banner.y + (w.state_banner.h - 14.f * s) * 0.5f,
                            12.f, bcol, btxt, w.state_banner.w - 20.f * s);
         }
+        ui::sdf::mini_pill(c, w.status_btn, tr("状态", "Status"), status_open(), alpha);
         ui::sdf::mini_pill(c, w.gear_btn, tr("装备与快照", "Gear & Sets"), gear_open(), alpha);
         draw_free_view_pill(c, w.free_view_btn, store.free_view, s, alpha);
 
@@ -2415,6 +3055,8 @@ struct StandaloneWardrobePanel {
             std::string oname;
             current_gear_owner(store, oid, drv, oname);
             xc2::inventory::draw_gear_drawer(c, vp.quick_fit_drawer_rect(w.view_rect, s), s, alpha, oid, drv, oname);
+        } else if (status_open()) {
+            draw_status_drawer(store, c, vp.quick_fit_drawer_rect(w.view_rect, s), s, alpha);
         } else if (tools_open()) {
             draw_tools_drawer(store, c, w.tools_pop, s, alpha);
         }

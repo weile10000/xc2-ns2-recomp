@@ -32,6 +32,7 @@ enum class OverlayDrawer : uint8_t {
     FittingPresets = 4,  // Standalone Fitting Room 8-slot Team Presets drawer
     FittingTools = 5,    // Standalone Fitting Room Quick Tools popover
     FittingGear = 6,     // Standalone Fitting Room Alvis Gear & Loadouts drawer
+    FittingStatus = 7,   // Standalone Fitting Room Read-Only Status drawer (Blades, Affinity, Chip/Pouch/Arts)
 };
 
 // Canonical World Codex 10-tab visual order:

@@ -123,6 +123,9 @@ void close_quick_hub();
 // Registers a module tab in Quick Hub (safe to call before or after init_quick_hub).
 void register_hub_module(HubModuleDesc desc);
 
+// Requests switching the active Quick Hub tab to the module with matching `id` (applied on next tick).
+bool switch_hub_module(const char* id);
+
 // Enqueues a transient XC2-styled toast notification on the Toast canvas (no-op when ui_conduit is off).
 void push_toast(std::string title, std::string subtitle, uint32_t accent_rgba = 0x62E2F5FFu,
                 float duration_sec = 3.2f, int32_t opt_face_cell = -1);

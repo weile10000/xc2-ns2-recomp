@@ -258,6 +258,50 @@ void WorldPanel::opened(bool value) {
     if (mode == 1 && loaded) filter_drops();
     if (loaded && !history.empty()) restore_page();
     else sync_studio_selection();
+    consume_external_jump();
+}
+
+void WorldPanel::queue_external_jump(ExternalJump j) {
+    std::lock_guard guard(mu);
+    pending_jump = j;
+}
+
+void WorldPanel::consume_external_jump() {
+    if (pending_jump.kind == ExternalJumpKind::None || !loaded) return;
+    const auto j = pending_jump;
+    pending_jump = {};
+    if (j.kind == ExternalJumpKind::Monster) {
+        if (j.index < index.entries.size()) {
+            jump_to_monster_entry(j.index);
+            if (j.auto_travel && count() && selected_entry_unlocked()) {
+                update_hint(0.f);
+                start_travel();
+            }
+        }
+    } else if (j.kind == ExternalJumpKind::Material && j.id) {
+        open_material(j.id);
+    } else if (j.kind == ExternalJumpKind::Pouch && j.id) {
+        open_pouch(j.id);
+    } else if (j.kind == ExternalJumpKind::Talk && j.id) {
+        open_talk(j.id);
+    } else if (j.kind == ExternalJumpKind::Quest && j.id) {
+        open_quest(j.id);
+    } else if (j.kind == ExternalJumpKind::BladeAffinity && j.id) {
+        reset_pages();
+        mode = 4;
+        blade_role_filter = 0;
+        blade_group_filter = -1;
+        filter_blades();
+        for (size_t i = 0; i < visible_blades.size(); ++i) {
+            if (index.showcase.blades[visible_blades[i]].id == j.id) {
+                blade_selected = static_cast<int>(i);
+                affinity_cursor = 0;
+                build_links();
+                sync_studio_selection();
+                break;
+            }
+        }
+    }
 }
 
 void WorldPanel::tick(float dt_sec) {
@@ -269,6 +313,7 @@ void WorldPanel::tick(float dt_sec) {
 
     ui::shared_studio_viewport().tick(ui::studio_logic::ViewportOwner::WorldCodex, dt_sec, current_voice_meta());
     refresh_from_store(false);
+    if (pending_jump.kind != ExternalJumpKind::None && loaded) consume_external_jump();
 
     if (field.token != live.token) {
         reset_pages();
@@ -541,6 +586,7 @@ void WorldPanel::draw(const Canvas &c, Rect r, float alpha) const {
 }
 
 namespace {
+std::weak_ptr<detail::WorldPanel> g_world_panel;
 template <class P> void bind_panel(ui::HubModuleDesc d, std::shared_ptr<P> p) {
     d.on_open = [p] { p->opened(true); };
     d.on_close = [p] { p->opened(false); };
@@ -558,6 +604,34 @@ template <class P> void bind_panel(ui::HubModuleDesc d, std::shared_ptr<P> p) {
 
 namespace xc2::guide {
 
+namespace {
+bool dispatch_jump(detail::WorldPanel::ExternalJump j) {
+    auto p = detail::g_world_panel.lock();
+    if (!p) return false;
+    p->queue_external_jump(j);
+    return ui::switch_hub_module("world_codex");
+}
+} // namespace
+
+bool jump_to_monster(size_t entry_idx, bool auto_travel) {
+    return dispatch_jump({detail::WorldPanel::ExternalJumpKind::Monster, entry_idx, 0u, auto_travel});
+}
+bool jump_to_material(uint32_t item_id) {
+    return dispatch_jump({detail::WorldPanel::ExternalJumpKind::Material, 0u, item_id, false});
+}
+bool jump_to_pouch(uint32_t item_id) {
+    return dispatch_jump({detail::WorldPanel::ExternalJumpKind::Pouch, 0u, item_id, false});
+}
+bool jump_to_talk(uint32_t talk_id) {
+    return dispatch_jump({detail::WorldPanel::ExternalJumpKind::Talk, 0u, talk_id, false});
+}
+bool jump_to_quest(uint32_t quest_id) {
+    return dispatch_jump({detail::WorldPanel::ExternalJumpKind::Quest, 0u, quest_id, false});
+}
+bool jump_to_blade_affinity(uint32_t blade_id) {
+    return dispatch_jump({detail::WorldPanel::ExternalJumpKind::BladeAffinity, 0u, blade_id, false});
+}
+
 void init() {
     // F2 Top Bar order: Save Manager (10) -> World Codex (20, includes Battle Lessons) -> Fitting Room (30)
     {
@@ -571,7 +645,9 @@ void init() {
         d.footer_en =
             "[-/L] Mode  [ZL+A/U] Links  [B] Back  [LMB/R-Stick] Orbit  [RMB/L3+L-Stick] Pan  [Wheel/ZL·ZR] Zoom  [R/RS] Reset  [V] Voice  [H] Pure  [P] Clean PNG";
         d.order = 20;
-        detail::bind_panel(d, std::make_shared<detail::WorldPanel>());
+        auto panel = std::make_shared<detail::WorldPanel>();
+        detail::g_world_panel = panel;
+        detail::bind_panel(d, std::move(panel));
     }
 
     // Peer Standalone Fitting Room (order = 30) sharing CodexStore, StudioViewportController, and FittingSession

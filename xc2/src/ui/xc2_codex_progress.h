@@ -153,6 +153,29 @@ struct LiveCommonBlade {
     }
 };
 
+struct DriverPouchSlot {
+    uint16_t item_id = 0;      // ITM_FavoriteList ID (40001..40428) or 0 if empty
+    bool unlocked = false;
+    float remaining_sec = 0.f;
+    bool operator==(const DriverPouchSlot& o) const {
+        return item_id == o.item_id && unlocked == o.unlocked &&
+               static_cast<int>(remaining_sec) == static_cast<int>(o.remaining_sec);
+    }
+};
+
+struct DriverLiveStatus {
+    std::array<uint16_t, 3> blades{};                // +0x12 engaged blade IDs
+    std::array<DriverPouchSlot, 3> pouch{};          // +0x570..+0x587 (stride 8: f32 sec, u16 id, u16 unlocked)
+    std::map<uint8_t, std::array<uint16_t, 3>> arts; // +0xc0 + (wt-1)*0x14 (3x u32 -> u16 BTL_Arts_Dr ID)
+    bool operator==(const DriverLiveStatus&) const = default;
+};
+
+struct BladeLiveStatus {
+    uint16_t owner_driver = 0; // +0x004 owner driver_id
+    uint16_t wpn_id = 0;       // +0x82c ITM_PcWpn ID (verified retail 3.0.1 c_0036.cpp)
+    bool operator==(const BladeLiveStatus&) const = default;
+};
+
 struct LiveProgressSnapshot {
     bool valid = false;
     bool in_game = false;
@@ -208,6 +231,8 @@ struct LiveProgressSnapshot {
     std::vector<uint16_t> active_party_drivers;  // ordered active party drivers (Base 1..16, Torna 17..19)
     std::vector<uint16_t> active_party_blades;   // ordered engaged blades (Base CHR_Bl + Common 1197..1422, Torna 1127..1132)
     std::vector<LiveCommonBlade> live_common_blades;
+    std::unordered_map<uint16_t, DriverLiveStatus> driver_status;
+    std::unordered_map<uint16_t, BladeLiveStatus> blade_status;
     // Keep exact slot assignments separate from gallery aliases (e.g. the Aegis).
     std::array<std::array<uint16_t, 3>, 20> party_slots{};
     bool paired(uint32_t driver, uint32_t blade) const {
@@ -373,6 +398,8 @@ struct LiveProgressSnapshot {
                party_slots == o.party_slots &&
                active_party_blades == o.active_party_blades &&
                live_common_blades == o.live_common_blades &&
+               driver_status == o.driver_status &&
+               blade_status == o.blade_status &&
                native_book_kills == o.native_book_kills &&
                native_book_seen == o.native_book_seen &&
                landmark_flags == o.landmark_flags && talk_flags == o.talk_flags &&
@@ -481,6 +508,39 @@ inline bool parse_base_progress(const uint8_t* base, size_t base_sz, LiveProgres
         std::memcpy(&did, base + off + 0x0Eu, 2);
         if (joined != 0u && did >= 1u && did <= 32u) {
             out.joined_drivers.insert(did);
+            if (!torna && off + kDriverStride <= base_sz) {
+                DriverLiveStatus ds{};
+                for (size_t b = 0; b < 3u; ++b) {
+                    std::memcpy(&ds.blades[b], base + off + kDriverOffBlades + b * 2u, 2);
+                }
+                for (size_t s = 0; s < 3u; ++s) {
+                    const size_t poff = off + 0x570u + s * 8u;
+                    float rem = 0.f;
+                    uint16_t pid = 0, unl = 0;
+                    std::memcpy(&rem, base + poff, 4);
+                    std::memcpy(&pid, base + poff + 4u, 2);
+                    std::memcpy(&unl, base + poff + 6u, 2);
+                    ds.pouch[s].unlocked = (unl != 0u) || (pid != 0u);
+                    if (pid >= 40001u && pid <= 40500u) {
+                        ds.pouch[s].item_id = pid;
+                        ds.pouch[s].remaining_sec = (std::isfinite(rem) && rem > 0.f && rem < 100000.f) ? rem : 0.f;
+                    }
+                }
+                // Base GfDataDriver weapon-arts table covers WpnType 1..26 (+0xc0..+0x2c7, stride 0x14);
+                // +0x2d4 is NG+ accessory slot 3 and +0x2e0+ holds art-level bytes (0x0505 = 1285).
+                for (uint8_t wt = 1u; wt <= 26u; ++wt) {
+                    const size_t aoff = off + 0xc0u + static_cast<size_t>(wt - 1u) * 0x14u;
+                    if (aoff + 12u > off + 0x2d0u) break;
+                    uint32_t a0 = 0, a1 = 0, a2 = 0;
+                    std::memcpy(&a0, base + aoff, 4);
+                    std::memcpy(&a1, base + aoff + 4u, 4);
+                    std::memcpy(&a2, base + aoff + 8u, 4);
+                    if ((a0 > 0u && a0 < 1000u) || (a1 > 0u && a1 < 1000u) || (a2 > 0u && a2 < 1000u)) {
+                        ds.arts[wt] = {static_cast<uint16_t>(a0), static_cast<uint16_t>(a1), static_cast<uint16_t>(a2)};
+                    }
+                }
+                out.driver_status[did] = std::move(ds);
+            }
         }
     }
 
@@ -492,6 +552,12 @@ inline bool parse_base_progress(const uint8_t* base, size_t base_sz, LiveProgres
         std::memcpy(&bid, base + off + 6u, 2);
         if (acq != 0u && bid != 0u) {
             out.owned_blades.insert(bid);
+            if (!torna && off + kBladeSlotStride <= base_sz) {
+                BladeLiveStatus bs{};
+                std::memcpy(&bs.owner_driver, base + off + 4u, 2);
+                std::memcpy(&bs.wpn_id, base + off + 0x82cu, 2);
+                out.blade_status[bid] = bs;
+            }
             // Common Blade instances live in GfDataBlade slots 196..421 (bid 1197..1422).
             if (!torna && bid >= 1197u && bid <= 1422u && off + kBladeSlotStride <= base_sz) {
                 auto read_cstr = [](const uint8_t* p, size_t max_len) -> std::string {

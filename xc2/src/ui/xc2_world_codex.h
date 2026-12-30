@@ -750,6 +750,20 @@ struct QuestCatalog {
         return it == community.end() ? nullptr : &it->second;
     }
 };
+struct BladeCombatInfo {
+    std::array<Text, 3> specials;      // BArts1..3 -> BTL_Arts_Bl (btl_arts_bl_ms)
+    std::array<Text, 3> blade_arts;    // NArts1..3 -> BTL_Arts_BlSp (btl_arts_blsp_ms)
+    std::array<Text, 3> battle_skills; // BSkill1..3 -> BTL_Skill_Bl (btl_skill_bl_name)
+};
+struct WeaponStatInfo {
+    Text name;
+    Text chip_name;
+    uint32_t chip_id = 0;
+    uint16_t wpn_type = 0;
+    uint16_t damage = 0;
+    uint16_t crit_rate = 0;
+    uint16_t guard_rate = 0;
+};
 struct Index {
     std::map<uint32_t, Material> materials;
     ShopCatalog shops;
@@ -764,6 +778,10 @@ struct Index {
     std::map<uint32_t, std::vector<Landmark>> landmarks;
     std::map<uint32_t, std::string> resources;
     ShowcaseIndex showcase;
+    std::unordered_map<uint32_t, Text> driver_arts;
+    std::unordered_map<uint32_t, BladeCombatInfo> blade_combat;
+    std::unordered_map<uint32_t, WeaponStatInfo> weapon_stats;
+    std::unordered_map<uint32_t, Text> wpn_type_names;
 };
 
 inline std::string make_vanguard_motion_stem(const std::string &base_mot) {
@@ -2811,6 +2829,101 @@ inline Index load_index() {
     load_talks(index, common, gmk, ms_cn, ms_gb, map_areas);
     load_shops(index, common, gmk, ms_cn, ms_gb, maps, map_areas, torna_maps, lookup_quest);
     load_quests(index, common, gmk, ms_cn, ms_gb, maps, map_areas, torna_maps);
+
+    // Populate read-only combat status lookup tables (Core Chips/Weapons, Driver Arts, Blade Specials/Skills/Arts).
+    {
+        auto pair_msg = [](const Table &tcn, const Table &ten, uint32_t id) -> Text {
+            Text t{};
+            if (!id) return t;
+            if (tcn.count && id >= tcn.first && id - tcn.first < tcn.count)
+                t.cn = clean_msg_line(tcn.text(id - tcn.first, "name"));
+            if (ten.count && id >= ten.first && id - ten.first < ten.count)
+                t.en = clean_msg_line(ten.text(id - ten.first, "name"));
+            if (t.cn.empty()) t.cn = t.en;
+            if (t.en.empty()) t.en = t.cn;
+            return t;
+        };
+        Table t_dr_arts, t_bl_arts, t_bl_sp, t_bl_skill, t_wpn, t_chip, t_wt, t_bl;
+        Table m_dr_cn, m_dr_en, m_bl_cn, m_bl_en, m_sp_cn, m_sp_en, m_sk_cn, m_sk_en;
+        Table m_wpn_cn, m_wpn_en, m_chip_cn, m_chip_en, m_wt_cn, m_wt_en;
+        if (t_dr_arts.load(common, "BTL_Arts_Dr")) {
+            m_dr_cn.load(ms_cn, "btl_arts_dr_ms");
+            m_dr_en.load(ms_gb, "btl_arts_dr_ms");
+            for (uint32_t i = 0; i < t_dr_arts.count; ++i) {
+                const uint32_t mid = t_dr_arts.number(i, "Name");
+                if (mid) index.driver_arts[t_dr_arts.first + i] = pair_msg(m_dr_cn, m_dr_en, mid);
+            }
+        }
+        if (t_wt.load(common, "ITM_PcWpnType")) {
+            m_wt_cn.load(ms_cn, "itm_pcwpntype_ms");
+            m_wt_en.load(ms_gb, "itm_pcwpntype_ms");
+            for (uint32_t i = 0; i < t_wt.count; ++i) {
+                const uint32_t mid = t_wt.number(i, "Name");
+                if (mid) index.wpn_type_names[t_wt.first + i] = pair_msg(m_wt_cn, m_wt_en, mid);
+            }
+        }
+        if (t_wpn.load(common, "ITM_PcWpn")) {
+            m_wpn_cn.load(ms_cn, "itm_pcwpn_ms");
+            m_wpn_en.load(ms_gb, "itm_pcwpn_ms");
+            std::unordered_map<uint32_t, std::pair<uint32_t, Text>> wpn_to_chip;
+            if (t_chip.load(common, "ITM_PcWpnChip")) {
+                m_chip_cn.load(ms_cn, "itm_pcwpnchip_ms");
+                m_chip_en.load(ms_gb, "itm_pcwpnchip_ms");
+                for (uint32_t i = 0; i < t_chip.count; ++i) {
+                    const uint32_t cid = t_chip.first + i;
+                    const Text cname = pair_msg(m_chip_cn, m_chip_en, t_chip.number(i, "Name"));
+                    for (int k = 1; k <= 38; ++k) {
+                        char col[24]{};
+                        std::snprintf(col, sizeof col, "CreateWpn%d", k);
+                        const uint32_t wid = t_chip.number(i, col);
+                        if (wid) wpn_to_chip.try_emplace(wid, cid, cname);
+                    }
+                }
+            }
+            for (uint32_t i = 0; i < t_wpn.count; ++i) {
+                const uint32_t wid = t_wpn.first + i;
+                WeaponStatInfo info{};
+                info.name = pair_msg(m_wpn_cn, m_wpn_en, t_wpn.number(i, "Name"));
+                info.wpn_type = static_cast<uint16_t>(t_wpn.number(i, "WpnType"));
+                info.damage = static_cast<uint16_t>(t_wpn.number(i, "Damage"));
+                info.crit_rate = static_cast<uint16_t>(t_wpn.number(i, "CriRate"));
+                info.guard_rate = static_cast<uint16_t>(t_wpn.number(i, "GuardRate"));
+                if (auto it = wpn_to_chip.find(wid); it != wpn_to_chip.end()) {
+                    info.chip_id = it->second.first;
+                    info.chip_name = it->second.second;
+                }
+                index.weapon_stats[wid] = std::move(info);
+            }
+        }
+        if (t_bl.load(common, "CHR_Bl")) {
+            t_bl_arts.load(common, "BTL_Arts_Bl");
+            t_bl_sp.load(common, "BTL_Arts_BlSp");
+            t_bl_skill.load(common, "BTL_Skill_Bl");
+            m_bl_cn.load(ms_cn, "btl_arts_bl_ms");
+            m_bl_en.load(ms_gb, "btl_arts_bl_ms");
+            m_sp_cn.load(ms_cn, "btl_arts_blsp_ms");
+            m_sp_en.load(ms_gb, "btl_arts_blsp_ms");
+            m_sk_cn.load(ms_cn, "btl_skill_bl_name");
+            m_sk_en.load(ms_gb, "btl_skill_bl_name");
+            auto lookup_row_name = [&](const Table &tbl, const Table &mcn, const Table &men, uint32_t id) -> Text {
+                if (!id || !tbl.count || id < tbl.first || id - tbl.first >= tbl.count) return {};
+                return pair_msg(mcn, men, tbl.number(id - tbl.first, "Name"));
+            };
+            for (uint32_t i = 0; i < t_bl.count; ++i) {
+                const uint32_t bid = t_bl.first + i;
+                BladeCombatInfo ci{};
+                const char *ba_cols[3] = {"BArts1", "BArts2", "BArts3"};
+                const char *na_cols[3] = {"NArts1", "NArts2", "NArts3"};
+                const char *sk_cols[3] = {"BSkill1", "BSkill2", "BSkill3"};
+                for (int k = 0; k < 3; ++k) {
+                    ci.specials[k] = lookup_row_name(t_bl_arts, m_bl_cn, m_bl_en, t_bl.number(i, ba_cols[k]));
+                    ci.blade_arts[k] = lookup_row_name(t_bl_sp, m_sp_cn, m_sp_en, t_bl.number(i, na_cols[k]));
+                    ci.battle_skills[k] = lookup_row_name(t_bl_skill, m_sk_cn, m_sk_en, t_bl.number(i, sk_cols[k]));
+                }
+                index.blade_combat[bid] = std::move(ci);
+            }
+        }
+    }
     return index;
 }
 } // namespace xc2::guide::world
