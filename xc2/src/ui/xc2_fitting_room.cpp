@@ -624,10 +624,12 @@ bool FittingSession::perform_action(CodexStore &store, int id, int dir) {
     }
 }
 
-studio::ModelRequest FittingSession::build_request(const CodexStore &store) const {
+studio::ModelRequest FittingSession::build_request(const CodexStore &store,
+                                                   const world::WeaponEntry *chip_preview) const {
     if (!target.valid) return {};
-    const world::WeaponEntry *override_we = nullptr;
-    if (draft.weapon_idx >= 0 && static_cast<size_t>(draft.weapon_idx) < store.index.showcase.weapons.size()) {
+    // Preview the stock model without editing the appearance draft or its saved skin.
+    const world::WeaponEntry *override_we = chip_preview;
+    if (!override_we && draft.weapon_idx >= 0 && static_cast<size_t>(draft.weapon_idx) < store.index.showcase.weapons.size()) {
         const auto &we = store.index.showcase.weapons[static_cast<size_t>(draft.weapon_idx)];
         if (store.weapon_unlock(we).unlocked) override_we = &we;
     }
@@ -650,7 +652,9 @@ studio::ModelRequest FittingSession::build_request(const CodexStore &store) cons
             dressed.wpn_l_model = override_we->rsc_l ? override_we->model_l : std::string{};
             dressed.wpn_l_motion = override_we->rsc_l ? override_we->motion_l : std::string{};
         }
-        return build_blade_request(dressed, draft.outfit_idx, stance);
+        const auto pose = chip_preview && stance == studio::WeaponStance::Unarmed
+                        ? studio::WeaponStance::Drawn : stance;
+        return build_blade_request(dressed, draft.outfit_idx, pose);
     }
     return {};
 }
@@ -1221,8 +1225,38 @@ struct StandaloneWardrobePanel {
     struct Choice {
         Plan plan;
         std::string name, current, detail, effect;
+        std::string favorite, category;
+        int priority = 0;
     };
+    void tag_preferences(Choice &row, const CodexStore &store, uint32_t driver,
+                         const world::PouchItemEntry &item, bool en) const {
+        using Match = world::PouchPreferences::Match;
+        auto add = [&](uint32_t id, bool drv, Match match) {
+            if (match == Match::None) return;
+            auto &names = match == Match::Item ? row.favorite : row.category;
+            if (!names.empty()) names += en ? ", " : "、";
+            names += lookup_person_name(store, id, drv, en);
+            row.priority += match == Match::Item ? 10 : 1;
+        };
+        const auto &live = store.live_prog;
+        auto ds = live.driver_status.find(driver);
+        if (ds == live.driver_status.end()) return;
+        if (auto it = store.index.driver_preferences.find(driver); it != store.index.driver_preferences.end())
+            add(driver, true, it->second.match(item));
+        for (auto bid : ds->second.blades) {
+            if (auto it = live.blade_status.find(bid); bid && it != live.blade_status.end())
+                add(bid, false, it->second.preferences.match(item));
+        }
+    }
+
+    static std::string chip_effect(const world::WeaponStatInfo &w, bool en) {
+        if (!w.has_special) return tr("无特殊效果", "No special effect");
+        return w.special.get(en).empty() ? tr("效果未知", "Unknown effect") : w.special.get(en);
+    }
+
     int replace_slot = 0, replace_index = 0;
+    bool compare_current = false;
+    uint32_t preview_owner = 0, preview_weapon = 0;
     std::optional<Plan> review;
     std::chrono::steady_clock::time_point review_until{};
     Result feedback = Result::Idle;
@@ -1230,6 +1264,7 @@ struct StandaloneWardrobePanel {
     void reset_picker() {
         review.reset();
         replace_index = replace_slot = 0;
+        compare_current = false;
         feedback = Result::Idle;
     }
     // Rebuild formatted options only when the live snapshot, selection or safety gate changes.
@@ -1259,6 +1294,7 @@ struct StandaloneWardrobePanel {
                 rows.push_back({{epoch, oid, unsigned(replace_slot), id, n, slot.item_id, id, 0},
                     p.name.get(en), current, p.category.get(en) + "  ·  " + std::to_string(p.duration_min) +
                     tr(" 分钟  ·  基础信赖 +", " min  ·  Base trust +") + std::to_string(p.trust), p.effects.get(en)});
+                tag_preferences(rows.back(), store, oid, p, en);
             }
         } else {
             auto it = live.blade_status.find(oid);
@@ -1282,8 +1318,21 @@ struct StandaloneWardrobePanel {
                     diff(a.crit_rate, b.crit_rate) + tr("%   格挡 ", "%   Block ") + diff(a.guard_rate, b.guard_rate) + "%"});
             }
         }
-        std::sort(rows.begin(), rows.end(), [](const Choice &a, const Choice &b) { return a.plan.item < b.plan.item; });
+        std::sort(rows.begin(), rows.end(), [](const Choice &a, const Choice &b) {
+            if (a.priority != b.priority) return a.priority > b.priority;
+            return a.plan.item < b.plan.item;
+        });
         return rows;
+    }
+
+    const std::vector<Choice> &replacement_rows(const CodexStore &store, uint32_t oid, bool drv) {
+        const auto epoch = xc2::inventory::status_epoch();
+        const ChoiceKey key{store.data_rev, store.state_rev, epoch, oid, replace_slot, drv, ui::hub_english()};
+        if (choice_key != key) {
+            cached_choices = choices(store, oid, drv, epoch);
+            choice_key = key;
+        }
+        return cached_choices;
     }
 
     // Shared layout for drawing and hit testing. Confirmation is tied to the complete preview, never a row index.
@@ -1315,15 +1364,9 @@ struct StandaloneWardrobePanel {
             }
             y += 28*s;
         }
-        const auto epoch = xc2::inventory::status_epoch();
-        const ChoiceKey key{store.data_rev, store.state_rev, epoch, oid, replace_slot, drv, ui::hub_english()};
-        if (choice_key != key) {
-            cached_choices = choices(store, oid, drv, epoch);
-            choice_key = key;
-        }
-        const auto &rows = cached_choices;
+        const auto &rows = replacement_rows(store, oid, drv);
         const int n = int(rows.size());
-        const int vis = std::max(1, int((bottom - y - 130*s)/(25*s)));
+        const int vis = std::max(1, int((bottom - y - 188*s)/(25*s)));
         const int idx = std::clamp(replace_index, 0, std::max(0,n-1));
         const int first = std::clamp(idx-vis/2, 0, std::max(0,n-vis));
         const auto now = std::chrono::steady_clock::now();
@@ -1336,6 +1379,7 @@ struct StandaloneWardrobePanel {
         }
         if (event && !review && (event->up || event->down || event->mouse_wheel_y)) {
             int delta = int(event->down) - int(event->up) + int(event->mouse_wheel_y < 0) - int(event->mouse_wheel_y > 0);
+            compare_current = false;
             replace_index = std::clamp(idx + delta, 0, std::max(0,n-1));
             feedback = Result::Idle;
             return;
@@ -1343,9 +1387,12 @@ struct StandaloneWardrobePanel {
         if (!n) label(y, tr("没有可替换的库存，或当前目标不可用", "No compatible stock or unavailable target"), kDim);
         for (int i = first; i < std::min(n, first + vis); ++i) {
             const auto &r = rows[i];
-            if (pill({x,y+(i-first)*25*s,w,23*s}, r.name + "   ×" + std::to_string(r.plan.count), i == idx)) {
+            const std::string tag = !r.favorite.empty() ? tr("最爱 · ", "Favorite · ") :
+                                    !r.category.empty() ? tr("喜好 · ", "Liked · ") : "";
+            if (pill({x,y+(i-first)*25*s,w,23*s}, tag + r.name + "   ×" + std::to_string(r.plan.count), i == idx)) {
                 review.reset();
                 replace_index = i;
+                compare_current = false;
                 feedback = Result::Idle;
                 return;
             }
@@ -1353,14 +1400,47 @@ struct StandaloneWardrobePanel {
         if (n) {
             const auto &r = rows[idx];
             const auto count = std::to_string(r.plan.count) + "→" + std::to_string(r.plan.count - 1);
-            label(bottom-126*s, (review ? tr("库存 ", "Stock ") + count :
+            label(bottom-184*s, (review ? tr("库存 ", "Stock ") + count :
                   std::to_string(idx+1)+"/"+std::to_string(n))+"   "+r.current+" → "+r.name, kCyan);
-            label(bottom-108*s, r.detail, kWhite);
-            label(bottom-90*s, r.effect, kMint);
+            label(bottom-167*s, r.detail, kWhite);
+            const bool en = ui::hub_english();
+            auto two_lines = [&](float offset, const std::string &text, uint32_t color) {
+                if (!canvas) return;
+                const auto lines = ui::sdf::wrap_two_lines(*canvas, 11.f, text, w, en);
+                ui::sdf::label(*canvas, x, bottom-offset*s, 11.f, color, lines.first, w);
+                if (!lines.second.empty())
+                    ui::sdf::label(*canvas, x, bottom-(offset-13)*s, 11.f, color, lines.second, w);
+            };
+            if (drv) {
+                two_lines(149, r.effect, kMint);
+                label(bottom-120*s, tr("最爱物品  ", "Favorite item  ") + (r.favorite.empty() ? "—" : r.favorite), kGold);
+                label(bottom-102*s, tr("喜爱品类  ", "Liked category  ") + (r.category.empty() ? "—" : r.category), kCyan);
+            } else {
+                label(bottom-150*s, r.effect, kMint);
+                const auto &old = store.index.weapon_stats.at(r.plan.before);
+                const auto &next = store.index.weapon_stats.at(r.plan.after);
+                two_lines(132, tr("当前  ", "Now  ") + chip_effect(old, en), kDim);
+                two_lines(104, tr("替换  ", "New  ") + chip_effect(next, en), kGold);
+            }
             const bool ready = r.plan.epoch && result != Result::Pending;
-            if (!review) {
-                label(bottom-71*s, drv ? tr("同一物品不能重复放入 · ← → 切换槽位", "No duplicate items · ← → Change slot")
-                                       : tr("显示武器基础值 · 外观幻化保持不变", "Base weapon stats · Appearance overrides stay active"), kDim);
+            if (!review && drv) {
+                label(bottom-71*s, tr("同一物品不能重复放入 · ← → 切换槽位", "No duplicate items · ← → Change slot"), kDim);
+            } else if (!review) {
+                const auto &db = store.index;
+                const auto *candidate = db.weapon_stats.at(r.plan.after).preview(db.showcase);
+                const auto *current = db.weapon_stats.at(r.plan.before).preview(db.showcase);
+                const bool same = candidate && candidate == current;
+                if (!candidate || !current || same) {
+                    label(bottom-71*s, same ? tr("两枚晶片的武器外观相同", "Same weapon model")
+                          : !candidate ? tr("候选模型不可用", "Preview unavailable")
+                                       : tr("预览候选武器 · 不改变幻化", "Previewing candidate · Skin unchanged"), kDim);
+                } else if (pill({x, bottom-76*s, w, 22*s}, compare_current
+                          ? tr("当前武器 · [N/X] 看候选", "Current · [N/X] Show candidate")
+                          : tr("候选武器 · [N/X] 看当前", "Candidate · [N/X] Show current"), compare_current)
+                           || (event && event->action_x)) {
+                    compare_current = !compare_current;
+                    return;
+                }
             }
             if (review) {
                 label(bottom-71*s, drv ? tr("消耗 1 件，原效果及剩余时间将被覆盖", "Uses one item. Replaces the current effect and timer.")
@@ -1375,6 +1455,7 @@ struct StandaloneWardrobePanel {
                     feedback = xc2::inventory::submit_replacement(*review);
                     review.reset();
                 } else {
+                    compare_current = false;
                     review = r.plan;
                     review_until = now + std::chrono::seconds(20);
                     feedback = Result::Idle;
@@ -1394,10 +1475,17 @@ struct StandaloneWardrobePanel {
         label(bottom-20*s, msg, result == Result::Applied ? kMint : kGold);
     }
 
+    static float status_scale(Rect box, float scale) {
+        // Keep room for tabs, pouch slots, at least one item and the full comparison footer.
+        return std::min({scale, box.h / 286.f, box.w / 290.f});
+    }
+
     bool handle_status_input(const CodexStore &store, const Event &e, Rect box, float s) {
+        s = status_scale(box, s);
         const bool in_box = e.mouse_in_safe && ui::sdf::rect_contains(e.mouse_x, e.mouse_y, box);
         const bool drawer_mouse = (e.mouse_click || e.mouse_wheel_y != 0) && in_box;
-        const bool drawer_key = e.cancel || e.up || e.down || e.left || e.right || e.confirm;
+        const bool drawer_key = e.cancel || e.up || e.down || e.left || e.right || e.confirm ||
+                                (status_tab == 2 && e.action_x);
         if (!drawer_mouse && !drawer_key) return false;
 
         if (e.cancel) {
@@ -1448,7 +1536,7 @@ struct StandaloneWardrobePanel {
 
         const auto partners = collect_status_partners(store, oid, drv, en);
         float y = box.y + 40.f * s;
-        if (!partners.empty()) {
+        if (!partners.empty() && (status_tab != 2 || box.h >= 360*s)) {
             const float chip_y = y + 18.f * s;
             const float gap = 4.f * s;
             const float cw = (iw - gap * float(partners.size() - 1)) / float(partners.size());
@@ -1545,7 +1633,9 @@ struct StandaloneWardrobePanel {
         return true;
     }
 
-    void draw_status_drawer(const CodexStore &store, const Canvas &c, Rect box, float s, float alpha) {
+    void draw_status_drawer(const CodexStore &store, const Canvas &parent, Rect box, float s, float alpha) {
+        Canvas c = parent;
+        c.scale = s = status_scale(box, s);
         ui::sdf::flat_panel(c, box, alpha);
         const bool en = ui::hub_english();
         const float pad = 12.f * s;
@@ -1567,7 +1657,7 @@ struct StandaloneWardrobePanel {
 
         const auto partners = collect_status_partners(store, oid, drv, en);
         float y = box.y + 40.f * s;
-        if (!partners.empty()) {
+        if (!partners.empty() && (status_tab != 2 || box.h >= 360*s)) {
             ui::sdf::label(c, box.x + pad, y, 11.5f, kCyan,
                            drv ? tr("同调异刃 · 点击快切 3D 视图", "Engaged Blades · Click to view 3D")
                                : tr("所属御刃者 / 同调搭档 · 点击快切", "Driver & Engaged Blades · Click to switch"),
@@ -1607,11 +1697,37 @@ struct StandaloneWardrobePanel {
                 float size = 12.5f;
             };
             std::vector<RowLine> lines;
+            auto personal_tastes = [&](const world::PouchPreferences &pref) {
+                const auto &shops = store.index.shops;
+                std::string items, categories;
+                for (auto id : pref.items) {
+                    auto it = shops.pouch_items.find(id);
+                    if (!id || it == shops.pouch_items.end()) continue;
+                    if (!items.empty()) items += " · ";
+                    items += it->second.name.get(en);
+                }
+                for (auto id : pref.categories) {
+                    auto it = shops.pouch_categories.find(id);
+                    if (!id || it == shops.pouch_categories.end()) continue;
+                    if (!categories.empty()) categories += " · ";
+                    categories += it->second.get(en);
+                }
+                if (!items.empty()) {
+                    auto names = ui::sdf::wrap_two_lines(c, 11.5f, tr("  最爱物品  ", "  Favorite items  ") + items,
+                                                         iw - 8*s, en);
+                    lines.push_back({names.first, kGold, 11.5f});
+                    if (!names.second.empty()) lines.push_back({names.second, kGold, 11.5f});
+                }
+                if (!categories.empty())
+                    lines.push_back({tr("  喜爱品类  ", "  Liked categories  ") + categories, kCyan, 11.5f});
+            };
             if (drv) {
                 lines.push_back({oname + tr(" · 收纳包", " · Pouch Items"), kGold, 13.5f});
                 auto it = store.live_prog.driver_status.find(static_cast<uint16_t>(oid));
                 if (it != store.live_prog.driver_status.end()) {
                     const auto &ds = it->second;
+                    if (auto p = store.index.driver_preferences.find(oid); p != store.index.driver_preferences.end())
+                        personal_tastes(p->second);
                     for (size_t i = 0; i < 3; ++i) {
                         const auto &ps = ds.pouch[i];
                         std::string s_line = tr("  槽 ", "  Slot ") + std::to_string(i + 1) + ": ";
@@ -1632,8 +1748,15 @@ struct StandaloneWardrobePanel {
                             }
                             nm += tr("  ·  库存 ", "  ·  Stock ") + std::to_string(store.live_prog.pouch_owned_count(ps.item_id));
                             lines.push_back({s_line + nm, kMint, 12.5f});
-                            if (pit != store.index.shops.pouch_items.end() && !pit->second.effects.cn.empty()) {
-                                lines.push_back({"      " + pit->second.effects.get(en), kDim, 11.f});
+                            if (pit != store.index.shops.pouch_items.end()) {
+                                const auto &item = pit->second;
+                                if (!item.effects.get(en).empty()) lines.push_back({"      " + item.effects.get(en), kDim, 11.f});
+                                Choice tags{};
+                                tag_preferences(tags, store, oid, item, en);
+                                if (!tags.favorite.empty())
+                                    lines.push_back({tr("      最爱物品 · ", "      Favorite item · ") + tags.favorite, kGold, 11.f});
+                                if (!tags.category.empty())
+                                    lines.push_back({tr("      喜爱品类 · ", "      Liked category · ") + tags.category, kCyan, 11.f});
                             }
                         }
                     }
@@ -1699,6 +1822,9 @@ struct StandaloneWardrobePanel {
                                          tr("  ·  暴击 ", "  ·  Crit ") + std::to_string(ws.crit_rate) + "%" +
                                          tr("  ·  格挡 ", "  ·  Block ") + std::to_string(ws.guard_rate) + "%",
                                          kMint, 12.f});
+                        auto effect = ui::sdf::wrap_two_lines(c, 11.5f, "  " + chip_effect(ws, en), iw - 8*s, en);
+                        lines.push_back({effect.first, kGold, 11.5f});
+                        if (!effect.second.empty()) lines.push_back({effect.second, kGold, 11.5f});
                     } else {
                         lines.push_back({tr("  武器 ID #", "  Weapon #") + std::to_string(bit->second.wpn_id), kDim, 12.f});
                     }
@@ -1706,6 +1832,7 @@ struct StandaloneWardrobePanel {
                     lines.push_back({tr("  （未持有或无实时晶片数据）", "  (Not owned or no live chip data)"), kDim, 12.f});
                 }
 
+                if (bit != store.live_prog.blade_status.end()) personal_tastes(bit->second.preferences);
                 auto chart_lvl = [&](unsigned role) -> int {
                     auto cit = store.live_prog.charts.find(oid);
                     if (cit == store.live_prog.charts.end() || role >= 10) return -1;
@@ -2066,7 +2193,8 @@ struct StandaloneWardrobePanel {
         const auto *it = current_item();
         if (!store.loaded || !it) return cfg;
         const bool en = ui::hub_english();
-        const char *stance_lbl = (session.stance == studio::WeaponStance::Drawn) ? tr("拔刀", "Drawn")
+        const char *stance_lbl = preview_weapon ? tr("晶片预览", "Chip preview")
+                               : (session.stance == studio::WeaponStance::Drawn) ? tr("拔刀", "Drawn")
                                : (session.stance == studio::WeaponStance::Sheathed) ? tr("收刀", "Sheathed")
                                                                                     : tr("隐武", "Unarmed");
         const auto &lks = session.looks(store);
@@ -2091,11 +2219,16 @@ struct StandaloneWardrobePanel {
         return cfg;
     }
 
+    Rect status_box(Rect view, float s) const {
+        const float width = std::min(374.f*s, view.w*0.52f);
+        return {view.x + view.w - width, view.y, width, view.h};
+    }
+
     Rect model_view_rect(const WardrobeLayout &w, float s) const {
         const auto &vp = ui::shared_studio_viewport();
         if (vp.pure_view()) return w.view_rect;
         if (picker_open() || presets_open() || gear_open() || status_open()) {
-            const Rect dbox = vp.quick_fit_drawer_rect(w.view_rect, s);
+            const Rect dbox = status_open() ? status_box(w.view_rect, s) : vp.quick_fit_drawer_rect(w.view_rect, s);
             const float left_w = dbox.x - w.view_rect.x - 8.f * s;
             if (left_w >= 200.f * s) {
                 return {w.view_rect.x, w.view_rect.y, left_w, w.view_rect.h};
@@ -2121,6 +2254,7 @@ struct StandaloneWardrobePanel {
         }
         const bool same_char = session_initialized && session.target.valid &&
                                session.target.kind == it->kind && session.target.entry_index == it->index;
+        if (!same_char) reset_picker();
         if (reset_team_draft || !session_initialized) {
             session.begin_for(store, it->as_target(), 0, studio::WeaponStance::Drawn);
             session_initialized = true;
@@ -2132,6 +2266,35 @@ struct StandaloneWardrobePanel {
         sync_model_only(/*preserve_camera=*/same_char);
     }
 
+    // Reconcile on tick, including after cancel, roster changes and live inventory refresh.
+    void sync_chip_preview(const CodexStore &store) {
+        uint32_t owner = 0, wid = 0;
+        if (status_open() && status_tab == 2 && session_initialized && store.loaded) {
+            const auto *blade = session.blade_entry(store);
+            if (blade && !blade->torna && blade->id) {
+                const auto &rows = replacement_rows(store, blade->id, false);
+                if (!rows.empty()) {
+                    const auto &p = rows[std::clamp(replace_index, 0, int(rows.size()) - 1)].plan;
+                    const auto target = compare_current ? p.before : p.after;
+                    if (store.index.weapon_stats.at(target).preview(store.index.showcase)) {
+                        owner = p.owner;
+                        wid = target;
+                    }
+                } else if (compare_current && feedback == Result::Applied) {
+                    auto it = store.live_prog.blade_status.find(blade->id);
+                    if (it != store.live_prog.blade_status.end()) {
+                        owner = blade->id;
+                        wid = it->second.wpn_id;
+                    }
+                }
+            }
+        }
+        if (preview_owner == owner && preview_weapon == wid) return;
+        preview_owner = owner;
+        preview_weapon = wid;
+        sync_model_only();
+    }
+
     void sync_model_only(bool preserve_camera = true) {
         auto &store = shared_codex_store();
         const auto *it = current_item();
@@ -2139,7 +2302,12 @@ struct StandaloneWardrobePanel {
             studio::set_active(false);
             return;
         }
-        auto req = session.build_request(store);
+        const world::WeaponEntry *preview = nullptr;
+        if (preview_weapon && status_open() && status_tab == 2 && it->id == preview_owner) {
+            auto w = store.index.weapon_stats.find(preview_weapon);
+            if (w != store.index.weapon_stats.end()) preview = w->second.preview(store.index.showcase);
+        }
+        auto req = session.build_request(store, preview);
         if (req.model_path.empty()) {
             studio::set_active(false);
             return;
@@ -2737,6 +2905,7 @@ struct StandaloneWardrobePanel {
                 xc2::inventory::close_gear_drawer();
                 gear_drawer_was_open = false;
             }
+            preview_owner = preview_weapon = 0;
             session.cancel_preview();
             session_initialized = false;
             vp.release(ui::studio_logic::ViewportOwner::FittingRoom);
@@ -2791,6 +2960,13 @@ struct StandaloneWardrobePanel {
             focus_current_character(!session_initialized);
         }
 
+        // When the consumed chip disappears from the list, keep showing the newly equipped
+        // model until the user moves the selection, rather than previewing the next row.
+        if (feedback == Result::Pending && xc2::inventory::replacement_result() == Result::Applied) {
+            feedback = Result::Applied;
+            compare_current = true;
+        }
+        sync_chip_preview(store);
         vp.tick(ui::studio_logic::ViewportOwner::FittingRoom, dt_sec, current_voice_meta());
 
         if (store.loaded && !roster.empty()) {
@@ -2890,7 +3066,7 @@ struct StandaloneWardrobePanel {
                     return true;
                 }
             } else if (status_open()) {
-                if (handle_status_input(store, e, vp.quick_fit_drawer_rect(w.view_rect, s), s)) return true;
+                if (handle_status_input(store, e, status_box(w.view_rect, s), s)) return true;
             } else if (tools_open()) {
                 if (handle_tools_input(store, e, w.tools_pop, s)) return true;
             }
@@ -3284,7 +3460,7 @@ struct StandaloneWardrobePanel {
             current_gear_owner(store, oid, drv, oname);
             xc2::inventory::draw_gear_drawer(c, vp.quick_fit_drawer_rect(w.view_rect, s), s, alpha, oid, drv, oname);
         } else if (status_open()) {
-            draw_status_drawer(store, c, vp.quick_fit_drawer_rect(w.view_rect, s), s, alpha);
+            draw_status_drawer(store, c, status_box(w.view_rect, s), s, alpha);
         } else if (tools_open()) {
             draw_tools_drawer(store, c, w.tools_pop, s, alpha);
         }

@@ -478,12 +478,17 @@ int main() {
     std::vector<uint8_t> bytes(xc2::codex::kBaseOffNgPlus + 1);
     std::memcpy(bytes.data(), base, extent);
     bytes[slot + 8 + 7] = 1;
+    const uint16_t tastes[] = {12, 40022, 1, 0, 23, 40033, 0, 1};
+    std::memcpy(bytes.data() + bld0 + 0x666, tastes, sizeof(tastes));
     xc2::codex::LiveProgressSnapshot parsed;
     assert(xc2::codex::parse_base_progress(bytes.data(), bytes.size(), parsed, xc2::codex::ProgressSource::Live));
     const auto &slots_read = parsed.driver_status.at(1).pouch;
     assert(slots_read[0].unlocked && slots_read[0].item_id == 40002 && slots_read[0].remaining_sec == 180);
     assert(!slots_read[1].unlocked && parsed.blade_status.at(1001).weapon_type == 1);
     assert(parsed.blade_status.at(1001).wpn_id == 99);
+    auto &pref = parsed.blade_status.at(1001).preferences;
+    assert(pref.categories[0] == 12 && pref.categories[1] == 23);
+    assert(pref.items[0] == 40022 && pref.items[1] == 40033);
 
     mode[2] = 1;
     tick();

@@ -174,6 +174,7 @@ struct BladeLiveStatus {
     uint16_t owner_driver = 0; // +0x004 owner driver_id
     uint16_t wpn_id = 0;       // +0x82c ITM_PcWpn ID (verified retail 3.0.1 c_0036.cpp)
     uint8_t weapon_type = 0;  // Retail chip selector, independent of weapon appearance.
+    guide::world::PouchPreferences preferences;
     bool operator==(const BladeLiveStatus&) const = default;
 };
 
@@ -557,6 +558,13 @@ inline bool parse_base_progress(const uint8_t* base, size_t base_sz, LiveProgres
                 std::memcpy(&bs.owner_driver, base + off + 4u, 2);
                 std::memcpy(&bs.wpn_id, base + off + 0x82cu, 2);
                 bs.weapon_type = base[off + 0x821u];
+                // The native discovery routine compares these two pairs, including instance-specific tastes.
+                // The following two words in each record are discovery flags, not more IDs.
+                for (size_t i = 0; i < 2; ++i) {
+                    const auto *pair = base + off + 0x666u + i * 8u;
+                    std::memcpy(&bs.preferences.categories[i], pair, 2);
+                    std::memcpy(&bs.preferences.items[i], pair + 2, 2);
+                }
                 out.blade_status[bid] = bs;
             }
             // Common Blade instances live in GfDataBlade slots 196..421 (bid 1197..1422).

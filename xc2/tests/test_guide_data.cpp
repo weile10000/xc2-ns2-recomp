@@ -1298,7 +1298,50 @@ static void test_quests_and_community_progress() {
     assert(world::quest_uid(2001u, false) != world::quest_uid(2001u, true));
 }
 
+static void test_fitting_status() {
+    using namespace world;
+    PouchPreferences pref{{40010, 40020}, {12, 23}};
+    PouchItemEntry p{};
+    using Match = PouchPreferences::Match;
+    assert(pref.match(p) == Match::None);
+    p.cat_idx = 1;
+    assert(pref.match(p) == Match::Category);
+    p.cat_idx = 12;
+    assert(pref.match(p) == Match::Category);
+    p.id = 40020;
+    assert(pref.match(p) == Match::Item);
+    p.cat_idx = 0;
+    p.id = 40010;
+    assert(pref.match(p) == Match::Item);
+    p.id = 40030;
+    assert(pref.match(p) == Match::None);
+    assert(enhance_text("Plus [ML:Enhance kind=Param1 ]%\nfor [ML:Enhance kind=Param2 ]s", 12.5f, 3.f)
+           == "Plus 12.5% for 3s");
+    ShowcaseIndex sc;
+    WeaponStatInfo w{};
+    assert(!w.preview(sc));
+    w.rsc_r = 1;
+    w.rsc_l = 2;
+    w.wpn_type = 7;
+    WeaponEntry we{};
+    we.rsc_r = 1;
+    we.rsc_l = 2;
+    we.model_r = "right";
+    we.model_l = "left";
+    sc.weapons.push_back(we);
+    assert(!w.preview(sc)); // different type
+    sc.weapons[0].wpn_type = 7;
+    assert(w.preview(sc) == &sc.weapons[0]);
+    sc.weapons[0].model_l.clear();
+    assert(!w.preview(sc)); // no partial dual-wield preview
+    w.rsc_l = 0;
+    assert(!w.preview(sc));
+    sc.weapons[0].rsc_l = 0;
+    assert(w.preview(sc) == &sc.weapons[0]);
+}
+
 int main() {
+    test_fitting_status();
     test_gathering_rank();
     test_shop_economy_progress();
     test_quests_and_community_progress();

@@ -660,6 +660,7 @@ struct ChipItemEntry {
 struct ShopCatalog {
     std::map<uint32_t, ShopEntry> shops;
     std::map<uint32_t, PouchItemEntry> pouch_items;
+    std::map<uint32_t, Text> pouch_categories;
     std::map<uint32_t, ChipItemEntry> chips;
     std::map<uint32_t, ShopCondition> conditions;
 };
@@ -755,9 +756,31 @@ struct BladeCombatInfo {
     std::array<Text, 3> blade_arts;    // NArts1..3 -> BTL_Arts_BlSp (btl_arts_blsp_ms)
     std::array<Text, 3> battle_skills; // BSkill1..3 -> BTL_Skill_Bl (btl_skill_bl_name)
 };
+struct PouchPreferences {
+    std::array<uint16_t, 2> items{}, categories{};
+    enum class Match { None, Category, Item };
+    Match match(const PouchItemEntry &p) const {
+        if (p.id && (items[0] == p.id || items[1] == p.id)) return Match::Item;
+        // PouchItemEntry uses the menu message index (1..12), not the raw category (12..23).
+        const unsigned raw = 11u + p.cat_idx;
+        if (p.cat_idx && raw <= 23 && (categories[0] == raw || categories[1] == raw)) return Match::Category;
+        return Match::None;
+    }
+    bool operator==(const PouchPreferences &) const = default;
+};
+
 struct WeaponStatInfo {
     Text name;
-    Text chip_name;
+    Text chip_name, special;
+    uint16_t rsc_r{}, rsc_l{};
+    bool has_special = false;
+    const WeaponEntry *preview(const ShowcaseIndex &sc) const {
+        if (!rsc_r && !rsc_l) return nullptr;
+        for (const auto &we : sc.weapons)
+            if (we.wpn_type == wpn_type && we.rsc_r == rsc_r && we.rsc_l == rsc_l &&
+                (!rsc_r || !we.model_r.empty()) && (!rsc_l || !we.model_l.empty())) return &we;
+        return nullptr;
+    }
     uint32_t chip_id = 0;
     uint16_t wpn_type = 0;
     uint16_t damage = 0;
@@ -780,6 +803,7 @@ struct Index {
     ShowcaseIndex showcase;
     std::unordered_map<uint32_t, Text> driver_arts;
     std::unordered_map<uint32_t, BladeCombatInfo> blade_combat;
+    std::unordered_map<uint32_t, PouchPreferences> driver_preferences;
     std::unordered_map<uint32_t, WeaponStatInfo> weapon_stats;
     std::map<uint32_t, std::array<uint32_t, 38>> chip_weapons;
     std::unordered_map<uint32_t, Text> wpn_type_names;
@@ -1441,6 +1465,16 @@ inline std::map<uint32_t, Point> formation_points(const Bytes &b) {
 #include "xc2_codex_shops.h"
 #include "xc2_codex_quests.h"
 namespace xc2::guide::world {
+inline std::string enhance_text(std::string text, float p1, float p2) {
+    for (const auto &[key, param] : {std::pair{"Param1", p1}, std::pair{"Param2", p2}}) {
+        const auto token = std::string("[ML:Enhance kind=") + key + " ]";
+        const auto value = format_shop_float(param);
+        for (auto pos = text.find(token); pos != std::string::npos; pos = text.find(token))
+            text.replace(pos, token.size(), value);
+    }
+    return clean_msg_line(std::move(text));
+}
+
 inline Index load_index() {
     Index index;
     Bytes common, gmk, ms_cn, ms_gb, blob;
@@ -2863,7 +2897,27 @@ inline Index load_index() {
                 if (mid) index.wpn_type_names[t_wt.first + i] = pair_msg(m_wt_cn, m_wt_en, mid);
             }
         }
+        Table drivers;
+        if (drivers.load(common, "CHR_Dr")) {
+            for (uint32_t i = 0; i < drivers.count; ++i) {
+                auto &p = index.driver_preferences[drivers.first + i];
+                p.items = {uint16_t(drivers.number(i, "FavoriteItem1")), uint16_t(drivers.number(i, "FavoriteItem2"))};
+                p.categories = {uint16_t(drivers.number(i, "FavoriteCategory1")), uint16_t(drivers.number(i, "FavoriteCategory2"))};
+            }
+        }
         if (t_wpn.load(common, "ITM_PcWpn")) {
+            Table enhance, cap_cn, cap_en;
+            enhance.load(common, "BTL_Enhance");
+            cap_cn.load(ms_cn, "btl_enhance_cap");
+            cap_en.load(ms_gb, "btl_enhance_cap");
+            auto special_text = [&](uint32_t id, const Table &msg) -> std::string {
+                if (!id || id < enhance.first || id - enhance.first >= enhance.count) return {};
+                const auto row = id - enhance.first;
+                const auto cap = enhance.number(row, "Caption");
+                if (!cap || cap < msg.first || cap - msg.first >= msg.count) return {};
+                return enhance_text(msg.text(cap - msg.first, "name"),
+                                    bdat_read_float(enhance, row, "Param1"), bdat_read_float(enhance, row, "Param2"));
+            };
             m_wpn_cn.load(ms_cn, "itm_pcwpn_ms");
             m_wpn_en.load(ms_gb, "itm_pcwpn_ms");
             std::unordered_map<uint32_t, std::pair<uint32_t, Text>> wpn_to_chip;
@@ -2887,6 +2941,23 @@ inline Index load_index() {
             for (uint32_t i = 0; i < t_wpn.count; ++i) {
                 const uint32_t wid = t_wpn.first + i;
                 WeaponStatInfo info{};
+                info.rsc_r = uint16_t(t_wpn.number(i, "RscR"));
+                info.rsc_l = uint16_t(t_wpn.number(i, "RscL"));
+                for (auto col : {"Enhance1", "Enhance2"}) {
+                    const auto id = t_wpn.number(i, col);
+                    if (!id) continue;
+                    info.has_special = true;
+                    auto cn_text = special_text(id, cap_cn), en_text = special_text(id, cap_en);
+                    if (cn_text.empty()) cn_text = en_text;
+                    if (en_text.empty()) en_text = cn_text;
+                    if (cn_text.empty()) continue;
+                    if (!info.special.cn.empty()) {
+                        info.special.cn += " · ";
+                        info.special.en += " · ";
+                    }
+                    info.special.cn += cn_text;
+                    info.special.en += en_text;
+                }
                 info.name = pair_msg(m_wpn_cn, m_wpn_en, t_wpn.number(i, "Name"));
                 info.wpn_type = static_cast<uint16_t>(t_wpn.number(i, "WpnType"));
                 info.damage = static_cast<uint16_t>(t_wpn.number(i, "Damage"));

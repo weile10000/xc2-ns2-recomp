@@ -117,7 +117,8 @@ struct FittingSession {
     bool perform_action(CodexStore &store, int id, int dir);
 
     // Builds the 3D studio ModelRequest reflecting the current try-on outfit, weapon skin, and stance.
-    studio::ModelRequest build_request(const CodexStore &store) const;
+    studio::ModelRequest build_request(const CodexStore &store,
+                                       const world::WeaponEntry *chip_preview = nullptr) const;
 
     // Compact Quick Fitting overlay drawer (used by World Codex).
     // Returns true if `cancel` or close button requested closing the drawer.
