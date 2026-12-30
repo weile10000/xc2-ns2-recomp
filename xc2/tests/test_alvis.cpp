@@ -113,6 +113,41 @@ void inventory_tests() {
     inv[10].count = 10;
     plan.lines[1].after = 11;
     assert(!plan.valid(Title::XC2, 1, inv));
+
+    // P4.3 Bulk Clearance Sell: 50% native price, NoSell/category/favorite/equipped protections.
+    {
+        Catalog sdb;
+        sdb[100] = {100, 2, 2, 1000, {"Acc", "Acc"}, "acc", false, true, {}, "", "", "", "", 0.0, false, false};
+        sdb[101] = {101, 2, 2, 1000, {"NoSellAcc", "NoSellAcc"}, "ns", false, true, {}, "", "", "", "", 0.0, false, true};
+        sdb[102] = {102, 6, 0, 500, {"Key", "Key"}, "key", false, false, {}, "", "", "", "", 0.0, false, false};
+        sdb[103] = {103, 10, 1, 200, {"Pouch", "Pouch"}, "pouch", true, false, {}, "", "", "", "", 0.0, false, false};
+        Holdings sinv;
+        sinv[100] = {3, 1, 3, {1}, {10, 11, 12}}; // 2 spare copies, 1 worn
+        sinv[101] = {2, 0, 2, {}, {20, 21}};     // NoSell
+        sinv[102] = {1, 0, 1, {}, {}};           // Key item (unsellable category)
+        sinv[103] = {5, 0, 1, {}, {}};           // Stackable pouch
+        Selection favs{103};
+        assert(sell_unit_price(sdb[100]) == 500u);
+        assert(sell_unit_price(sdb[101]) == 0u);
+        assert(sell_unit_price(sdb[102]) == 0u);
+        assert(sell_unit_price(sdb[103]) == 100u);
+        assert(sellable_quantity(sdb[100], sinv[100], favs) == 2u); // only spare copies!
+        assert(sellable_quantity(sdb[101], sinv[101], favs) == 0u); // NoSell protected
+        assert(sellable_quantity(sdb[102], sinv[102], favs) == 0u); // Key category protected
+        assert(sellable_quantity(sdb[103], sinv[103], favs) == 0u); // Favorited protected
+        assert(sellable_quantity(sdb[103], sinv[103], {}) == 5u);   // Unfavorited -> sellable
+
+        SellPlan sp{Title::XC2, 1, SellPlan::kGoldCap - 200u, {{100, 3, 2, 500, true}}};
+        assert(sp.valid(Title::XC2, 1, sdb, sinv, favs));
+        assert(sp.raw_gold_gain() == 1000u && sp.gold_after() == SellPlan::kGoldCap);
+        // Reject selling more than spare copies (3 > 2)
+        sp.lines[0].qty = 3;
+        assert(!sp.valid(Title::XC2, 1, sdb, sinv, favs));
+        // Reject selling a favorited item
+        SellPlan sp_fav{Title::XC2, 1, 0, {{103, 5, 5, 100, false}}};
+        assert(!sp_fav.valid(Title::XC2, 1, sdb, sinv, favs));
+        assert(sp_fav.valid(Title::XC2, 1, sdb, sinv, {}));
+    }
 }
 
 int main() {

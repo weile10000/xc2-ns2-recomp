@@ -274,6 +274,7 @@ Data load() {
             Item it{id, cat, data.number(i, "Rarity"), data.number(i, "Price"), names};
             it.stack = stackable(cat, id);
             it.gear = cat == 2 || cat == 3 || cat >= 16;
+            it.no_sell = data.number(i, "NoSell") != 0;
             it.key_cn = zh_sort_key(names.cn);
             it.key_en = fold(names.en.empty() ? names.cn : names.en);
             it.keywords = fold(names.cn + " " + names.en + " " + initials(names.cn) + " " + std::to_string(id) +
@@ -325,6 +326,7 @@ struct Snapshot {
     std::map<uint32_t, size_t> positions;
     std::vector<alvis::loadout::EquippedSlot> equipped_slots;
     Selection party_owners;
+    uint32_t gold = 0;
 };
 Snapshot inspect(const uint8_t *bytes) {
     Snapshot out;
@@ -333,6 +335,8 @@ Snapshot inspect(const uint8_t *bytes) {
         std::memcpy(&v, bytes + off, 4);
         return v;
     };
+    const uint32_t gval = get(0);
+    out.gold = gval <= SellPlan::kGoldCap ? gval : 0u;
     auto get16 = [&](size_t off) {
         uint16_t v;
         std::memcpy(&v, bytes + off, 2);
@@ -530,11 +534,49 @@ struct Native {
         }
         return count(id) == n;
     }
+    bool sell_batch(const SellPlan &plan, size_t &sold_lines_out, uint64_t &gold_added_out) const {
+        sold_lines_out = 0;
+        gold_added_out = 0;
+        for (const auto &l : plan.lines) {
+            const uint32_t cur = count(l.id);
+            if (cur != l.before || l.qty == 0 || l.qty > cur)
+                break;
+            uint32_t removed = 0;
+            if (l.gear) {
+                for (uint32_t k = 0; k < l.qty; ++k) {
+                    if (!(call(0x35e080, l.id, 1) & 1u))
+                        break;
+                    ++removed;
+                }
+            } else {
+                if (call(0x35e080, l.id, l.qty) & 1u)
+                    removed = l.qty;
+            }
+            const uint32_t after = count(l.id);
+            const uint32_t actual = cur > after ? (cur - after) : 0u;
+            if (actual > 0)
+                gold_added_out += uint64_t(actual) * uint64_t(l.unit_price);
+            if (removed != l.qty || actual != l.qty)
+                break;
+            ++sold_lines_out;
+        }
+        if (gold_added_out > 0) {
+            std::atomic_ref<uint32_t> money(*reinterpret_cast<uint32_t *>(base));
+            uint32_t cur = money.load();
+            while (cur <= SellPlan::kGoldCap) {
+                const uint64_t next64 = uint64_t(cur) + gold_added_out;
+                const uint32_t next = next64 > SellPlan::kGoldCap ? SellPlan::kGoldCap : uint32_t(next64);
+                if (money.compare_exchange_weak(cur, next))
+                    break;
+            }
+        }
+        return sold_lines_out == plan.lines.size();
+    }
 };
 
 // Cross-thread mailbox. Only value snapshots cross it. The renderer never
 // dereferences guest memory and the applet never waits for presentation.
-enum class Stage { Browse, Edit, Review, Pending, Snapshots, ApplyReview };
+enum class Stage { Browse, Edit, Review, Pending, Snapshots, ApplyReview, SellSelect, SellReview };
 enum class Message {
     None,
     Saved,
@@ -552,7 +594,9 @@ enum class Message {
     SnapDeleted,
     SnapFull,
     SnapApplied,
-    SnapUndone
+    SnapUndone,
+    Sold,
+    SellEmpty
 };
 enum class Gate { Waiting, Unsupported, NoField, Busy, Conflict, Ready };
 struct Bridge {
@@ -561,6 +605,7 @@ struct Bridge {
     std::shared_ptr<const Holdings> stock;
     std::shared_ptr<const std::vector<alvis::loadout::EquippedSlot>> equipped_slots;
     std::shared_ptr<const Selection> party_owners;
+    uint32_t gold = 0;
     uint64_t epoch = 0, lastVisit = 0, lastBase = 0;
     Gate gate = Gate::Waiting;
     Selection interest;
@@ -568,6 +613,7 @@ struct Bridge {
     Clock::time_point next{};
     std::optional<Plan> request;
     std::optional<alvis::loadout::ApplyPlan> loadout_request;
+    std::optional<SellPlan> sell_request;
     Clock::time_point expires{};
     Message result{};
     bool undo = false;
@@ -582,7 +628,7 @@ void update(const Native &native, uint64_t visit, bool safe, bool supported, boo
     if (!lock || (!b.open && !b.gear_open))
         return;
     auto now = Clock::now();
-    if (!b.request && !b.loadout_request && now < b.next && visit == b.lastVisit &&
+    if (!b.request && !b.loadout_request && !b.sell_request && now < b.next && visit == b.lastVisit &&
         (!b.lastBase || uint64_t(native.base) == b.lastBase))
         return;
     b.next = now + std::chrono::milliseconds(250);
@@ -666,6 +712,39 @@ void update(const Native &native, uint64_t visit, bool safe, bool supported, boo
             b.result = ok ? (b.loadout_undo ? Message::SnapUndone : Message::SnapApplied) : Message::Failed;
         }
     }
+    if (b.sell_request) {
+        auto plan = std::move(*b.sell_request);
+        b.sell_request.reset();
+        bool valid = b.gate == Gate::Ready && now <= b.expires && native.ready() &&
+                     plan.title == alvis::Title::XC2 && plan.epoch && plan.epoch == b.epoch &&
+                     !plan.lines.empty() && plan.lines.size() <= SellPlan::kMaxLines;
+        if (valid) {
+            Selection seen;
+            for (const auto &l : plan.lines) {
+                if (!seen.insert(l.id).second || !l.qty || !l.unit_price) {
+                    valid = false;
+                    break;
+                }
+                const auto &st = lookup(snap.stock, l.id);
+                const uint32_t max_q = l.gear ? (st.copies > st.equipped ? st.copies - st.equipped : 0u) : st.count;
+                if (!max_q || st.count != l.before || l.qty > max_q || native.count(l.id) != l.before) {
+                    valid = false;
+                    break;
+                }
+            }
+        }
+        b.result = Message::Stale;
+        if (valid) {
+            size_t sold_lines = 0;
+            uint64_t gold_added = 0;
+            const bool ok = native.sell_batch(plan, sold_lines, gold_added);
+            NXLOG_I("alvis", "bulk sell: lines=%zu/%zu gold=+%llu (%s)", sold_lines, plan.lines.size(),
+                    static_cast<unsigned long long>(gold_added), ok ? "ok" : "partial/failed");
+            snap = inspect(native.base);
+            b.result = ok ? Message::Sold : (sold_lines > 0 ? Message::Partial : Message::Failed);
+        }
+    }
+    b.gold = snap.gold;
     if (!b.stock || *b.stock != snap.stock)
         b.stock = std::make_shared<Holdings>(std::move(snap.stock));
     if (!b.equipped_slots || *b.equipped_slots != snap.equipped_slots)
@@ -708,7 +787,10 @@ struct Browser {
     Data db;
     bool failed = false;
     Query q;
-    Selection stars, marked;
+    Selection stars, marked, sell_marked;
+    SellPlan sell_plan;
+    uint32_t gold = 0;
+    int sell_review_page = 0;
     std::filesystem::path file;
     std::shared_ptr<const Holdings> stock = std::make_shared<Holdings>();
     std::shared_ptr<const std::vector<alvis::loadout::EquippedSlot>> equipped_slots =
@@ -890,6 +972,7 @@ struct Browser {
         {
             std::lock_guard lock(bridge.mu);
             gate = bridge.gate;
+            gold = bridge.gold;
             if (bridge.stock && stock != bridge.stock) {
                 stock = bridge.stock;
                 dirty = true;
@@ -903,6 +986,8 @@ struct Browser {
                 undo = {};
                 undo_loadout.reset();
                 marked.clear();
+                sell_marked.clear();
+                sell_plan = {};
                 dirty = true;
             }
             limits = bridge.limits;
@@ -941,6 +1026,12 @@ struct Browser {
                 apply_plan = {};
                 loadout_reverting = false;
                 stage = Stage::Snapshots;
+                msg = result;
+                rebuild(true);
+            } else if (result == Message::Sold) {
+                sell_marked.clear();
+                sell_plan = {};
+                stage = Stage::SellSelect;
                 msg = result;
                 rebuild(true);
             } else {
@@ -1004,8 +1095,10 @@ struct Browser {
     void favorite() {
         if (!id())
             return;
-        if (!stars.erase(id()))
+        if (!stars.erase(id())) {
             stars.insert(id());
+            sell_marked.erase(id()); // Favorited items are strictly protected from bulk sell.
+        }
         std::error_code ec;
         std::filesystem::create_directories(file.parent_path(), ec);
         std::ofstream f(file);
@@ -1015,6 +1108,122 @@ struct Browser {
         if (!f)
             ui::push_toast("Alvis", tr("收藏仅本次有效", "Favorites saved for this session only"));
         rebuild(true);
+    }
+    void enter_sell_mode() {
+        stage = Stage::SellSelect;
+        sell_marked.clear();
+        sell_plan = {};
+        sell_review_page = 0;
+        msg = {};
+        if (q.filter == Filter::Owned || q.filter == Filter::All || q.filter == Filter::Missing) {
+            q.filter = Filter::Spare;
+            if (q.sort == Sort::Id)
+                q.sort = Sort::EffectAsc;
+            rebuild();
+            if (rows.empty()) {
+                q.filter = Filter::Owned;
+                rebuild();
+            }
+        }
+    }
+    void toggle_sell_mark() {
+        if (!id() || !db.items.contains(id()))
+            return;
+        if (sell_marked.erase(id())) {
+            msg = {};
+            return;
+        }
+        const auto &it = db.items.at(id());
+        const auto &st = lookup(*stock, id());
+        if (sellable_quantity(it, st, stars) == 0u) {
+            msg = Message::Protected;
+            return;
+        }
+        if (sell_marked.size() >= SellPlan::kMaxLines) {
+            msg = Message::MarkLimit;
+            return;
+        }
+        sell_marked.insert(id());
+        msg = {};
+    }
+    void select_visible_sellable() {
+        size_t added = 0;
+        for (uint32_t key : rows) {
+            if (sell_marked.size() >= SellPlan::kMaxLines) {
+                msg = Message::MarkLimit;
+                break;
+            }
+            if (!db.items.contains(key))
+                continue;
+            const auto &it = db.items.at(key);
+            const auto &st = lookup(*stock, key);
+            if (sellable_quantity(it, st, stars) > 0u) {
+                if (sell_marked.insert(key).second)
+                    ++added;
+            }
+        }
+        if (!added && sell_marked.empty())
+            msg = Message::SellEmpty;
+    }
+    uint64_t sell_marked_gold() const {
+        uint64_t sum = 0;
+        for (uint32_t key : sell_marked) {
+            auto it = db.items.find(key);
+            if (it == db.items.end())
+                continue;
+            const uint32_t qty = sellable_quantity(it->second, lookup(*stock, key), stars);
+            sum += uint64_t(qty) * uint64_t(sell_unit_price(it->second));
+        }
+        return sum;
+    }
+    void review_sell() {
+        if (gate != Gate::Ready)
+            return;
+        SellPlan p{alvis::Title::XC2, epoch, gold, {}};
+        for (uint32_t key : sell_marked) {
+            auto it = db.items.find(key);
+            if (it == db.items.end())
+                continue;
+            const auto &item = it->second;
+            const auto &st = lookup(*stock, key);
+            const uint32_t qty = sellable_quantity(item, st, stars);
+            const uint32_t unit = sell_unit_price(item);
+            if (qty > 0u && unit > 0u)
+                p.lines.push_back({key, st.count, qty, unit, item.gear});
+        }
+        if (!p.valid(alvis::Title::XC2, epoch, db.items, *stock, stars)) {
+            msg = p.lines.empty() ? Message::SellEmpty : Message::Stale;
+            return;
+        }
+        sell_plan = std::move(p);
+        sell_review_page = 0;
+        deadline = Clock::now() + std::chrono::seconds(20);
+        stage = Stage::SellReview;
+        msg = {};
+    }
+    void submit_sell() {
+        if (gate != Gate::Ready || Clock::now() > deadline ||
+            !sell_plan.valid(alvis::Title::XC2, epoch, db.items, *stock, stars)) {
+            stage = Stage::SellSelect;
+            sell_plan = {};
+            msg = Message::Stale;
+            return;
+        }
+        if (!backup || !backup()) {
+            stage = Stage::SellSelect;
+            sell_plan = {};
+            msg = Message::NoBackup;
+            return;
+        }
+        {
+            std::lock_guard lock(bridge.mu);
+            bridge.sell_request = sell_plan;
+            bridge.expires = Clock::now() + std::chrono::seconds(3);
+            bridge.result = Message::None;
+            bridge.next = {};
+        }
+        stage = Stage::Pending;
+        msg = {};
     }
     void mark() {
         if (!edits_allowed() || !id())
@@ -1199,6 +1408,21 @@ struct Browser {
         for (int i = 0; i < 8; i++)
             if (hit(l.action(i)))
                 a = i;
+        if (stage == Stage::SellReview) {
+            const int pages = (std::max)(1, int((sell_plan.lines.size() + 3) / 4));
+            if (e.cancel || a == 7) {
+                sell_plan = {};
+                stage = Stage::SellSelect;
+                msg = {};
+            } else if (e.confirm || a == 6) {
+                submit_sell();
+            } else if (e.down || e.right || e.mouse_wheel_y < 0 || a == 5) {
+                sell_review_page = (sell_review_page + 1) % pages;
+            } else if (e.up || e.left || e.mouse_wheel_y > 0 || a == 4) {
+                sell_review_page = sell_review_page ? sell_review_page - 1 : pages - 1;
+            }
+            return true;
+        }
         if (stage == Stage::ApplyReview) {
             if (e.cancel || a == 7) {
                 apply_plan = {};
@@ -1292,6 +1516,94 @@ struct Browser {
             }
             return true;
         }
+        if (stage == Stage::SellSelect) {
+            if (e.cancel || a == 7) {
+                sell_marked.clear();
+                sell_plan = {};
+                stage = Stage::Browse;
+                msg = {};
+                return true;
+            }
+            if (hit(l.tool(3)) || e.toggle_pure_view) {
+                std::lock_guard lock(bridge.mu);
+                bridge.held.fill(false);
+                bridge.held['H'] = e.toggle_pure_view;
+                bridge.rearm = false;
+                bridge.typing = true;
+                return true;
+            }
+            if (hit(l.tool(4))) {
+                q = {};
+                q.filter = Filter::Spare;
+                q.sort = Sort::EffectAsc;
+                sell_marked.clear();
+                group = 0;
+                msg = {};
+                rebuild();
+                return true;
+            }
+            if (e.left || e.right || hit(l.tool(0))) {
+                group = (group + (e.left ? int(std::size(groups)) - 1 : 1)) % int(std::size(groups));
+                q.category = groups[group].code;
+                rebuild();
+                msg = {};
+            }
+            if (e.action_y || hit(l.tool(1))) {
+                q.filter = Filter((int(q.filter) + 1) % int(Filter::Count));
+                if (!edits_allowed() && q.filter == Filter::Marked)
+                    q.filter = Filter((int(q.filter) + 1) % int(Filter::Count));
+                rebuild();
+                msg = {};
+            }
+            if (hit(l.tool(2)) || e.toggle_hud_hide) {
+                q.sort = Sort((int(q.sort) + 1) % int(Sort::Count));
+                rebuild(true);
+            }
+            if (a == 0 || e.action_l || e.confirm)
+                toggle_sell_mark();
+            if (a == 1)
+                select_visible_sellable();
+            if (a == 2) {
+                sell_marked.clear();
+                msg = {};
+            }
+            if (a == 3 || e.action_x)
+                favorite();
+            if (a == 4) {
+                q.filter = q.filter == Filter::Spare ? Filter::Owned : Filter::Spare;
+                rebuild();
+                msg = {};
+            }
+            if (a == 5) {
+                q.sort = q.sort == Sort::EffectAsc ? Sort::EffectDesc : Sort::EffectAsc;
+                rebuild(true);
+                msg = {};
+            }
+            if (a == 6)
+                review_sell();
+            if (!rows.empty()) {
+                int p = index / perPage * perPage;
+                for (int i = 0; i < perPage && p + i < int(rows.size()); i++)
+                    if (hit(l.row(i))) {
+                        if (index == p + i)
+                            toggle_sell_mark();
+                        else {
+                            index = p + i;
+                            msg = {};
+                        }
+                    }
+                int delta = e.up                                                  ? -1
+                            : e.down                                              ? 1
+                            : e.mouse_wheel_y > 0 || hit(l.page(0)) || e.zoom_out ? -perPage
+                            : e.mouse_wheel_y < 0 || hit(l.page(1)) || e.zoom_in  ? perPage
+                                                                                  : 0;
+                if (delta) {
+                    index = std::clamp(index + delta, 0, int(rows.size()) - 1);
+                    msg = {};
+                }
+            }
+            return true;
+        }
         if (e.cancel)
             return false;
         if (hit(l.tool(3)) || e.toggle_pure_view) {
@@ -1348,12 +1660,8 @@ struct Browser {
                 start(true);
             if (a == 6 || e.confirm)
                 start(false);
-            if (a == 7) {
-                q.filter = Filter::Equipped;
-                q.category = 0;
-                group = 0;
-                rebuild();
-            }
+            if (a == 7)
+                enter_sell_mode();
         } else {
             if (a == 1) {
                 q.filter = Filter::Favorites;
@@ -1374,6 +1682,8 @@ struct Browser {
                 q.filter = q.filter == Filter::All ? Filter::Owned : Filter::All;
                 rebuild();
             }
+            if (a == 5)
+                enter_sell_mode();
         }
         if (!rows.empty()) {
             int p = index / perPage * perPage;
@@ -1445,6 +1755,10 @@ struct Browser {
             return tr("已应用装备快照（可随时撤销）", "Loadout applied (undo ready)");
         case Message::SnapUndone:
             return tr("已撤销上一次换装", "Last loadout swap undone");
+        case Message::Sold:
+            return tr("批量清仓出售完成，金币已入账", "Bulk sell complete, Gold updated");
+        case Message::SellEmpty:
+            return tr("当前列表没有可出售项（已保护收藏/禁售/装备中）", "No sellable items (favorites/NoSell/worn protected)");
         default:
             return "";
         }
@@ -1482,17 +1796,20 @@ struct Browser {
         if (rows.empty())
             txt(.025f, .2f, .49f, 18, kDim, tr("无匹配结果，试试全部物品", "No matches. Try All items."));
         const bool allow_edit = edits_allowed();
+        const bool in_sell = (stage == Stage::SellSelect || stage == Stage::SellReview);
         for (int i = 0; i < perPage && p + i < int(rows.size()); i++) {
             auto key = rows[p + i];
             const auto &item = db.items.at(key);
             auto &s = lookup(*stock, key);
             auto r = l.row(i);
-            const bool is_marked = allow_edit && marked.contains(key);
+            const bool is_marked = in_sell ? sell_marked.contains(key) : (allow_edit && marked.contains(key));
             if (index == p + i || is_marked)
                 pill(c, r, index == p + i, alpha);
             float y = .168f + i * .073f;
-            txt(.012f, y, .045f, 15, kGold,
-                std::string(is_marked ? "+" : "") + (stars.contains(key) ? "★" : ""));
+            std::string badge = is_marked ? (in_sell ? "$" : "+") : "";
+            if (stars.contains(key))
+                badge += "★";
+            txt(.012f, y, .045f, 15, is_marked && in_sell ? kMint : kGold, badge);
             const float icon_sz = r.h * 0.62f;
             draw_category_icon(c, area.x + area.w * .058f, r.y + (r.h - icon_sz) * 0.5f, icon_sz, item.category, en,
                                alpha);
@@ -1557,14 +1874,75 @@ struct Browser {
                     marked.empty() ? tr("调整数量", "Edit quantity")
                                    : tr("批量修改 ", "Batch edit ") + n(marked.size()),
                     true);
-                btn(7, tr("装备一览", "Equipped"));
+                btn(7, tr("清仓出售", "Bulk sell"));
             } else {
                 btn(0, stars.contains(id()) ? tr("取消收藏", "Unfavorite") : tr("收藏  N", "Favorite  N"));
                 btn(1, tr("我的收藏", "Favorites"));
                 btn(2, tr("装备一览", "Equipped"));
                 btn(3, tr("装备快照", "Loadouts"), !presets.empty());
                 btn(4, q.filter == Filter::All ? tr("只看已持有", "Owned only") : tr("查看全部", "All items"));
+                btn(5, tr("清仓出售", "Bulk sell"), gate == Gate::Ready);
             }
+        } else if (stage == Stage::SellSelect) {
+            info(.123f, tr("批量清仓出售  ", "Bulk Clearance Sell  ") + n(sell_marked.size()) + " / 64", kGold, 20);
+            if (id() && db.items.contains(id())) {
+                const auto &t = db.items.at(id());
+                const auto &s = lookup(*stock, id());
+                const uint32_t unit = sell_unit_price(t);
+                const uint32_t sqty = sellable_quantity(t, s, stars);
+                info(.193f, t.name.get(en), kWhite, 17);
+                info(.252f, t.effect.cn.empty() ? t.name.get(!en) : t.effect.get(en), kDim, 14);
+                info(.318f,
+                     tr("单件卖价 ", "Sell price ") + (unit ? n(unit) + " G" : tr("不可售", "N/A")) +
+                         tr("   ·   可售 ", "   ·   Sellable ") + n(sqty),
+                     sqty ? kMint : kCoral, 15);
+                std::string prot;
+                if (stars.contains(id()))
+                    prot = tr("★ 已收藏保护（取消收藏才可出售）", "★ Favorited (protected from sale)");
+                else if (t.no_sell || !sellable_category(t.category) || !t.price)
+                    prot = tr("禁售保护（NoSell / 非可售品类）", "Protected (NoSell / unsellable)");
+                else if (t.gear && sqty == 0)
+                    prot = tr("已装备保护（无闲置副本可售）", "Equipped protection (no spare copy)");
+                else
+                    prot = tr("可安全清仓（不触碰已穿戴副本）", "Safe to sell (equipped copies untouched)");
+                info(.380f, prot, sqty ? kCyan : kAmber, 14);
+            }
+            const uint64_t est = sell_marked_gold();
+            info(.462f,
+                 tr("已选 ", "Selected ") + n(sell_marked.size()) + tr(" 项   ·   预计 +", " items   ·   Est. +") +
+                     n(est) + " G",
+                 est ? kGold : kDim, 16);
+            btn(0, sell_marked.contains(id()) ? tr("取消勾选  L", "Unselect  L") : tr("勾选出售  L", "Select  L"));
+            btn(1, tr("全选当前可售", "Select visible"));
+            btn(2, tr("清空勾选", "Clear all"));
+            btn(3, stars.contains(id()) ? tr("取消收藏", "Unfavorite") : tr("收藏保护  N", "Protect ★  N"));
+            btn(4, q.filter == Filter::Spare ? tr("看全部持有", "Show owned") : tr("仅闲置装备", "Spare gear"));
+            btn(5, q.sort == Sort::EffectAsc ? tr("效果 高→低", "Effect ↓") : tr("效果 低→高", "Effect ↑"));
+            btn(6, tr("预览出售 ", "Preview ") + n(sell_marked.size()), !sell_marked.empty());
+            btn(7, tr("返回  B", "Back  B"));
+        } else if (stage == Stage::SellReview) {
+            const int pages = (std::max)(1, int((sell_plan.lines.size() + 3) / 4));
+            const int pg = std::clamp(sell_review_page, 0, pages - 1);
+            info(.123f, tr("确认批量清仓出售", "Confirm Bulk Sell"), kGold, 20);
+            info(.190f,
+                 n(sell_plan.lines.size()) + tr(" 项   ·   +", " items   ·   +") + n(sell_plan.raw_gold_gain()) +
+                     " G" + (pages > 1 ? "   " + n(pg + 1) + "/" + n(pages) : ""),
+                 kMint, 15);
+            for (int i = 0; i < 4 && i + pg * 4 < int(sell_plan.lines.size()); ++i) {
+                const auto &sl = sell_plan.lines[i + pg * 4];
+                info(.252f + i * .060f,
+                     db.items.at(sl.id).name.get(en) + "  ×" + n(sl.qty) + "   +" + n(sl.subtotal()) + " G",
+                     kWhite, 14);
+            }
+            info(.496f,
+                 tr("金币：", "Gold: ") + n(sell_plan.gold_before) + " G  →  " + n(sell_plan.gold_after()) + " G",
+                 kGold, 15);
+            if (pages > 1) {
+                btn(4, tr("上一页", "Prev"));
+                btn(5, tr("下一页", "Next"));
+            }
+            btn(6, tr("备份并确认出售", "Back up & sell"), true);
+            btn(7, tr("取消  B", "Cancel  B"));
         } else if (stage == Stage::Snapshots) {
             info(.123f,
                  tr("装备快照  ", "Loadouts  ") +
@@ -1727,6 +2105,12 @@ struct Browser {
         else if (stage == Stage::ApplyReview)
             info(.915f, tr("仅调度背包已有装备，走原生穿脱并刷新面板属性", "Uses owned gear only via native equip"),
                  kDim, 14);
+        else if (stage == Stage::SellSelect)
+            info(.915f, tr("点击行/L 勾选  N 收藏保护  仅售闲置副本且跳过 NoSell", "Click/L mark · N protect ★ · Skips worn & NoSell"),
+                 kDim, 14);
+        else if (stage == Stage::SellReview)
+            info(.915f, tr("执行前自动创建 Alvis 滚动备份，原生移除并按原价 50% 结算", "Auto Alvis backup before selling at 50% base price"),
+                 kAmber, 14);
         else if (stage == Stage::Browse)
             info(.915f, tr("可搜名称、效果、装备者和物品 ID", "Search by name, effect, wearer or ID"), kDim, 14);
         else

@@ -366,6 +366,33 @@ int main() {
     logos_on = false;
     tick(true);
     assert(b.marked.empty() && b.undo.lines.empty() && b.stage == Stage::Browse);
+
+    // P4.3 Bulk Clearance Sell works with Logos OFF, protects favorites, erases via 0x35e080 and adds 50% Gold.
+    data[0] = 1000u; // initial Gold
+    word(1) = stack(2, 4);
+    b.db.items[40002].price = 200; // sell unit price = 100 G -> 4 * 100 = +400 G
+    b.stars.clear();
+    tick(true);
+    assert(b.gold == 1000u);
+    b.enter_sell_mode();
+    assert(b.stage == Stage::SellSelect);
+    b.q.filter = Filter::Owned;
+    b.rebuild();
+    // Favorite protects 40002 from being marked for sale
+    b.stars.insert(40002);
+    b.index = int(std::find(b.rows.begin(), b.rows.end(), 40002u) - b.rows.begin());
+    b.toggle_sell_mark();
+    assert(b.sell_marked.empty() && b.msg == Message::Protected);
+    b.stars.erase(40002);
+    b.toggle_sell_mark();
+    assert(b.sell_marked.contains(40002));
+    b.review_sell();
+    assert(b.stage == Stage::SellReview && b.sell_plan.raw_gold_gain() == 400u);
+    b.submit_sell();
+    assert(b.stage == Stage::Pending);
+    tick(true);
+    assert(b.msg == Message::Sold && !word(1) && data[0] == 1400u && b.gold == 1400u);
+
     mode[2] = 1;
     tick();
     assert(b.stock->empty());

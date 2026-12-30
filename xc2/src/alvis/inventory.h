@@ -22,6 +22,7 @@ struct Item {
     std::string effect_key_cn, effect_key_en;
     double effect_value{};
     bool has_effect_value{};
+    bool no_sell{};
 };
 struct Stock {
     uint32_t count{}, equipped{}, copies{};
@@ -143,6 +144,71 @@ struct Plan {
             auto &s = lookup(stock, l.id);
             if (!seen.insert(l.id).second || s.equipped || s.copies > 1 || s.count != l.before ||
                 l.before == l.after || !l.limit || l.after > l.limit)
+                return false;
+        }
+        return true;
+    }
+};
+
+// P4.3 Bulk Clearance Sell: legitimate QoL selling at native 50% price, strictly protecting
+// NoSell items, non-sellable categories, favorited items, and currently equipped gear.
+inline bool sellable_category(uint32_t cat) {
+    // Exclude Key Items (6), Core Crystals (11), Info (14), Events (15), Poppi parts (16..20).
+    return cat == 1 || cat == 2 || cat == 3 || cat == 5 || cat == 7 || cat == 8 || cat == 9 || cat == 10 || cat == 12;
+}
+inline uint32_t sell_unit_price(const Item &it) {
+    if (it.no_sell || !it.price || !sellable_category(it.category))
+        return 0u;
+    return (std::max<uint32_t>)(1u, it.price / 2u);
+}
+inline uint32_t sellable_quantity(const Item &it, const Stock &st, const Selection &favorites) {
+    if (!st.count || favorites.contains(it.id) || sell_unit_price(it) == 0u)
+        return 0u;
+    if (it.gear)
+        return st.copies > st.equipped ? (st.copies - st.equipped) : 0u;
+    return st.count;
+}
+
+struct SellLine {
+    uint32_t id{}, before{}, qty{}, unit_price{};
+    bool gear{};
+    uint64_t subtotal() const { return uint64_t(qty) * uint64_t(unit_price); }
+};
+struct SellPlan {
+    static constexpr size_t kMaxLines = 64u;
+    static constexpr uint32_t kGoldCap = 999999999u;
+    Title title{};
+    uint64_t epoch{};
+    uint32_t gold_before{};
+    std::vector<SellLine> lines;
+
+    uint64_t raw_gold_gain() const {
+        uint64_t sum = 0;
+        for (const auto &l : lines)
+            sum += l.subtotal();
+        return sum;
+    }
+    uint32_t gold_after() const {
+        const uint64_t total = uint64_t(gold_before) + raw_gold_gain();
+        return total > kGoldCap ? kGoldCap : uint32_t(total);
+    }
+    bool valid(Title game, uint64_t visit, const Catalog &db, const Holdings &stock,
+               const Selection &favorites) const {
+        if (title != game || !epoch || visit != epoch || lines.empty() || lines.size() > kMaxLines)
+            return false;
+        Selection seen;
+        for (const auto &l : lines) {
+            if (!seen.insert(l.id).second || !l.qty)
+                return false;
+            auto it = db.find(l.id);
+            if (it == db.end())
+                return false;
+            const auto &item = it->second;
+            const auto &st = lookup(stock, l.id);
+            const uint32_t max_q = sellable_quantity(item, st, favorites);
+            const uint32_t unit = sell_unit_price(item);
+            if (!max_q || !unit || l.unit_price != unit || l.gear != item.gear || st.count != l.before ||
+                l.qty > max_q)
                 return false;
         }
         return true;
