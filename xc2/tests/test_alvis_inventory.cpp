@@ -47,8 +47,12 @@ static uint32_t mode[3]{};
 static uint64_t object = reinterpret_cast<uint64_t>(mode);
 static uint32_t data[extent / 4 + 1]{};
 static auto base = reinterpret_cast<uint8_t *>(data);
+static uint32_t mock_guest_stack[64]{};
+bool is_mock_stack(uint64_t p) {
+    return p >= uint64_t(mock_guest_stack) && p < uint64_t(mock_guest_stack + 64);
+}
 bool nxrt::mem::is_mapped(uint64_t p, uint64_t) {
-    return p == uint64_t(&object) || p == uint64_t(&mode[2]) || p == uint64_t(base);
+    return p == uint64_t(&object) || p == uint64_t(&mode[2]) || p == uint64_t(base) || is_mock_stack(p);
 }
 constexpr uint32_t stack(unsigned id, unsigned count) {
     return id | (10u << 13) | (count << 19);
@@ -58,6 +62,38 @@ static uint32_t &word(unsigned i) {
 }
 static uint64_t mb = uint64_t(&object) - 0xf26a78ull;
 void nxrt::dispatch_call(Ctx *c, uint64_t fn) {
+    const uint64_t rva = fn - mb;
+    if (rva == 0x360b60) {
+        // Mock f_7100360b60(driver_id, slot_idx, item_id, &handle)
+        const uint32_t did = uint32_t(c->x[0]);
+        const uint32_t slot = uint32_t(c->x[1]);
+        const uint32_t item = uint32_t(c->x[2]);
+        uint32_t h = 0;
+        std::memcpy(&h, reinterpret_cast<void *>(c->x[3]), 4);
+        assert(did == 1 && slot < 3);
+        const size_t drv0 = xc2::codex::kBaseOffDrivers;
+        constexpr std::pair<size_t, size_t> offs[3] = {{0x560, 0x564}, {0x568, 0x56c}, {0x2d8, 0x2d4}};
+        data[(drv0 + offs[slot].first) / 4] = item ? (h ? h : ((90u + slot) << 6) | 2u) : 0u;
+        uint16_t id16 = uint16_t(item);
+        std::memcpy(base + drv0 + offs[slot].second, &id16, 2);
+        c->x[0] = 1;
+        return;
+    }
+    if (rva == 0x361100) {
+        // Mock f_7100361100(blade_id, item_id, slot_idx, &handle)
+        const uint32_t bid = uint32_t(c->x[0]);
+        const uint32_t item = uint32_t(c->x[1]);
+        const uint32_t slot = uint32_t(c->x[2]);
+        uint32_t h = 0;
+        std::memcpy(&h, reinterpret_cast<void *>(c->x[3]), 4);
+        assert(bid == 1001 && slot < 3);
+        const size_t bld0 = xc2::codex::kBaseOffBladeTable;
+        data[(bld0 + 0x680 + slot * 4) / 4] = item ? (h ? h : ((95u + slot) << 6) | 3u) : 0u;
+        uint16_t id16 = uint16_t(item);
+        std::memcpy(base + bld0 + 0x678 + slot * 2, &id16, 2);
+        c->x[0] = 1;
+        return;
+    }
     unsigned id = unsigned(c->x[0]) - 40000;
     assert(id && id <= 3);
     auto &w = word(id - 1);
@@ -141,6 +177,7 @@ static void test_search_pollers() {
 int main() {
     test_search_pollers();
     Ctx ctx{};
+    ctx.x[31] = uint64_t(mock_guest_stack + 48);
     Browser b;
     int backups = 0;
     bool ok = true;
@@ -204,6 +241,42 @@ int main() {
     assert(b.marked.empty());
     b.start(false);
     assert(b.stage == Stage::Browse);
+
+    // Pure Alvis QoL Loadout Apply + Undo works even while Logos edits are OFF!
+    b.capture_preset(false);
+    assert(b.presets.size() == 1 && b.msg == Message::SnapSaved);
+    // Simulate player unequipping Driver 1 NG+ Slot 2 (86) and Blade 1001 Slot 1 (17005)
+    data[(drv0 + 0x2d8) / 4] = 0;
+    data[(drv0 + 0x2d4) / 4] = 0;
+    data[(bld0 + 0x684) / 4] = 0;
+    uint16_t zero16 = 0;
+    std::memcpy(base + bld0 + 0x67a, &zero16, 2);
+    // Put 86 and 17005 in ItemBox as owned spare copies so diff finds them available.
+    word(5) = 86u | (2u << 13) | (1u << 19);
+    data[(xc2::codex::kBaseOffItemBox + 5 * 12 + 8) / 4] = 51u;
+    word(6) = 5u | (3u << 13) | (1u << 19);
+    data[(xc2::codex::kBaseOffItemBox + 6 * 12 + 8) / 4] = 60u;
+    tick();
+    b.stage = Stage::Snapshots;
+    draw();
+    b.start_apply_loadout(false);
+    assert(b.stage == Stage::ApplyReview && b.apply_plan.equip_steps.size() == 2);
+    draw();
+    b.submit_loadout();
+    tick();
+    assert(b.stage == Stage::Snapshots && b.msg == Message::SnapApplied && b.undo_loadout.has_value());
+    assert(data[(drv0 + 0x2d8) / 4] == ((51u << 6) | 2u));
+    assert(data[(bld0 + 0x684) / 4] == ((60u << 6) | 3u));
+    // Undo loadout swap restores both slots back to empty!
+    b.start_apply_loadout(true);
+    assert(b.stage == Stage::ApplyReview);
+    b.submit_loadout();
+    tick();
+    assert(b.stage == Stage::Snapshots && b.msg == Message::SnapUndone && !b.undo_loadout.has_value());
+    assert(data[(drv0 + 0x2d8) / 4] == 0 && data[(bld0 + 0x684) / 4] == 0);
+    b.stage = Stage::Browse;
+    backups = 0;
+
     logos_on = true;
     tick();
     draw();

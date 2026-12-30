@@ -151,6 +151,93 @@ inline DiffSummary diff_preset(const Preset &preset, const std::vector<EquippedS
     return out;
 }
 
+struct ApplyStep {
+    uint32_t owner_id{};
+    SlotKind kind{SlotKind::Accessory};
+    uint8_t slot_index{};
+    uint32_t item_id{};
+    uint32_t serial{};
+    bool operator==(const ApplyStep &) const = default;
+};
+
+struct ApplyPlan {
+    Title title{};
+    uint64_t epoch{};
+    std::vector<ApplyStep> unequip_steps;
+    std::vector<ApplyStep> equip_steps;
+    size_t missing_count{};
+    bool valid(Title game, uint64_t visit) const {
+        return title == game && epoch && visit == epoch && (!unequip_steps.empty() || !equip_steps.empty());
+    }
+};
+
+inline ApplyPlan build_apply_plan(Title title, uint64_t epoch, const Preset &preset,
+                                  const std::vector<EquippedSlot> &current, const bag::Holdings &stock) {
+    ApplyPlan plan{title, epoch, {}, {}, 0};
+    if (preset.title != title)
+        return plan;
+    const auto diff = diff_preset(preset, current, stock);
+    plan.missing_count = diff.missing_count;
+
+    std::map<std::tuple<uint32_t, uint8_t, uint8_t>, EquippedSlot> cur_map;
+    std::map<std::tuple<uint32_t, uint8_t, uint8_t>, EquippedSlot> tgt_map;
+    for (const auto &s : current)
+        cur_map[slot_key(s)] = s;
+    for (const auto &s : preset.slots)
+        tgt_map[slot_key(s)] = s;
+
+    std::set<std::tuple<uint32_t, uint8_t, uint8_t>> unequipped;
+    auto push_unequip = [&](const EquippedSlot &slot) {
+        const auto k = slot_key(slot);
+        if (slot.item_id && unequipped.insert(k).second)
+            plan.unequip_steps.push_back({slot.owner_id, slot.kind, slot.slot_index, 0u, 0u});
+    };
+
+    // Phase 1a: unequip every slot that is being emptied or replaced.
+    for (const auto &ch : diff.changes) {
+        if (ch.diff == DiffKind::Unequip || ch.diff == DiffKind::Replace) {
+            const auto k = std::make_tuple(ch.owner_id, static_cast<uint8_t>(ch.kind), ch.slot_index);
+            if (auto it = cur_map.find(k); it != cur_map.end())
+                push_unequip(it->second);
+        }
+    }
+
+    // Track how many free (spare + newly freed) copies exist per item_id.
+    std::map<uint32_t, int> free_copies;
+    for (const auto &[id, st] : stock) {
+        const int copies = int(st.copies ? st.copies : st.count);
+        const int worn = int(st.equipped);
+        free_copies[id] = (std::max)(0, copies - worn);
+    }
+    for (const auto &u : plan.unequip_steps) {
+        const auto k = std::make_tuple(u.owner_id, static_cast<uint8_t>(u.kind), u.slot_index);
+        if (auto it = cur_map.find(k); it != cur_map.end() && it->second.item_id)
+            free_copies[it->second.item_id]++;
+    }
+
+    // Phase 1b + Phase 2: if a needed item has no free copy left, unequip a conflict wearer first.
+    for (const auto &ch : diff.changes) {
+        if (ch.diff != DiffKind::Equip && ch.diff != DiffKind::Replace)
+            continue;
+        if (free_copies[ch.target_item_id] <= 0) {
+            for (const auto &cur : current) {
+                if (cur.item_id == ch.target_item_id && !unequipped.contains(slot_key(cur))) {
+                    push_unequip(cur);
+                    free_copies[ch.target_item_id]++;
+                    break;
+                }
+            }
+        }
+        if (free_copies[ch.target_item_id] <= 0)
+            continue;
+        free_copies[ch.target_item_id]--;
+        const auto k = std::make_tuple(ch.owner_id, static_cast<uint8_t>(ch.kind), ch.slot_index);
+        const uint32_t pref_serial = tgt_map.contains(k) ? tgt_map.at(k).serial : 0u;
+        plan.equip_steps.push_back({ch.owner_id, ch.kind, ch.slot_index, ch.target_item_id, pref_serial});
+    }
+    return plan;
+}
+
 inline const char *title_tag(Title t) {
     switch (t) {
     case Title::XC1: return "XC1";

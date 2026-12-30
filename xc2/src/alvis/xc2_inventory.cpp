@@ -427,6 +427,62 @@ struct Native {
                 return false;
         return true;
     }
+    bool equip_ready() const {
+        return nxrt::fn_lookup(mb + 0x360b60) && nxrt::fn_lookup(mb + 0x361100);
+    }
+    bool call_equip(const alvis::loadout::ApplyStep &step, uint32_t handle) const {
+        const uint64_t scratch = (ctx->x[31] & ~0xfull) - 0x40ull;
+        if (!nxrt::mem::is_mapped(scratch, 16))
+            return false;
+        const auto saved = *ctx;
+        uint32_t h = handle;
+        std::memcpy(reinterpret_cast<void *>(scratch), &h, 4);
+        if (step.kind == alvis::loadout::SlotKind::Accessory) {
+            // Retail 3.0.1 f_7100360b60(driver_id, slot_idx, item_id, &handle)
+            ctx->x[0] = step.owner_id;
+            ctx->x[1] = step.slot_index;
+            ctx->x[2] = step.item_id;
+            ctx->x[3] = scratch;
+            nxrt::dispatch_call(ctx, mb + 0x360b60);
+        } else {
+            // Retail 3.0.1 f_7100361100(blade_id, item_id, slot_idx, &handle)
+            ctx->x[0] = step.owner_id;
+            ctx->x[1] = step.item_id;
+            ctx->x[2] = step.slot_index;
+            ctx->x[3] = scratch;
+            nxrt::dispatch_call(ctx, mb + 0x361100);
+        }
+        const bool ok = (ctx->x[0] & 1u) != 0;
+        *ctx = saved;
+        return ok;
+    }
+    bool apply_loadout(const alvis::loadout::ApplyPlan &plan) const {
+        for (const auto &u : plan.unequip_steps) {
+            if (!call_equip(u, 0u))
+                return false;
+        }
+        auto fresh = inspect(base);
+        for (const auto &e : plan.equip_steps) {
+            // Prefer saved serial if it still exists and is unequipped; otherwise pass 0 so native picks a spare.
+            uint32_t handle = 0u;
+            if (e.serial) {
+                const auto &st = lookup(fresh.stock, e.item_id);
+                if (std::find(st.serials.begin(), st.serials.end(), e.serial) != st.serials.end()) {
+                    const uint32_t cat = static_cast<uint32_t>(e.kind);
+                    bool already_worn = false;
+                    for (const auto &es : fresh.equipped_slots)
+                        if (es.item_id == e.item_id && es.serial == e.serial)
+                            already_worn = true;
+                    if (!already_worn)
+                        handle = (e.serial << 6) | cat;
+                }
+            }
+            if (!call_equip(e, handle))
+                return false;
+            fresh = inspect(base);
+        }
+        return true;
+    }
     bool change(const Line &line, const Snapshot &snap, bool restoring = false) const {
         auto [id, old, n, limit] = line;
         if (count(id) != old)
@@ -464,7 +520,7 @@ struct Native {
 
 // Cross-thread mailbox. Only value snapshots cross it. The renderer never
 // dereferences guest memory and the applet never waits for presentation.
-enum class Stage { Browse, Edit, Review, Pending, Snapshots };
+enum class Stage { Browse, Edit, Review, Pending, Snapshots, ApplyReview };
 enum class Message {
     None,
     Saved,
@@ -480,7 +536,9 @@ enum class Message {
     Protected,
     SnapSaved,
     SnapDeleted,
-    SnapFull
+    SnapFull,
+    SnapApplied,
+    SnapUndone
 };
 enum class Gate { Waiting, Unsupported, NoField, Busy, Conflict, Ready };
 struct Bridge {
@@ -494,9 +552,11 @@ struct Bridge {
     std::map<uint32_t, uint32_t> limits;
     Clock::time_point next{};
     std::optional<Plan> request;
+    std::optional<alvis::loadout::ApplyPlan> loadout_request;
     Clock::time_point expires{};
     Message result{};
     bool undo = false;
+    bool loadout_undo = false;
     std::string input;
     std::array<bool, 256> held{};
     bool rearm = false;
@@ -507,7 +567,8 @@ void update(const Native &native, uint64_t visit, bool safe, bool supported, boo
     if (!lock || !b.open)
         return;
     auto now = Clock::now();
-    if (!b.request && now < b.next && visit == b.lastVisit && (!b.lastBase || uint64_t(native.base) == b.lastBase))
+    if (!b.request && !b.loadout_request && now < b.next && visit == b.lastVisit &&
+        (!b.lastBase || uint64_t(native.base) == b.lastBase))
         return;
     b.next = now + std::chrono::milliseconds(250);
     uint32_t mode = 0;
@@ -576,6 +637,20 @@ void update(const Native &native, uint64_t visit, bool safe, bool supported, boo
                                                  : Message::Failed;
         }
     }
+    if (b.loadout_request) {
+        auto plan = std::move(*b.loadout_request);
+        b.loadout_request.reset();
+        const bool valid = b.gate == Gate::Ready && now <= b.expires && native.equip_ready() &&
+                           plan.valid(alvis::Title::XC2, b.epoch);
+        b.result = Message::Stale;
+        if (valid) {
+            const bool ok = native.apply_loadout(plan);
+            NXLOG_I("alvis", "loadout %s: unequip=%zu equip=%zu (%s)", b.loadout_undo ? "undo" : "apply",
+                    plan.unequip_steps.size(), plan.equip_steps.size(), ok ? "ok" : "failed");
+            snap = inspect(native.base);
+            b.result = ok ? (b.loadout_undo ? Message::SnapUndone : Message::SnapApplied) : Message::Failed;
+        }
+    }
     if (!b.stock || *b.stock != snap.stock)
         b.stock = std::make_shared<Holdings>(std::move(snap.stock));
     if (!b.equipped_slots || *b.equipped_slots != snap.equipped_slots)
@@ -623,6 +698,10 @@ struct Browser {
         std::make_shared<std::vector<alvis::loadout::EquippedSlot>>();
     std::vector<alvis::loadout::Preset> presets;
     int preset_idx = 0, diff_page = 0;
+    alvis::loadout::ApplyPlan apply_plan;
+    std::optional<alvis::loadout::Preset> undo_loadout;
+    std::optional<alvis::loadout::Preset> pending_undo_loadout;
+    bool loadout_reverting = false;
     std::map<uint32_t, uint32_t> limits;
     std::vector<uint32_t> rows;
     int index = 0, group = 0;
@@ -729,6 +808,10 @@ struct Browser {
         cancel();
         marked.clear();
         undo = {};
+        undo_loadout.reset();
+        pending_undo_loadout.reset();
+        apply_plan = {};
+        loadout_reverting = false;
         q = {};
         group = 0;
         epoch = 0;
@@ -755,6 +838,7 @@ struct Browser {
         bridge.open = false;
         bridge.typing = false;
         bridge.request.reset();
+        bridge.loadout_request.reset();
         bridge.input.clear();
     }
     void tick() {
@@ -784,6 +868,7 @@ struct Browser {
             if (epoch != bridge.epoch) {
                 epoch = bridge.epoch;
                 undo = {};
+                undo_loadout.reset();
                 marked.clear();
                 dirty = true;
             }
@@ -814,25 +899,51 @@ struct Browser {
             rebuild(keys.empty());
         }
         if (result != Message::None) {
-            undo = {};
-            if (result == Message::Saved) {
-                undo = plan;
-                undo.override_cap = true;
-                for (auto &l : undo.lines) {
-                    std::swap(l.before, l.after);
-                    l.limit = 1023;
-                }
-                marked.clear();
+            if (result == Message::SnapApplied || result == Message::SnapUndone) {
+                if (result == Message::SnapApplied)
+                    undo_loadout = std::move(pending_undo_loadout);
+                else
+                    undo_loadout.reset();
+                pending_undo_loadout.reset();
+                apply_plan = {};
+                loadout_reverting = false;
+                stage = Stage::Snapshots;
+                msg = result;
                 rebuild(true);
+            } else {
+                undo = {};
+                if (result == Message::Saved) {
+                    undo = plan;
+                    undo.override_cap = true;
+                    for (auto &l : undo.lines) {
+                        std::swap(l.before, l.after);
+                        l.limit = 1023;
+                    }
+                    marked.clear();
+                    rebuild(true);
+                }
+                if (stage == Stage::ApplyReview || stage == Stage::Snapshots || stage == Stage::Pending) {
+                    pending_undo_loadout.reset();
+                    apply_plan = {};
+                    loadout_reverting = false;
+                }
+                cancel(result);
             }
-            cancel(result);
+        }
+        if (stage == Stage::ApplyReview &&
+            (gate != Gate::Ready || epoch != apply_plan.epoch || Clock::now() > deadline)) {
+            apply_plan = {};
+            pending_undo_loadout.reset();
+            loadout_reverting = false;
+            stage = Stage::Snapshots;
+            msg = Message::Stale;
         }
         if (!edits_allowed()) {
             if (!marked.empty() || !undo.lines.empty() || stage == Stage::Edit || stage == Stage::Review ||
-                stage == Stage::Pending || q.filter == Filter::Marked) {
+                q.filter == Filter::Marked) {
                 marked.clear();
                 undo = {};
-                if (stage == Stage::Edit || stage == Stage::Review || stage == Stage::Pending)
+                if (stage == Stage::Edit || stage == Stage::Review)
                     cancel();
                 if (q.filter == Filter::Marked)
                     q.filter = Filter::Owned;
@@ -953,6 +1064,68 @@ struct Browser {
         msg = {};
         deadline = Clock::now() + std::chrono::seconds(20);
     }
+    void start_apply_loadout(bool restore) {
+        msg = {};
+        if (gate != Gate::Ready) {
+            msg = Message::Refused;
+            return;
+        }
+        const alvis::loadout::Preset *target_preset = nullptr;
+        if (restore) {
+            if (!undo_loadout) {
+                msg = Message::NoUndo;
+                return;
+            }
+            target_preset = &*undo_loadout;
+        } else {
+            if (presets.empty() || preset_idx < 0 || preset_idx >= int(presets.size())) {
+                msg = Message::Refused;
+                return;
+            }
+            target_preset = &presets[preset_idx];
+        }
+        auto p = alvis::loadout::build_apply_plan(alvis::Title::XC2, epoch, *target_preset, *equipped_slots, *stock);
+        if (!p.valid(alvis::Title::XC2, epoch)) {
+            msg = Message::Refused;
+            return;
+        }
+        apply_plan = std::move(p);
+        loadout_reverting = restore;
+        if (!restore)
+            pending_undo_loadout = alvis::loadout::Preset{"Undo", alvis::Title::XC2, *equipped_slots};
+        else
+            pending_undo_loadout.reset();
+        deadline = Clock::now() + std::chrono::seconds(20);
+        stage = Stage::ApplyReview;
+    }
+    void submit_loadout() {
+        if (stage != Stage::ApplyReview || gate != Gate::Ready || Clock::now() > deadline) {
+            apply_plan = {};
+            pending_undo_loadout.reset();
+            stage = Stage::Snapshots;
+            msg = Message::Stale;
+            return;
+        }
+        if (!backup()) {
+            apply_plan = {};
+            pending_undo_loadout.reset();
+            stage = Stage::Snapshots;
+            msg = Message::NoBackup;
+            return;
+        }
+        std::lock_guard lock(bridge.mu);
+        if (bridge.gate != Gate::Ready || Clock::now() > deadline || !apply_plan.valid(alvis::Title::XC2, bridge.epoch)) {
+            apply_plan = {};
+            pending_undo_loadout.reset();
+            stage = Stage::Snapshots;
+            msg = Message::Stale;
+            return;
+        }
+        bridge.loadout_request = apply_plan;
+        bridge.loadout_undo = loadout_reverting;
+        bridge.expires = Clock::now() + std::chrono::seconds(2);
+        stage = Stage::Pending;
+    }
     void submit() {
         if (stage != Stage::Review || gate != Gate::Ready || Clock::now() > deadline) {
             cancel(Message::Stale);
@@ -993,32 +1166,48 @@ struct Browser {
         for (int i = 0; i < 8; i++)
             if (hit(l.action(i)))
                 a = i;
+        if (stage == Stage::ApplyReview) {
+            if (e.cancel || a == 7) {
+                apply_plan = {};
+                pending_undo_loadout.reset();
+                loadout_reverting = false;
+                stage = Stage::Snapshots;
+                msg = {};
+            } else if (e.confirm || a == 6) {
+                submit_loadout();
+            }
+            return true;
+        }
         if (stage == Stage::Snapshots) {
             if (e.cancel || a == 7) {
                 stage = Stage::Browse;
                 msg = {};
             } else if (a == 0 || e.confirm) {
-                capture_preset(false);
-            } else if (a == 1) {
-                capture_preset(true);
+                start_apply_loadout(false);
+            } else if (a == 1 || e.reset_view) {
+                start_apply_loadout(true);
             } else if (a == 2) {
+                capture_preset(false);
+            } else if (a == 3) {
+                capture_preset(true);
+            } else if (a == 4) {
                 delete_preset();
-            } else if ((a == 3 || e.up) && !presets.empty()) {
-                preset_idx = preset_idx ? preset_idx - 1 : int(presets.size()) - 1;
-                diff_page = 0;
-                msg = {};
-            } else if ((a == 4 || e.down) && !presets.empty()) {
+            } else if ((a == 5 || e.down) && !presets.empty()) {
                 preset_idx = (preset_idx + 1) % int(presets.size());
                 diff_page = 0;
                 msg = {};
-            } else if ((a == 5 || e.left || e.mouse_wheel_y > 0) && !presets.empty()) {
-                const auto diff = alvis::loadout::diff_preset(presets[preset_idx], *equipped_slots, *stock);
-                const int pages = (std::max)(1, int((diff.changes.size() + 3) / 4));
-                diff_page = diff_page ? diff_page - 1 : pages - 1;
+            } else if (e.up && !presets.empty()) {
+                preset_idx = preset_idx ? preset_idx - 1 : int(presets.size()) - 1;
+                diff_page = 0;
+                msg = {};
             } else if ((a == 6 || e.right || e.mouse_wheel_y < 0) && !presets.empty()) {
                 const auto diff = alvis::loadout::diff_preset(presets[preset_idx], *equipped_slots, *stock);
                 const int pages = (std::max)(1, int((diff.changes.size() + 3) / 4));
                 diff_page = (diff_page + 1) % pages;
+            } else if ((e.left || e.mouse_wheel_y > 0) && !presets.empty()) {
+                const auto diff = alvis::loadout::diff_preset(presets[preset_idx], *equipped_slots, *stock);
+                const int pages = (std::max)(1, int((diff.changes.size() + 3) / 4));
+                diff_page = diff_page ? diff_page - 1 : pages - 1;
             }
             return true;
         }
@@ -1219,6 +1408,10 @@ struct Browser {
             return tr("已删除装备快照", "Equipment snapshot deleted");
         case Message::SnapFull:
             return tr("最多保存 12 组装备快照", "Up to 12 snapshots allowed");
+        case Message::SnapApplied:
+            return tr("已应用装备快照（可随时撤销）", "Loadout applied (undo ready)");
+        case Message::SnapUndone:
+            return tr("已撤销上一次换装", "Last loadout swap undone");
         default:
             return "";
         }
@@ -1402,14 +1595,36 @@ struct Browser {
                     }
                 }
             }
-            btn(0, tr("保存当前", "Save current"), true);
-            btn(1, tr("覆盖所选", "Overwrite"));
-            btn(2, tr("删除快照", "Delete"));
-            btn(3, tr("上一组", "Prev set"));
-            btn(4, tr("下一组", "Next set"));
-            btn(5, tr("差异上页", "Diff prev"));
-            btn(6, tr("差异下页", "Diff next"));
+            btn(0, tr("应用快照", "Apply set"), !presets.empty());
+            btn(1, tr("撤销换装  R", "Undo swap  R"), undo_loadout.has_value());
+            btn(2, tr("保存当前", "Save current"));
+            btn(3, tr("覆盖所选", "Overwrite"));
+            btn(4, tr("删除快照", "Delete"));
+            btn(5, tr("切换快照", "Next set"));
+            btn(6, tr("差异翻页", "Next diff"));
             btn(7, tr("返回", "Back"));
+        } else if (stage == Stage::ApplyReview) {
+            info(.123f,
+                 loadout_reverting ? tr("确认撤销换装", "Undo loadout swap")
+                                   : tr("确认一键换装", "Confirm loadout apply"),
+                 kGold, 20);
+            info(.19f, tr("20 秒内确认 · 换装前自动 Alvis 备份", "Confirm in 20s · Auto Alvis backup"), kCyan, 15);
+            info(.27f,
+                 tr("卸下 / 释放槽位：", "Unequip / release: ") + n(apply_plan.unequip_steps.size()) +
+                     tr(" 项", " slots"),
+                 kWhite, 16);
+            info(.34f,
+                 tr("装备目标槽位：", "Equip target: ") + n(apply_plan.equip_steps.size()) + tr(" 项", " slots"),
+                 kMint, 16);
+            if (apply_plan.missing_count)
+                info(.41f,
+                     tr("跳过缺失装备：", "Skipped missing: ") + n(apply_plan.missing_count) +
+                         tr(" 项（绝不凭空生成）", " (never forged)"),
+                     kCoral, 15);
+            else
+                info(.41f, tr("所有目标装备均已持有，走原生穿脱路径", "All items owned · Native equip path"), kDim, 15);
+            btn(6, tr("备份并换装", "Back up & apply"), true);
+            btn(7, tr("取消", "Cancel"));
         } else if (stage == Stage::Edit) {
             info(.13f,
                  plan.lines.size() == 1 ? db.items.at(plan.lines[0].id).name.get(en)
@@ -1474,7 +1689,10 @@ struct Browser {
             info(.915f, tr("批量可能部分生效，备份仅含已存进度", "Partial edits possible. Backup is disk only."),
                  kAmber, 14);
         else if (stage == Stage::Snapshots)
-            info(.915f, tr("P4.1 只读快照与差异预览 · 一键换装将于 P4.2 接入", "P4.1 read-only snapshots · Apply in P4.2"),
+            info(.915f, tr("↑↓ 切换快照   ←→ 翻页差异   Enter 应用   R 撤销换装", "↑↓ Preset   ←→ Diff   Enter Apply   R Undo"),
+                 kDim, 14);
+        else if (stage == Stage::ApplyReview)
+            info(.915f, tr("仅调度背包已有装备，走原生穿脱并刷新面板属性", "Uses owned gear only via native equip"),
                  kDim, 14);
         else if (stage == Stage::Browse)
             info(.915f, tr("可搜名称、效果、装备者和物品 ID", "Search by name, effect, wearer or ID"), kDim, 14);

@@ -96,6 +96,13 @@ void inventory_tests() {
         std::istringstream is(blob);
         const auto parsed = parse_presets(is);
         assert(parsed.size() == 1 && parsed[0] == p);
+
+        // ApplyPlan: unequip-before-equip, releases conflict wearer 1002 before equipping 1001, skips missing 86.
+        auto plan = build_apply_plan(Title::XC2, 7, p, cur, h);
+        assert(plan.valid(Title::XC2, 7) && plan.missing_count == 1);
+        assert(plan.unequip_steps.size() == 3); // 1/slot2 (87), 1001/slot0 (17001), and conflict 1002/slot0 (17005)
+        assert(plan.equip_steps.size() == 1 && plan.equip_steps[0].owner_id == 1001 &&
+               plan.equip_steps[0].item_id == 17005);
     }
     assert(!plan.valid(Title::XC3, 1, inv) && !plan.valid(Title::XC2, 2, inv));
     plan.lines.push_back(plan.lines[0]);
