@@ -2,6 +2,7 @@
 #include "ui/xc2_hub_language.h"
 #include "saves/xc2_save_slots.h"
 #include "saves/xc2_travel_sequence.h"
+#include "alvis/xc2_panel.h"
 
 #include <algorithm>
 #include <array>
@@ -422,6 +423,8 @@ constexpr auto read_sequence = [](uint64_t addr, auto& value) {
     return game::read_guest(addr, value);
 };
 
+std::optional<bool> alvis_io_idle();
+
 void wrap_game_applet_update(::Ctx* c) {
     auto& g = bridge();
     const uint64_t mb = g.main_base.load(std::memory_order_relaxed);
@@ -581,6 +584,23 @@ void wrap_game_applet_update(::Ctx* c) {
                         g.codex_prog_rev.fetch_add(1, std::memory_order_release);
                     }
                 }
+            }
+        }
+
+        if (logos::panel.active.load()) {
+            const bool live = !raw_on_title && map_id && !cur_ira && load_ph == int(HotLoadPhase::Idle);
+            const auto gf = live ? game::deref_ptr(mb + kRvaGfDataSingleton) : 0;
+            const bool safe = live && !busy && save_ph == int(NativeSavePhase::Idle) &&
+                fs.block == game::FieldBlock::None && !in_battle && !in_event &&
+                !g.jump_task && !g.travel_wait && !g.has_armed_travel && !g.active_map.active &&
+                !g.travel_open_grace && ui::quick_hub_open();
+            // A manual backup can hold the save mutex across several frames.
+            // Defer on contention, never block the guest or treat it as permission.
+            const auto idle = alvis_io_idle();
+            if (idle || !safe) {
+                std::scoped_lock guard(g.travel_mu, g.codex_prog_mu);
+                logos::panel.sample(mb, live ? g.codex_visit.load() : 0, gf ? gf + kGfDataOffBaseSave : 0,
+                                    safe && idle.value_or(false) && !g.pending_travel_ready, g.codex_prog);
             }
         }
 
@@ -1451,6 +1471,14 @@ SaveSlotsState& mod() {
     return s;
 }
 
+std::optional<bool> alvis_io_idle() {
+    auto& s = mod();
+    std::unique_lock lock(s.mu, std::try_to_lock);
+    if (!lock) return std::nullopt;
+    return !s.pending_save.active && !s.io_in_flight &&
+           !s.env.has_commit_or_journal && !s.env.has_dirty_work_files;
+}
+
 std::string resolve_area_name_locked(const SaveSlotsState& s, uint32_t mapjump_id, bool slot_is_torna,
                                      const std::string& cached) {
     const bool cur_ira = bridge().field.load().torna;
@@ -2188,11 +2216,11 @@ void execute_hot_load_locked(SaveSlotsState& s, const std::string& id, const std
             id.c_str(), on_title ? 1 : 0, cur_ira ? 1 : 0, want_torna ? 1 : 0, safety_name.c_str());
 }
 
-void create_manual_backup_locked(SaveSlotsState& s) {
+bool create_manual_backup_locked(SaveSlotsState& s) {
     refresh_env_locked(s);
     if (s.env.save_task_busy || s.env.has_commit_or_journal || s.env.has_dirty_work_files) {
         xc2::ui::push_toast("当前无法备份", "检测到存档正在写入，请稍候再试", 0xF5B942FFu, 3.0f);
-        return;
+        return false;
     }
     const std::string base_name = now_folder_stamp() + "_manual";
     std::string folder_name = base_name;
@@ -2206,13 +2234,14 @@ void create_manual_backup_locked(SaveSlotsState& s) {
     std::string err;
     if (!logic::snapshot_save_tree_atomic(s.save_root, dst, &err)) {
         xc2::ui::push_toast("手动备份失败", err, 0xFF6B6BFFu, 3.8f);
-        return;
+        return false;
     }
     const logic::SlotEntry meta = build_live_backup_meta_locked(s, "手动备份");
     logic::write_backup_meta_file(dst, meta);
     refresh_slots_locked(s);
     xc2::ui::push_toast("已创建手动备份", logic::format_stamp_pretty(folder_name), 0x34D399FFu, 3.0f);
     NXLOG_I(kTag, "created manual backup '%s'", folder_name.c_str());
+    return true;
 }
 
 void delete_backup_locked(SaveSlotsState& s, const std::string& backup_id) {
@@ -3622,6 +3651,35 @@ void init(SaveInitDeps deps) {
     desc.on_tick = on_tick_module;
     desc.on_draw = on_draw_module;
     xc2::ui::register_hub_module(std::move(desc));
+    ui::HubModuleDesc alvis_tab{};
+    alvis_tab.id = "alvis";
+    alvis_tab.title = "Alvis";
+    alvis_tab.title_en = "Alvis";
+    alvis_tab.subtitle = "游戏状态与开发工具";
+    alvis_tab.subtitle_en = "Game state and developer tools";
+    alvis_tab.footer_hint = "[←→] 选位   [↑↓] 加减   [A/Enter] 预览与确认   [N/X] 撤销   [B/Esc] 取消";
+    alvis_tab.footer_en = "[Left/Right] Digit   [Up/Down] Adjust   [A/Enter] Preview / Confirm   [N/X] Undo   [B/Esc] Cancel";
+    alvis_tab.order = 90;
+    alvis_tab.on_open = [] {
+        auto& state = mod();
+        std::lock_guard lock(state.mu);
+        refresh_paths_locked(state);
+        refresh_env_locked(state);
+        logos::panel.open(logic::inspect_save_tree(state.save_root));
+    };
+    alvis_tab.on_close = [] { logos::panel.close(); };
+    alvis_tab.on_input = [](const ui::HubInputEvent& e, const nxrt::gfx::RectF& r, float) {
+        return logos::panel.input(e, r, [] {
+            auto& state = mod();
+            std::lock_guard lock(state.mu);
+            if (!logic::inspect_save_tree(state.save_root).base_header_valid) return false;
+            return create_manual_backup_locked(state);
+        });
+    };
+    alvis_tab.on_draw = [](const nxrt::gfx::CanvasBuildCtx& c, const nxrt::gfx::RectF& r, float a) {
+        logos::panel.draw(c, r, a);
+    };
+    ui::register_hub_module(std::move(alvis_tab));
     NXLOG_I(kTag, "modern multi-slot save manager registered (32 manual + 5 autosave)");
 }
 
@@ -3718,12 +3776,13 @@ uint64_t codex_progress_rev() {
     return bridge().codex_prog_rev.load(std::memory_order_acquire);
 }
 
-void arm_301(uint64_t main_base) {
+void arm_301(uint64_t main_base, const std::string& main_file) {
     if (!main_base || !xc2::ui::quick_hub_enabled()) return;
     auto& g = bridge();
     if (g.armed.exchange(true, std::memory_order_acq_rel)) return;
     g.main_base.store(main_base, std::memory_order_release);
 
+    logos::panel.supported = logos::supported_main(main_file);
     const uint64_t addr_applet = main_base + kRvaGameAppletUpdate;
     g.orig_applet_update = nxrt::fn_lookup(addr_applet);
     nxrt::fn_register(addr_applet, wrap_game_applet_update);

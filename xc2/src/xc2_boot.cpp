@@ -536,7 +536,7 @@ int main(int argc, char **argv) {
     if (retail_301) {
         xc2::aegis::arm_301(main_base);
         xc2::physics::arm_301(main_base);
-        xc2::saves::arm_301(main_base);
+        xc2::saves::arm_301(main_base, exefs + "\\main");
         xc2::codex_tracker::arm_301(main_base);
     }
     xc2::wardrobe::arm_301(main_base);
