@@ -1744,6 +1744,10 @@ void refresh_slots_locked(SaveSlotsState& s) {
             NXLOG_I(kTag, "pruned %d old automatic backup(s) (limit=%d, native_reserve=%d)",
                     pruned, logic::kMaxAutoBackups, logic::kMinNativeBackupReserve);
         }
+        const int pruned_alvis = logic::prune_alvis_backups(s.backups_root, logic::kMaxAlvisBackups);
+        if (pruned_alvis > 0) {
+            NXLOG_I(kTag, "pruned %d old Alvis backup(s) (limit=%d)", pruned_alvis, logic::kMaxAlvisBackups);
+        }
         std::error_code ec;
         if (stdfs::is_directory(s.backups_root, ec)) {
             for (const auto& ent : stdfs::directory_iterator(s.backups_root, ec)) {
@@ -2252,6 +2256,39 @@ bool create_manual_backup_locked(SaveSlotsState& s) {
     refresh_slots_locked(s);
     xc2::ui::push_toast("已创建手动备份", logic::format_stamp_pretty(folder_name), 0x34D399FFu, 3.0f);
     NXLOG_I(kTag, "created manual backup '%s'", folder_name.c_str());
+    return true;
+}
+
+bool create_alvis_backup_locked(SaveSlotsState& s) {
+    refresh_env_locked(s);
+    if (s.env.save_task_busy || s.env.has_commit_or_journal || s.env.has_dirty_work_files) {
+        xc2::ui::push_toast("当前无法备份", "检测到存档正在写入，请稍候再试", 0xF5B942FFu, 3.0f);
+        return false;
+    }
+    const stdfs::path newest = logic::find_newest_alvis_backup(s.backups_root);
+    if (!newest.empty() && logic::save_tree_matches(s.save_root, newest)) {
+        NXLOG_I(kTag, "reused identical Alvis backup '%s'", logic::path_to_u8(newest.filename()).c_str());
+        return true;
+    }
+    const std::string base_name = now_folder_stamp() + "_alvis";
+    std::string folder_name = base_name;
+    stdfs::path dst = s.backups_root / logic::u8_to_path(folder_name);
+    std::error_code ec;
+    int suffix = 1;
+    while (stdfs::exists(dst, ec) && suffix < 100) {
+        folder_name = base_name + "_" + std::to_string(suffix++);
+        dst = s.backups_root / logic::u8_to_path(folder_name);
+    }
+    std::string err;
+    if (!logic::snapshot_save_tree_atomic(s.save_root, dst, &err)) {
+        xc2::ui::push_toast("Alvis 备份失败", err, 0xFF6B6BFFu, 3.8f);
+        return false;
+    }
+    const logic::SlotEntry meta = build_live_backup_meta_locked(s, "Alvis 备份");
+    logic::write_backup_meta_file(dst, meta);
+    logic::prune_alvis_backups(s.backups_root, logic::kMaxAlvisBackups);
+    refresh_slots_locked(s);
+    NXLOG_I(kTag, "created Alvis rolling backup '%s'", folder_name.c_str());
     return true;
 }
 
@@ -3207,6 +3244,75 @@ void on_draw_module(const nxrt::gfx::CanvasBuildCtx& ctx, const nxrt::gfx::RectF
                 tp.mode = nxrt::gfx::SdfMode::ChamferTex;
                 tp.u0 = 0.f; tp.v0 = 0.f; tp.u1 = 1.f; tp.v1 = 1.f;
                 ctx.emit_sdf(tp, thumb_tex);
+            } else if (slot.occupied && slot.is_backup) {
+                const bool is_alvis = logic::is_alvis_backup_name(slot.id);
+                const bool is_manual = logic::is_manual_backup_name(slot.id);
+                const bool is_pre = logic::is_pre_restore_backup_name(slot.id);
+                const uint32_t accent = is_alvis    ? 0xF5D27AFFu
+                                        : is_manual ? 0x7CE8B5FFu
+                                        : is_pre    ? 0xF5A855FFu
+                                                    : 0x70DEEDFFu;
+                const char* tag_txt = is_alvis    ? xc2::ui::tr("Alvis 备份", "Alvis")
+                                      : is_manual ? xc2::ui::tr("手动备份", "Manual")
+                                      : is_pre    ? xc2::ui::tr("载入前备份", "Pre-load")
+                                                  : xc2::ui::tr("原生备份", "Native");
+
+                nxrt::gfx::SdfDrawParams ph{};
+                ph.x = th_x;
+                ph.y = th_y;
+                ph.w = th_w;
+                ph.h = th_h;
+                ph.bevel_px = 6.f * sc;
+                ph.border_px = selected ? 1.5f * sc : 1.0f * sc;
+                ph.alpha = alpha;
+                ph.fill_rgba0 = 0x0D1E32DDu;
+                ph.fill_rgba1 = 0x060E1ADDu;
+                ph.border_rgba = (accent & 0xFFFFFF00u) | (selected ? 0xFFu : 0x99u);
+                ctx.emit_sdf(ph);
+
+                std::vector<xc2::ui::AtlasCellUV> puvs;
+                for (size_t k = 0; k < 3u; ++k) {
+                    uint16_t cid = slot.preview.party_groups[k].driver_id;
+                    if (!cid) cid = slot.preview.party_drivers[k];
+                    xc2::ui::AtlasCellUV uv{};
+                    if (cid && resolve_portrait_uv(cid, uv)) puvs.push_back(uv);
+                }
+                if (!puvs.empty()) {
+                    const float gap = 4.f * sc;
+                    const float psize = (std::min)(th_h * 0.56f, (th_w - gap * 4.f) / 3.f);
+                    const float row_w = psize * static_cast<float>(puvs.size()) +
+                                        gap * static_cast<float>(puvs.size() - 1u);
+                    const float px0 = th_x + (th_w - row_w) * 0.5f;
+                    const float py0 = th_y + 6.f * sc;
+                    for (size_t k = 0; k < puvs.size(); ++k) {
+                        nxrt::gfx::SdfDrawParams pp{};
+                        pp.mode = nxrt::gfx::SdfMode::ChamferTex;
+                        pp.x = px0 + static_cast<float>(k) * (psize + gap);
+                        pp.y = py0;
+                        pp.w = psize;
+                        pp.h = psize;
+                        pp.bevel_px = 4.f * sc;
+                        pp.border_px = 1.0f * sc;
+                        pp.fill_rgba0 = 0xFFFFFFFFu;
+                        pp.fill_rgba1 = 0xFFFFFFFFu;
+                        pp.border_rgba = (accent & 0xFFFFFF00u) | 0xBBu;
+                        pp.alpha = alpha;
+                        pp.u0 = puvs[k].u0;
+                        pp.v0 = puvs[k].v0;
+                        pp.u1 = puvs[k].u1;
+                        pp.v1 = puvs[k].v1;
+                        ctx.emit_sdf(pp, puvs[k].tex_handle);
+                    }
+                    float tw = 0.f, thh = 0.f;
+                    const float tfsz = 12.5f * sc;
+                    ctx.measure_text(tfsz, tag_txt, &tw, &thh);
+                    ctx.text(th_x + (th_w - tw) * 0.5f, th_y + th_h - thh - 5.f * sc, tfsz, accent, tag_txt);
+                } else {
+                    float pw = 0.f, phh = 0.f;
+                    const float pfsz = 14.f * sc;
+                    ctx.measure_text(pfsz, tag_txt, &pw, &phh);
+                    ctx.text(th_x + (th_w - pw) * 0.5f, th_y + (th_h - phh) * 0.5f, pfsz, accent, tag_txt);
+                }
             } else {
                 nxrt::gfx::SdfDrawParams ph{};
                 ph.x = th_x;
@@ -3222,7 +3328,7 @@ void on_draw_module(const nxrt::gfx::CanvasBuildCtx& ctx, const nxrt::gfx::RectF
                 ctx.emit_sdf(ph);
 
                 const char* ph_txt = !slot.occupied ? xc2::ui::tr("+ 空槽位", "+ Empty")
-                                                    : (slot.is_backup ? xc2::ui::tr("自动备份", "Backup") : xc2::ui::tr("无缩略图", "No preview"));
+                                                    : xc2::ui::tr("无缩略图", "No preview");
                 float pw = 0.f, phh = 0.f;
                 const float pfsz = 14.f * sc;
                 ctx.measure_text(pfsz, ph_txt, &pw, &phh);
@@ -3683,7 +3789,7 @@ void init(SaveInitDeps deps) {
         auto& state = mod();
         std::lock_guard lock(state.mu);
         if (!logic::inspect_save_tree(state.save_root).base_header_valid) return false;
-        return create_manual_backup_locked(state);
+        return create_alvis_backup_locked(state);
     };
     alvis_tab.on_input = [backup](const ui::HubInputEvent& e, const nxrt::gfx::RectF& r, float) {
         return logos::panel.input(e, r, backup);

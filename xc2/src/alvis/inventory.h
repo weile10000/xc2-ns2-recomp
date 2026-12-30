@@ -18,6 +18,10 @@ struct Item {
     std::string keywords;
     bool stack{}, gear{};
     Name effect;
+    std::string key_cn, key_en;
+    std::string effect_key_cn, effect_key_en;
+    double effect_value{};
+    bool has_effect_value{};
 };
 struct Stock {
     uint32_t count{}, equipped{}, copies{};
@@ -41,7 +45,7 @@ inline std::string fold(std::string s) {
     return s;
 }
 enum class Filter { Owned, All, Missing, Equipped, Spare, Favorites, Marked, Count };
-enum class Sort { Id, Name, Quantity, Rarity, Price, Count };
+enum class Sort { Id, Name, Quantity, Rarity, Price, EffectAsc, EffectDesc, Count };
 struct Query {
     uint32_t category{};
     Filter filter{};
@@ -49,6 +53,17 @@ struct Query {
     std::string text;
     bool english{};
 };
+inline int compare_name(const Item &l, const Item &r, bool english) {
+    const auto &kl = english ? l.key_en : l.key_cn;
+    const auto &kr = english ? r.key_en : r.key_cn;
+    if (!kl.empty() && !kr.empty() && kl != kr)
+        return kl < kr ? -1 : 1;
+    const auto nl = fold(l.name.get(english));
+    const auto nr = fold(r.name.get(english));
+    if (nl != nr)
+        return nl < nr ? -1 : 1;
+    return l.id < r.id ? -1 : l.id > r.id ? 1 : 0;
+}
 inline std::vector<uint32_t> search(const Catalog &db, const Holdings &bag, const Query &q,
                                     const Selection &favorites, const Selection &marked,
                                     const std::map<uint32_t, std::string> &owner_names = {}) {
@@ -80,15 +95,34 @@ inline std::vector<uint32_t> search(const Catalog &db, const Holdings &bag, cons
     }
     if (q.sort != Sort::Id)
         std::stable_sort(out.begin(), out.end(), [&](auto a, auto b) {
-            if (q.sort == Sort::Quantity)
-                return lookup(bag, a).count > lookup(bag, b).count;
             const auto &l = db.at(a);
             const auto &r = db.at(b);
+            if (q.sort == Sort::Quantity) {
+                const auto ca = lookup(bag, a).count;
+                const auto cb = lookup(bag, b).count;
+                return ca != cb ? ca > cb : compare_name(l, r, q.english) < 0;
+            }
             if (q.sort == Sort::Name)
-                return l.name.get(q.english) < r.name.get(q.english);
+                return compare_name(l, r, q.english) < 0;
             if (q.sort == Sort::Price)
-                return l.price > r.price;
-            return l.rarity > r.rarity;
+                return l.price != r.price ? l.price > r.price : compare_name(l, r, q.english) < 0;
+            if (q.sort == Sort::Rarity)
+                return l.rarity != r.rarity ? l.rarity > r.rarity : compare_name(l, r, q.english) < 0;
+            if (q.sort == Sort::EffectAsc || q.sort == Sort::EffectDesc) {
+                if (l.has_effect_value != r.has_effect_value)
+                    return l.has_effect_value;
+                if (l.has_effect_value) {
+                    const auto &gl = q.english ? l.effect_key_en : l.effect_key_cn;
+                    const auto &gr = q.english ? r.effect_key_en : r.effect_key_cn;
+                    if (gl != gr)
+                        return gl < gr;
+                    if (l.effect_value != r.effect_value)
+                        return q.sort == Sort::EffectAsc ? l.effect_value < r.effect_value
+                                                         : l.effect_value > r.effect_value;
+                }
+                return compare_name(l, r, q.english) < 0;
+            }
+            return compare_name(l, r, q.english) < 0;
         });
     return out;
 }

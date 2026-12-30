@@ -56,6 +56,81 @@ const Group &category(uint32_t code) {
             return g;
     return groups[0];
 }
+struct CategoryStyle {
+    uint32_t color;
+    const char *cn, *en;
+};
+CategoryStyle category_style(uint32_t cat) {
+    switch (cat) {
+    case 2: return {0xF5D27AFFu, "饰", "A"};
+    case 3: return {0x70DEEDFFu, "核", "X"};
+    case 9: return {0x4FD1C5FFu, "未", "U"};
+    case 1: return {0x60A5FAFFu, "晶", "C"};
+    case 10: return {0x7CE8B5FFu, "包", "P"};
+    case 7: return {0xA3E635FFu, "藏", "L"};
+    case 8: return {0xF5A855FFu, "珍", "T"};
+    case 5: return {0x94A3B8FFu, "瓶", "S"};
+    case 11: return {0xC084FCFFu, "水", "K"};
+    case 12: return {0xFB7185FFu, "增", "B"};
+    case 6: return {0xFDE047FFu, "贵", "!"};
+    case 14: return {0x38BDF8FFu, "情", "i"};
+    case 15: return {0xCBD5E1FFu, "事", "E"};
+    case 16:
+    case 17:
+    case 18:
+    case 19:
+    case 20: return {0xF472B6FFu, "花", "H"};
+    default: return {0x9AB7CEFFu, "物", "?"};
+    }
+}
+void draw_category_icon(const nxrt::gfx::CanvasBuildCtx &c, float x, float y, float sz, uint32_t cat,
+                        bool en, float alpha) {
+    const auto st = category_style(cat);
+    nxrt::gfx::SdfDrawParams p{};
+    p.mode = nxrt::gfx::SdfMode::ChamferBox;
+    p.x = x;
+    p.y = y;
+    p.w = sz;
+    p.h = sz;
+    p.bevel_px = sz * 0.22f;
+    p.border_px = 1.1f * c.scale;
+    p.alpha = alpha;
+    p.fill_rgba0 = (st.color & 0xFFFFFF00u) | 0x30u;
+    p.fill_rgba1 = (st.color & 0xFFFFFF00u) | 0x16u;
+    p.border_rgba = (st.color & 0xFFFFFF00u) | 0xDDu;
+    c.emit_sdf(p);
+    const char *glyph = en ? st.en : st.cn;
+    const float fsz = sz * 0.62f;
+    float tw = 0.f, th = 0.f;
+    c.measure_text(fsz, glyph, &tw, &th);
+    c.text(x + (sz - tw) * 0.5f, y + (sz - th) * 0.5f, fsz, st.color, glyph);
+}
+void draw_rarity_icons(const nxrt::gfx::CanvasBuildCtx &c, float x, float y, float sz, uint32_t rarity,
+                       float alpha) {
+    const int stars = rarity >= 2u ? 3 : rarity == 1u ? 2 : 1;
+    const uint32_t col = stars == 3 ? ui::sdf::kGold : stars == 2 ? ui::sdf::kCyan : ui::sdf::kDim;
+    const float gap = sz * 0.35f;
+    for (int i = 0; i < stars; ++i) {
+        nxrt::gfx::SdfDrawParams g{};
+        g.mode = nxrt::gfx::SdfMode::ChamferBox;
+        g.x = x + i * (sz + gap);
+        g.y = y;
+        g.w = sz;
+        g.h = sz;
+        g.bevel_px = sz * 0.48f;
+        g.border_px = 0.8f * c.scale;
+        g.alpha = alpha;
+        g.fill_rgba0 = col;
+        g.fill_rgba1 = (col & 0xFFFFFF00u) | 0xCCu;
+        g.border_rgba = 0xFFFFFFAAu;
+        c.emit_sdf(g);
+    }
+}
+const char *rarity_label(uint32_t rarity) {
+    return rarity >= 2u ? tr("史诗", "Legendary")
+           : rarity == 1u ? tr("稀有", "Rare")
+                          : tr("普通", "Common");
+}
 bool stackable(uint32_t cat, uint32_t id) {
     return cat == 1 || cat == 5 || cat == 7 || cat == 8 || cat == 9 || cat == 10 || cat == 12 ||
            (cat == 11 && (id == 45001 || (id >= 45011 && id <= 45013)));
@@ -88,6 +163,34 @@ std::string initials(const std::string &text) {
     }
     return r;
 }
+std::string zh_sort_key(const std::string &utf8) {
+    if (utf8.empty())
+        return {};
+    int wn = MultiByteToWideChar(CP_UTF8, 0, utf8.data(), int(utf8.size()), nullptr, 0);
+    if (wn <= 0)
+        return fold(utf8);
+    std::wstring w(wn, 0);
+    MultiByteToWideChar(CP_UTF8, 0, utf8.data(), int(utf8.size()), w.data(), wn);
+    int kn = LCMapStringEx(L"zh-CN", LCMAP_SORTKEY | NORM_IGNORECASE, w.data(), wn, nullptr, 0, nullptr, nullptr, 0);
+    if (kn <= 0)
+        return fold(utf8);
+    std::string out(kn, '\0');
+    LCMapStringEx(L"zh-CN", LCMAP_SORTKEY | NORM_IGNORECASE, w.data(), wn,
+                  reinterpret_cast<LPWSTR>(out.data()), kn, nullptr, nullptr, 0);
+    return out;
+}
+bool has_cjk_or_kana(const std::string &s) {
+    for (size_t i = 0; i + 2 < s.size(); ++i) {
+        const unsigned char c0 = s[i], c1 = s[i + 1], c2 = s[i + 2];
+        if ((c0 & 0xF0u) == 0xE0u && (c1 & 0xC0u) == 0x80u && (c2 & 0xC0u) == 0x80u) {
+            const uint32_t cp = ((c0 & 0x0Fu) << 12) | ((c1 & 0x3Fu) << 6) | (c2 & 0x3Fu);
+            if ((cp >= 0x3040u && cp <= 0x30FFu) || (cp >= 0x4E00u && cp <= 0x9FFFu) ||
+                (cp >= 0xFF00u && cp <= 0xFFEFu))
+                return true;
+        }
+    }
+    return false;
+}
 std::string clean(std::string s) {
     for (size_t i = 0; (i = s.find('[', i)) != s.npos;) {
         auto end = s.find(']', i);
@@ -111,6 +214,14 @@ Data load() {
     enhance.load(common, "BTL_Enhance");
     zhEff.load(cn, "btl_enhance_cap");
     enEff.load(en, "btl_enhance_cap");
+    auto effect_caption = [&](uint32_t id, const Table &msg) {
+        if (!id || id < enhance.first || id - enhance.first >= enhance.count)
+            return std::string{};
+        auto row = id - enhance.first, cap = enhance.number(row, "Caption");
+        if (!cap || cap < msg.first || cap - msg.first >= msg.count)
+            return std::string{};
+        return clean(msg.text(cap - msg.first, "name"));
+    };
     auto effect = [&](uint32_t id, const Table &msg) {
         if (!id || id < enhance.first || id - enhance.first >= enhance.count)
             return std::string{};
@@ -152,24 +263,44 @@ Data load() {
             }
             if (names.cn.empty())
                 continue;
+            if (guide::world::shop_is_placeholder_text(names.cn))
+                continue;
+            if (!names.en.empty() && names.cn == names.en && has_cjk_or_kana(names.en))
+                continue;
+            if (guide::world::text_has_kana(names.en))
+                names.en = (id == 25046u) ? "Fuse Valve" : std::string{};
             auto cat = group->code;
             Item it{id, cat, data.number(i, "Rarity"), data.number(i, "Price"), names};
             it.stack = stackable(cat, id);
             it.gear = cat == 2 || cat == 3 || cat >= 16;
+            it.key_cn = zh_sort_key(names.cn);
+            it.key_en = fold(names.en.empty() ? names.cn : names.en);
             it.keywords = fold(names.cn + " " + names.en + " " + initials(names.cn) + " " + std::to_string(id) +
                                " " + group->cn + " " + group->en);
             if (cat == 2 || cat == 3 || cat == 18 || cat == 20) {
                 auto ref = data.number(i, cat == 2 ? "Enhance1" : "Enhance");
                 it.effect = {effect(ref, zhEff), effect(ref, enEff)};
+                if (ref && ref >= enhance.first && ref - enhance.first < enhance.count && !it.effect.cn.empty()) {
+                    const auto erow = ref - enhance.first;
+                    it.has_effect_value = true;
+                    it.effect_value = double(guide::world::bdat_read_float(enhance, erow, "Param1"));
+                    const auto cap_cn = effect_caption(ref, zhEff);
+                    const auto cap_en = effect_caption(ref, enEff);
+                    it.effect_key_cn = zh_sort_key(cap_cn.empty() ? it.effect.cn : cap_cn);
+                    it.effect_key_en = fold(cap_en.empty() ? it.effect.en : cap_en);
+                }
             } else if (cat == 10) {
-                auto trust = std::to_string(data.number(i, "TrustPoint"));
+                auto trust_val = data.number(i, "TrustPoint");
+                auto trust = std::to_string(trust_val);
                 auto time = std::to_string(data.number(i, "Time"));
                 it.effect = {"信赖度 +" + trust + "   /   " + time + " 分钟",
                              "Trust +" + trust + "   /   " + time + " min"};
+                it.has_effect_value = true;
+                it.effect_value = double(trust_val);
+                it.effect_key_cn = zh_sort_key("收纳包信赖度");
+                it.effect_key_en = "pouch trust";
             }
             it.keywords += " " + fold(it.effect.cn + " " + it.effect.en + " " + initials(it.effect.cn));
-            if (guide::world::shop_is_placeholder_text(names.cn))
-                continue;
             db.items.emplace(id, std::move(it));
         }
     };
@@ -571,24 +702,6 @@ struct Browser {
             index = 0;
         }
         if (dirty) {
-            for (auto &[key, s] : *stock)
-                if (!db.items.empty() && !db.items.contains(key)) {
-                    // Unknown IDs remain visible but are never editable.
-                    for (auto &g : groups)
-                        if (g.code && key > g.offset && key <= g.offset + 1000) {
-                            auto num = std::to_string(key);
-                            db.items.emplace(key,
-                                             Item{key,
-                                                  g.code,
-                                                  0,
-                                                  0,
-                                                  {std::string(g.cn) + " #" + num, std::string(g.en) + " #" + num},
-                                                  num,
-                                                  false,
-                                                  g.code >= 16});
-                            break;
-                        }
-                }
             rebuild(keys.empty());
         }
         if (result != Message::None) {
@@ -943,8 +1056,10 @@ struct Browser {
                                  tr("未持有", "Missing"),        tr("装备中", "Equipped"),
                                  tr("有闲置装备", "Spare gear"), tr("我的收藏", "Favorites"),
                                  tr("已勾选", "Selected")};
-        const char *sorts[] = {tr("物品编号", "Item ID"), tr("名称", "Name"), tr("数量降序", "Quantity"),
-                               tr("稀有度", "Rarity"), tr("基础价格", "Base price")};
+        const char *sorts[] = {tr("物品编号", "Item ID"),   tr("名称 A-Z", "Name A-Z"),
+                               tr("数量降序", "Quantity"),  tr("稀有度", "Rarity"),
+                               tr("基础价格", "Base price"), tr("效果 低→高", "Effect ↑"),
+                               tr("效果 高→低", "Effect ↓")};
         std::string searchLabel = bridge.typing    ? "> " + q.text + "_"
                                   : q.text.empty() ? tr("搜索  [H]", "Search  [H]")
                                                    : q.text;
@@ -966,10 +1081,15 @@ struct Browser {
             if (index == p + i || marked.contains(key))
                 pill(c, r, index == p + i, alpha);
             float y = .168f + i * .073f;
-            txt(.013f, y, .052f, 16, kGold,
-                std::string(marked.contains(key) ? "+ " : "") + (stars.contains(key) ? "★" : ""));
-            txt(.068f, y, .324f, 16, index == p + i ? kGold : s.count ? kWhite : kDim, item.name.get(en));
-            txt(.405f, y, .13f, 16, s.equipped ? kMint : kCyan,
+            txt(.012f, y, .045f, 15, kGold,
+                std::string(marked.contains(key) ? "+" : "") + (stars.contains(key) ? "★" : ""));
+            const float icon_sz = r.h * 0.62f;
+            draw_category_icon(c, area.x + area.w * .058f, r.y + (r.h - icon_sz) * 0.5f, icon_sz, item.category, en,
+                               alpha);
+            txt(.092f, y, .262f, 16, index == p + i ? kGold : s.count ? kWhite : kDim, item.name.get(en));
+            const float gem_sz = r.h * 0.28f;
+            draw_rarity_icons(c, area.x + area.w * .358f, r.y + (r.h - gem_sz) * 0.5f, gem_sz, item.rarity, alpha);
+            txt(.416f, y, .122f, 16, s.equipped ? kMint : kCyan,
                 n(s.count) + (item.gear ? " / " + n(s.equipped) : ""));
         }
         pill_button(c, l.page(0), tr("上一页", "Prev"), false, alpha, 15);
@@ -988,13 +1108,10 @@ struct Browser {
                 auto &g = category(t.category);
                 info(.127f, t.name.get(en), kGold, 21);
                 info(.193f, t.effect.cn.empty() ? t.name.get(!en) : t.effect.get(en), kDim, 15);
-                auto identity = std::string(en ? g.en : g.cn) + "   /   #" + n(id());
-                if (!s.serials.empty()) {
-                    identity += tr("   实例 ", "   Copies ");
-                    for (size_t i = 0; i < s.serials.size(); ++i)
-                        identity += (i ? "," : "") + n(s.serials[i]);
-                }
-                info(.257f, identity, kCyan);
+                const float badge_sz = area.h * .044f;
+                draw_category_icon(c, area.x + area.w * .59f, area.y + area.h * .252f, badge_sz, t.category, en, alpha);
+                txt(.626f, .257f, .22f, 16, kCyan, std::string(en ? g.en : g.cn));
+                draw_rarity_icons(c, area.x + area.w * .845f, area.y + area.h * .266f, area.h * .022f, t.rarity, alpha);
                 auto maximum = cap(id());
                 info(.324f,
                      tr("持有  ", "Owned  ") + n(s.count) +
@@ -1002,7 +1119,7 @@ struct Browser {
                      maximum && s.count > maximum ? kCoral : kWhite);
                 info(.393f,
                      tr("基础价格  ", "Base price  ") + n(t.price) + " G    " + tr("稀有度  ", "Rarity  ") +
-                         n(t.rarity),
+                         rarity_label(t.rarity),
                      kDim, 15);
                 std::string detail;
                 if (t.gear) {

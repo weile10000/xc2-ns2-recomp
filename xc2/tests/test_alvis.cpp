@@ -35,6 +35,35 @@ void inventory_tests() {
     }
     q.filter = Filter::Marked;
     assert(run().at(0) == 10);
+
+    // Pinyin/English sort keys, tie-breaking on equal rarity/quantity, and effect sorting.
+    Catalog db2;
+    db2[1] = {1, 2, 2, 100, {"狼兽鞋", "Wolf Boots"}, "1", false, true, {"暴击+20%", "Crit +20%"}, "lang", "wolf boots", "baoji", "crit", 20.0, true};
+    db2[2] = {2, 2, 2, 100, {"保险阀", "Alpha Ring"}, "2", false, true, {"暴击+10%", "Crit +10%"}, "bao", "alpha ring", "baoji", "crit", 10.0, true};
+    db2[3] = {3, 2, 2, 100, {"阿伐腰带", "Zeta Belt"}, "3", false, true, {"HP+30%", "HP +30%"}, "afa", "zeta belt", "hp", "hp", 30.0, true};
+    db2[4] = {4, 6, 0, 10, {"杂物", "Misc"}, "4", false, false, {}, "za", "misc", "", "", 0.0, false};
+    Holdings inv2;
+    inv2[1] = {1, 0, 1, {}, {}};
+    inv2[2] = {1, 0, 1, {}, {}};
+    inv2[3] = {1, 0, 1, {}, {}};
+    inv2[4] = {1, 0, 1, {}, {}};
+    Query q2;
+    q2.filter = Filter::All;
+    q2.sort = Sort::Rarity;
+    q2.english = false;
+    auto r_cn = search(db2, inv2, q2, {}, {});
+    assert((r_cn == std::vector<uint32_t>{3, 2, 1, 4})); // equal rarity tie-breaks by CN key: afa < bao < lang
+    q2.english = true;
+    auto r_en = search(db2, inv2, q2, {}, {});
+    assert((r_en == std::vector<uint32_t>{2, 1, 3, 4})); // equal rarity tie-breaks by EN key: alpha < wolf < zeta
+    q2.sort = Sort::EffectAsc;
+    q2.english = false;
+    auto r_eff_asc = search(db2, inv2, q2, {}, {});
+    assert((r_eff_asc == std::vector<uint32_t>{2, 1, 3, 4})); // baoji 10 -> 20, then hp 30, then no-effect
+    q2.sort = Sort::EffectDesc;
+    auto r_eff_desc = search(db2, inv2, q2, {}, {});
+    assert((r_eff_desc == std::vector<uint32_t>{1, 2, 3, 4})); // baoji 20 -> 10, then hp 30, then no-effect
+
     Plan plan{Title::XC2, 1, {{10, 10, 0, 20}, {11, 0, 9, 10}}, false};
     assert(plan.valid(Title::XC2, 1, inv));
     assert(!plan.valid(Title::XC3, 1, inv) && !plan.valid(Title::XC2, 2, inv));
