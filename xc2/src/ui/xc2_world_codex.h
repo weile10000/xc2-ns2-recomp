@@ -769,6 +769,14 @@ struct PouchPreferences {
     bool operator==(const PouchPreferences &) const = default;
 };
 
+struct DriverArt {
+    struct Rank {
+        uint32_t power{}, recast{}, cost{};
+        Text effect;
+    };
+    Text caption;
+    std::array<Rank, 5> ranks{};
+};
 struct WeaponStatInfo {
     Text name;
     Text chip_name, special;
@@ -802,6 +810,8 @@ struct Index {
     std::map<uint32_t, std::string> resources;
     ShowcaseIndex showcase;
     std::unordered_map<uint32_t, Text> driver_arts;
+    std::unordered_map<uint32_t, DriverArt> art_details;
+    std::map<std::pair<uint32_t, uint32_t>, std::vector<uint32_t>> arts_by_weapon;
     std::unordered_map<uint32_t, BladeCombatInfo> blade_combat;
     std::unordered_map<uint32_t, PouchPreferences> driver_preferences;
     std::unordered_map<uint32_t, WeaponStatInfo> weapon_stats;
@@ -2881,12 +2891,45 @@ inline Index load_index() {
         Table t_dr_arts, t_bl_arts, t_bl_sp, t_bl_skill, t_wpn, t_chip, t_wt, t_bl;
         Table m_dr_cn, m_dr_en, m_bl_cn, m_bl_en, m_sp_cn, m_sp_en, m_sk_cn, m_sk_en;
         Table m_wpn_cn, m_wpn_en, m_chip_cn, m_chip_en, m_wt_cn, m_wt_en;
+        Table enhance, cap_cn, cap_en;
+        enhance.load(common, "BTL_Enhance");
+        cap_cn.load(ms_cn, "btl_enhance_cap");
+        cap_en.load(ms_gb, "btl_enhance_cap");
+        auto special_text = [&](uint32_t id, const Table &msg) -> std::string {
+            if (!id || id < enhance.first || id - enhance.first >= enhance.count) return {};
+            const auto row = id - enhance.first;
+            const auto cap = enhance.number(row, "Caption");
+            if (!cap || cap < msg.first || cap - msg.first >= msg.count) return {};
+            return enhance_text(msg.text(cap - msg.first, "name"),
+                                bdat_read_float(enhance, row, "Param1"), bdat_read_float(enhance, row, "Param2"));
+        };
         if (t_dr_arts.load(common, "BTL_Arts_Dr")) {
+            Table art_cn, art_en;
+            art_cn.load(ms_cn, "btl_arts_dr_cap");
+            art_en.load(ms_gb, "btl_arts_dr_cap");
             m_dr_cn.load(ms_cn, "btl_arts_dr_ms");
             m_dr_en.load(ms_gb, "btl_arts_dr_ms");
             for (uint32_t i = 0; i < t_dr_arts.count; ++i) {
                 const uint32_t mid = t_dr_arts.number(i, "Name");
-                if (mid) index.driver_arts[t_dr_arts.first + i] = pair_msg(m_dr_cn, m_dr_en, mid);
+                if (!mid) continue;
+                const auto id = t_dr_arts.first + i;
+                index.driver_arts[id] = pair_msg(m_dr_cn, m_dr_en, mid);
+                const auto driver = t_dr_arts.number(i, "Driver"), wt = t_dr_arts.number(i, "WpnType");
+                if (id > 770 || !driver || driver > 16 || !wt) continue;
+                index.arts_by_weapon[{driver, wt}].push_back(id);
+                auto &art = index.art_details[id];
+                art.caption = pair_msg(art_cn, art_en, t_dr_arts.number(i, "Caption"));
+                for (unsigned n = 1; n <= 5; ++n) {
+                    auto field = [&](std::string key) { return t_dr_arts.number(i, (key + std::to_string(n)).c_str()); };
+                    auto &r = art.ranks[n - 1];
+                    r.power = field("DmgMgn");
+                    r.recast = field("Recast");
+                    r.cost = n > 1 ? field("NeedWP") : 0;
+                    auto ref = field("Enhance");
+                    r.effect = {special_text(ref, cap_cn), special_text(ref, cap_en)};
+                    if (r.effect.cn.empty()) r.effect.cn = r.effect.en;
+                    if (r.effect.en.empty()) r.effect.en = r.effect.cn;
+                }
             }
         }
         if (t_wt.load(common, "ITM_PcWpnType")) {
@@ -2906,18 +2949,6 @@ inline Index load_index() {
             }
         }
         if (t_wpn.load(common, "ITM_PcWpn")) {
-            Table enhance, cap_cn, cap_en;
-            enhance.load(common, "BTL_Enhance");
-            cap_cn.load(ms_cn, "btl_enhance_cap");
-            cap_en.load(ms_gb, "btl_enhance_cap");
-            auto special_text = [&](uint32_t id, const Table &msg) -> std::string {
-                if (!id || id < enhance.first || id - enhance.first >= enhance.count) return {};
-                const auto row = id - enhance.first;
-                const auto cap = enhance.number(row, "Caption");
-                if (!cap || cap < msg.first || cap - msg.first >= msg.count) return {};
-                return enhance_text(msg.text(cap - msg.first, "name"),
-                                    bdat_read_float(enhance, row, "Param1"), bdat_read_float(enhance, row, "Param2"));
-            };
             m_wpn_cn.load(ms_cn, "itm_pcwpn_ms");
             m_wpn_en.load(ms_gb, "itm_pcwpn_ms");
             std::unordered_map<uint32_t, std::pair<uint32_t, Text>> wpn_to_chip;

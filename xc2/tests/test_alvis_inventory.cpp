@@ -67,6 +67,39 @@ void nxrt::dispatch_call(Ctx *c, uint64_t fn) {
     const uint64_t rva = fn - mb;
     const auto slot = xc2::codex::kBaseOffDrivers + 0x570;
     auto &weapon = data[(xc2::codex::kBaseOffBladeTable + 0x82c) / 4];
+    const auto arts_off = xc2::arts::table(1, 1);
+    auto &wp = data[arts_off / 4 + 3];
+    if (rva == 0x296480) {
+        assert(c->x[0] == 1 && c->x[1] == 1 && !c->x[2]);
+        c->x[0] = uint64_t(base + arts_off);
+        return;
+    }
+    if (rva == 0x52e6e0) {
+        assert(is_mock_stack(c->x[0]) && c->x[1] == 1 && c->x[2] == 1 && !c->x[3] && !c->x[4]);
+        auto *ids = reinterpret_cast<uint32_t *>(c->x[0]);
+        std::memcpy(ids, base + arts_off, 12);
+        for (unsigned id = 4; id <= 7; ++id)
+            if (std::find(ids, ids+3, id) == ids+3) ids[3] = id;
+        c->x[0] = 4;
+        return;
+    }
+    if (rva == 0x296720) { c->x[0] = wp; return; }
+    if (rva == 0x290db0) { c->x[0] = base[xc2::arts::level(c->x[0], c->x[1])]; return; }
+    if (rva == 0x296af0) { c->x[0] = 5; return; }
+    if (rva == 0x296600) { c->x[0] = 360; return; }
+    if (rva == 0x2965c0) {
+        assert(c->x[0] == 1 && c->x[1] == 1 && is_mock_stack(c->x[2]) && !c->x[3]);
+        std::memcpy(base + arts_off, reinterpret_cast<void *>(c->x[2]), 12);
+        ++native_changes;
+        return;
+    }
+    if (rva == 0x33d5e0) {
+        assert(c->x[0] == 1 && c->x[1] == 4 && c->x[2] == 2);
+        base[xc2::arts::level(1, 4)] = 2;
+        if (debit) wp -= 360;
+        ++native_changes;
+        return;
+    }
     if (rva == 0x35e6d0 && c->x[0] == 10001) { c->x[0] = chip_stock; return; }
     if (rva == 0x287810) { c->x[0] = weapon; return; }
     if (rva == 0x287870) { c->x[0] = compatible ? 99 : 0; return; }
@@ -474,6 +507,56 @@ int main() {
     status_active(false);
     tick();
     assert(native_changes == 3 && replacement_result() == R::Idle);
+    using namespace xc2::arts;
+    static_assert(table(1,1) == 0x100 && table(1,26) == 0x2f4 && !table(1,27));
+    static_assert(level(1,4) == 0x320 && level(1,640) == Extra + 480);
+    static_assert(table(1,33) == Extra + 100 && !table(17,1) && !level(1,771));
+    status_active(true);
+    tick();
+    xc2::arts::Plan change{status_epoch(), 1, 1, 4, 1, 1000, 0, {7,5,4}, 0};
+    const auto off = table(1,1);
+    std::memcpy(base + off, change.before.data(), 12);
+    data[off / 4 + 3] = 1000;
+    data[off / 4 + 4] = 1234;
+    for (int i = 4; i <= 8; ++i) base[level(1,i)] = 1;
+    auto art_run = [&](const xc2::arts::Plan &request, R expected) {
+        assert(submit_arts(request) == R::Pending);
+        assert(submit_arts(request) == R::Refused);
+        tick();
+        assert(replacement_result() == expected && ctx.x[31] == sp);
+    };
+    assert((change.after() == Slots{4,5,7}));
+    art_run(change, R::Applied);
+    art_run(change, R::Refused);
+    change.before = change.after();
+    change.art = 8;
+    art_run(change, R::Refused); // Not in the native roster
+    change.art = 6;
+    art_run(change, R::Applied);
+    change.before = change.after();
+    change.art = 4; // reserve
+    change.target = 3;
+    change.cost = 350;
+    art_run(change, R::Refused);
+    change.cost = 360;
+    change.wp = MaxWP + 1;
+    assert(!change.valid());
+    change.wp = 359;
+    assert(!change.valid());
+    change.wp = 1000;
+    change.rank = 5;
+    assert(!change.valid());
+    change.rank = 1;
+    assert(native_changes == 5);
+    debit = true;
+    art_run(change, R::Applied);
+    assert(data[off/4+3] == 640 && data[off/4+4] == 1234 && base[level(1,4)] == 2);
+    art_run(change, R::Refused);
+    debit = false;
+    base[level(1,4)] = 1;
+    change.wp = 640;
+    art_run(change, R::Mismatch);
+    status_active(false);
     // Decode a nonzero padding byte independently of the unlock byte.
     std::vector<uint8_t> bytes(xc2::codex::kBaseOffNgPlus + 1);
     std::memcpy(bytes.data(), base, extent);
@@ -486,6 +569,15 @@ int main() {
     assert(slots_read[0].unlocked && slots_read[0].item_id == 40002 && slots_read[0].remaining_sec == 180);
     assert(!slots_read[1].unlocked && parsed.blade_status.at(1001).weapon_type == 1);
     assert(parsed.blade_status.at(1001).wpn_id == 99);
+    assert(parsed.driver_status.at(1).art_levels[4] == 2);
+    assert(parsed.driver_status.at(1).wp.at(1) == 640);
+    assert(!parsed.driver_status.at(1).arts.contains(33));
+    bytes.resize(Extent);
+    const Slots dlc{690,691,692};
+    std::memcpy(bytes.data() + table(1,33), dlc.data(), 12);
+    bytes[level(1,690)] = 3;
+    assert(xc2::codex::parse_base_progress(bytes.data(), bytes.size(), parsed, xc2::codex::ProgressSource::Live));
+    assert(parsed.driver_status.at(1).arts.at(33) == dlc && parsed.driver_status.at(1).art_levels[690] == 3);
     auto &pref = parsed.blade_status.at(1001).preferences;
     assert(pref.categories[0] == 12 && pref.categories[1] == 23);
     assert(pref.items[0] == 40022 && pref.items[1] == 40033);

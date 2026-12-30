@@ -1004,7 +1004,7 @@ struct StandaloneWardrobePanel {
     bool gear_drawer_was_open = false;
 
     // [Status] drawer state (Drawer::FittingStatus)
-    int status_tab = 0;               // 0=Overview, 1=Affinity Chart, 2=Replacement
+    int status_tab = 0;               // 0=Overview, 1=Driver Arts / Blade Affinity, 2=Replacement
     bool status_incomplete_only = true;
     int status_scroll = 0;
     int status_affinity_sel = 0;
@@ -1261,7 +1261,215 @@ struct StandaloneWardrobePanel {
     std::chrono::steady_clock::time_point review_until{};
     Result feedback = Result::Idle;
 
+    struct ArtPage {
+        unsigned weapon = 0, selected = 0, compare = 0, action = 3;
+        std::optional<arts::Plan> review;
+        std::chrono::steady_clock::time_point until{};
+        Result result = Result::Idle;
+    } art_page;
+
+    // The same rectangles drive mouse hit testing and drawing. A preview is never a guest edit.
+    void driver_arts(const CodexStore &store, uint32_t owner, Rect box, float s,
+                     const Canvas *canvas, const Event *event, float alpha) {
+        auto &page = art_page;
+        const bool en = ui::hub_english();
+        const auto &db = store.index;
+        const auto &live = store.live_prog;
+        const float x = box.x + 12*s, y = box.y + 40*s, w = box.w - 24*s;
+        auto label = [&](float top, const std::string &text, uint32_t color, float size = 12.f) {
+            if (canvas) ui::sdf::label(*canvas, x, y+top*s, size, color, text, w);
+        };
+        auto button = [&](float top, int i, int n, const std::string &title, bool focus, bool enabled = true) {
+            const float step = (w + 4*s)/n;
+            Rect rect{x+i*step, y+top*s, step-4*s, 22*s};
+            if (canvas) ui::sdf::mini_pill(*canvas, rect, title, focus, alpha, enabled);
+            return enabled && event && hit_click(*event, rect);
+        };
+        auto driver = live.driver_status.find(owner);
+        if (!live.valid || !live.in_game || live.is_torna || driver == live.driver_status.end()) {
+            page = {};
+            label(4, tr("仅本篇已入队御刃者可用", "Requires a joined Driver in the base game"), kDim);
+            return;
+        }
+        const auto &ds = driver->second;
+        std::vector<unsigned> types;
+        auto collect = [&](unsigned wt) {
+            if (!ds.arts.contains(wt) || !db.arts_by_weapon.contains({owner, wt}) ||
+                std::find(types.begin(), types.end(), wt) != types.end()) return;
+            types.push_back(wt);
+        };
+        for (auto id : ds.blades)
+            if (auto b = live.blade_status.find(id); b != live.blade_status.end()) collect(b->second.weapon_type);
+        for (auto &[wt, slots] : ds.arts) collect(wt);
+        if (types.empty()) {
+            page = {};
+            label(4, tr("还没有可管理的武技", "No learned weapon sets"), kDim);
+            return;
+        }
+        auto pos = std::find(types.begin(), types.end(), page.weapon);
+        if (pos == types.end()) {
+            page = {};
+            pos = types.begin();
+            page.weapon = *pos;
+        }
+        const auto wt = page.weapon;
+        const auto &slots = ds.arts.at(wt);
+        const auto wp = ds.wp.at(wt);
+        const auto &group = db.arts_by_weapon.at({owner, wt});
+        auto name = [&](unsigned id) {
+            auto it = db.driver_arts.find(id);
+            return it == db.driver_arts.end() ? std::string("—") : it->second.get(en);
+        };
+        const auto wi = db.wpn_type_names.find(wt);
+        const auto weapon_name = wi != db.wpn_type_names.end() ? wi->second.get(en) : "#" + std::to_string(wt);
+        const int index = int(pos - types.begin());
+        const auto header = std::to_string(index+1) + "/" + std::to_string(types.size()) + "   " + weapon_name;
+        auto arrow = [&](float top, bool next) {
+            Rect r{next ? x+w-28*s : x, y+top*s, 28*s, 22*s};
+            if (canvas) ui::sdf::mini_pill(*canvas, r, next ? "›" : "‹", false, alpha);
+            return event && hit_click(*event, r);
+        };
+        bool prev = arrow(0, false), next = arrow(0, true);
+        if (canvas) ui::sdf::label(*canvas, x+34*s, y+3*s, 13.f, kGold, header, w-68*s);
+        if (prev || next || (event && event->action_y)) {
+            page = {};
+            page.weapon = types[(index + int(types.size()) + (prev ? -1 : 1)) % types.size()];
+            return;
+        }
+        label(26, "WP  " + std::to_string(wp) + tr("    ·    前三项为当前配置", "    ·    First three slots equipped"), kCyan);
+        auto learned = [&](uint32_t id) {
+            return id && id < ds.art_levels.size() && ds.art_levels[id] >= 1 && ds.art_levels[id] <= 5 &&
+                   std::find(group.begin(), group.end(), id) != group.end();
+        };
+        std::vector<uint32_t> ids;
+        for (auto id : slots) {
+            if (!learned(id) || std::find(ids.begin(), ids.end(), id) != ids.end()) {
+                page.review.reset();
+                label(52, tr("配置未解锁或不完整，未开放操作", "Incomplete or locked set"), kDim);
+                return;
+            }
+            ids.push_back(id);
+        }
+        for (auto id : group)
+            if (learned(id) && std::find(ids.begin(), ids.end(), id) == ids.end()) ids.push_back(id);
+        if (ids.size() > 4) { page.review.reset(); return; }
+        auto sel = std::find(ids.begin(), ids.end(), page.selected);
+        if (sel == ids.end()) { page.selected = ids.front(); sel = ids.begin(); page.compare = 0; }
+        auto select = [&](unsigned id) {
+            page.selected = id;
+            page.compare = 0;
+            page.review.reset();
+            page.result = Result::Idle;
+        };
+        if (event && (event->up || event->down || event->mouse_wheel_y)) {
+            const int delta = event->up || event->mouse_wheel_y > 0 ? -1 : 1;
+            select(ids[(int(sel - ids.begin()) + int(ids.size()) + delta) % ids.size()]);
+            return;
+        }
+        for (size_t i = 0; i < ids.size(); ++i) {
+            auto id = ids[i];
+            auto slot = i == 3 ? std::string(tr("候补", "Reserve")) : tr("槽 ", "Slot ") + std::to_string(i+1);
+            if (button(46 + 24*float(i), 0, 1, slot + "   ·   " + name(id) + "    Lv." +
+                       std::to_string(ds.art_levels[id]), page.selected == id)) { select(id); return; }
+        }
+        const auto id = page.selected;
+        const auto &art = db.art_details.at(id);
+        const auto rank = ds.art_levels[id];
+        const unsigned from = page.compare ? page.compare : std::min<unsigned>(rank, 4);
+        const auto &a = art.ranks[from-1], &b = art.ranks[from];
+        const bool back = arrow(144, false), forward = arrow(144, true);
+        if (back || forward) {
+            page.compare = back ? (from == 1 ? 4 : from-1) : (from == 4 ? 1 : from+1);
+            page.review.reset();
+            return;
+        }
+        const auto pair = [](unsigned a, unsigned b) { return std::to_string(a) + "→" + std::to_string(b); };
+        if (canvas) ui::sdf::label(*canvas, x+33*s, y+147*s, 11.5f, kGold,
+            "Lv." + pair(from, from+1) + "   ·   " + art.caption.get(en), w-66*s);
+        label(170, tr("倍率 ", "Power ") + pair(a.power, b.power) + tr("%   充能 ", "%   Recast ") +
+              pair(a.recast, b.recast) + "   WP " + std::to_string(b.cost), kMint, 11.5f);
+        auto effect = [&](float top, unsigned level, const world::DriverArt::Rank &r, uint32_t color) {
+            if (!canvas) return;
+            const auto &text = r.effect.get(en).empty() ? art.caption.get(en) : r.effect.get(en);
+            auto lines = ui::sdf::wrap_two_lines(*canvas, 11.f, "Lv." + std::to_string(level) + "  " +
+                                                  (text.empty() ? "—" : text), w, en);
+            label(top, lines.first, color, 11.f);
+            if (!lines.second.empty()) label(top+13, lines.second, color, 11.f);
+        };
+        effect(188, from, a, kDim);
+        effect(216, from+1, b, kWhite);
+        const auto epoch = xc2::inventory::status_epoch();
+        const auto cost = rank < 5 ? art.ranks[rank].cost : 0u;
+        auto plan = [&](unsigned action) {
+            return arts::Plan{epoch, owner, wt, id, rank, wp, action == 3 ? cost : 0u, slots, action};
+        };
+        const auto now = std::chrono::steady_clock::now();
+        if (page.review && (*page.review != plan(page.action) || now > page.until)) {
+            page.review.reset();
+            page.result = Result::Refused;
+            if (event) return;
+        }
+        const auto state = xc2::inventory::replacement_result();
+        const bool ready = epoch && state != Result::Pending;
+        if (page.result == Result::Pending) page.result = state;
+        auto activate = [&](unsigned action) {
+            const auto request = plan(action);
+            if (!ready || !request.valid() || (action == 3 && from != rank)) return;
+            if (page.review && *page.review == request) {
+                page.result = xc2::inventory::submit_arts(request);
+                page.review.reset();
+                return;
+            }
+            page.result = Result::Idle;
+            page.action = action;
+            page.review = request;
+            page.until = now + std::chrono::seconds(20);
+        };
+        if (event && event->action_x) {
+            page.review.reset();
+            page.action = (page.action + 1) % 4;
+            return;
+        }
+        if (event && event->confirm) { activate(page.action); return; }
+        const bool can_upgrade = rank < 5 && from == rank && ready && plan(3).valid();
+        if (page.review && page.action < 3) {
+            const bool swapping = sel - ids.begin() < 3;
+            label(245, std::string(swapping ? tr("互换  ", "Swap  ") : tr("替换  ", "Replace  ")) +
+                  name(slots[page.action]) + " → " + name(id), kWarn, 11.5f);
+        } else {
+            const std::string info = rank >= 5 ? tr("已满级 · 可回看各级效果", "Max level · Review earlier ranks") :
+                wp > arts::MaxWP ? tr("WP 超过原版上限，已保护", "WP exceeds retail cap · Upgrade blocked") :
+                from != rank ? tr("仅对比 · 切回当前等级可升级", "Compare only · Return to current rank to upgrade") :
+                wp < cost ? tr("WP 不足 · 还需 ", "WP short by ") + std::to_string(cost-wp) :
+                "WP  " + pair(wp, wp-cost) + "  (−" + std::to_string(cost) + ")";
+            label(245, info, can_upgrade ? kMint : kGold, 11.5f);
+        }
+        for (unsigned i = 0; i < 3; ++i) {
+            const bool current = slots[i] == id;
+            const auto title = page.review && page.action == i ? tr("确认", "Confirm") :
+                                current ? tr("当前", "Active") : tr("放入", "Set");
+            if (button(264, i, 3, std::string(title) + " " + std::to_string(i+1),
+                       page.action == i, ready && !current)) { activate(i); return; }
+        }
+        if (button(290, 0, 1, page.review && page.action == 3 ? tr("确认升级 · 自动备份", "Confirm upgrade · Auto backup") :
+                rank == 5 ? tr("已满级", "Max level") : tr("升级至 Lv.", "Upgrade to Lv.") + std::to_string(rank+1),
+                page.action == 3, can_upgrade)) { activate(3); return; }
+        const char *msg = !ready ? tr("等待安全探索状态", "Waiting for safe field state") :
+            page.review ? tr("再次确认应用 · 自动备份 · B 取消", "Confirm again · Auto backup · B Cancel") :
+            tr("Y 换武器 · ↑↓ 选武技 · X 选操作 · A 确认", "Y Weapon · ↑↓ Art · X Action · A Confirm");
+        switch (page.result) {
+        case Result::Applied: msg = tr("已应用并核对配置、等级及 WP", "Verified slots, level and WP"); break;
+        case Result::NoBackup: msg = tr("备份失败，未执行", "Backup failed · No changes"); break;
+        case Result::Refused: msg = tr("状态已变化或操作不可用", "Stale or unavailable"); break;
+        case Result::Mismatch: msg = tr("结果异常，请核对配置与备份", "Unexpected result · Check backup"); break;
+        case Result::Pending: msg = tr("正在应用…", "Applying…"); break;
+        default: break;
+        }
+        label(318, msg, kCyan, 11.f);
+    }
+
     void reset_picker() {
+        art_page = {};
         review.reset();
         replace_index = replace_slot = 0;
         compare_current = false;
@@ -1485,10 +1693,12 @@ struct StandaloneWardrobePanel {
         const bool in_box = e.mouse_in_safe && ui::sdf::rect_contains(e.mouse_x, e.mouse_y, box);
         const bool drawer_mouse = (e.mouse_click || e.mouse_wheel_y != 0) && in_box;
         const bool drawer_key = e.cancel || e.up || e.down || e.left || e.right || e.confirm ||
-                                (status_tab == 2 && e.action_x);
+                                (status_tab == 2 && e.action_x) ||
+                                (status_tab == 1 && session.target.is_driver() && (e.action_x || e.action_y));
         if (!drawer_mouse && !drawer_key) return false;
 
         if (e.cancel) {
+            if (art_page.review) { art_page.review.reset(); return true; }
             if (review) { review.reset(); return true; }
             if (status_tab == 2) { reset_picker(); status_tab = 0; return true; }
             ui::shared_studio_viewport().close_drawers();
@@ -1498,6 +1708,7 @@ struct StandaloneWardrobePanel {
         bool drv = false;
         std::string oname;
         current_gear_owner(store, oid, drv, oname);
+        if (drv && status_tab == 1) s = std::min(s, box.h / 378.f);
         if (oid != status_last_owner || drv != status_last_driver) {
             reset_picker();
             status_last_owner = oid;
@@ -1534,6 +1745,10 @@ struct StandaloneWardrobePanel {
             return true;
         }
 
+        if (status_tab == 1 && drv) {
+            driver_arts(store, oid, box, s, nullptr, &e, 1.f);
+            return true;
+        }
         const auto partners = collect_status_partners(store, oid, drv, en);
         float y = box.y + 40.f * s;
         if (!partners.empty() && (status_tab != 2 || box.h >= 360*s)) {
@@ -1635,7 +1850,9 @@ struct StandaloneWardrobePanel {
 
     void draw_status_drawer(const CodexStore &store, const Canvas &parent, Rect box, float s, float alpha) {
         Canvas c = parent;
-        c.scale = s = status_scale(box, s);
+        s = status_scale(box, s);
+        if (status_tab == 1 && session.target.is_driver()) s = std::min(s, box.h / 378.f);
+        c.scale = s;
         ui::sdf::flat_panel(c, box, alpha);
         const bool en = ui::hub_english();
         const float pad = 12.f * s;
@@ -1652,9 +1869,13 @@ struct StandaloneWardrobePanel {
         const Rect tab2{tab1.x + tab1.w + 4*s, tab1.y, tab1.w, tab1.h};
         ui::sdf::mini_pill(c, tab2, drv ? tr("换收纳包", "Pouch") : tr("换晶片", "Chip"), status_tab == 2, alpha);
         ui::sdf::mini_pill(c, tab0, tr("状态概览", "Overview"), status_tab == 0, alpha);
-        ui::sdf::mini_pill(c, tab1, tr("牵绊圆环", "Affinity"), status_tab == 1, alpha);
+        ui::sdf::mini_pill(c, tab1, drv ? tr("武技管理", "Arts") : tr("牵绊圆环", "Affinity"), status_tab == 1, alpha);
         ui::sdf::mini_pill(c, close_b, "×", false, alpha);
 
+        if (status_tab == 1 && drv) {
+            driver_arts(store, oid, box, s, &c, nullptr, alpha);
+            return;
+        }
         const auto partners = collect_status_partners(store, oid, drv, en);
         float y = box.y + 40.f * s;
         if (!partners.empty() && (status_tab != 2 || box.h >= 360*s)) {
@@ -1790,6 +2011,8 @@ struct StandaloneWardrobePanel {
                             if (mit == store.index.driver_arts.end() || mit->second.cn.empty()) continue;
                             if (!arts_str.empty()) arts_str += " · ";
                             arts_str += mit->second.get(en);
+                            if (aid < ds.art_levels.size() && ds.art_levels[aid])
+                                arts_str += " Lv." + std::to_string(ds.art_levels[aid]);
                         }
                         if (arts_str.empty()) continue;
                         any_arts = true;
@@ -1797,6 +2020,7 @@ struct StandaloneWardrobePanel {
                         if (auto wnit = store.index.wpn_type_names.find(wt); wnit != store.index.wpn_type_names.end()) {
                             wt_nm += " (" + wnit->second.get(en) + ")";
                         }
+                        if (auto wp = ds.wp.find(wt); wp != ds.wp.end()) wt_nm += "  ·  WP " + std::to_string(wp->second);
                         lines.push_back({"  " + wt_nm, kCyan, 12.f});
                         lines.push_back({"    " + arts_str, kWhite, 12.f});
                     }
@@ -2928,8 +3152,10 @@ struct StandaloneWardrobePanel {
         auto &vp = ui::shared_studio_viewport();
         if (!active) return;
 
-        xc2::inventory::status_active(status_open() && status_tab == 2);
-        if (!status_open() || status_tab != 2) {
+        const bool editing_status = status_open() &&
+            (status_tab == 2 || (status_tab == 1 && session.target.is_driver()));
+        xc2::inventory::status_active(editing_status);
+        if (!editing_status) {
             reset_picker();
             choice_key.reset();
         }

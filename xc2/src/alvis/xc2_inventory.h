@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #pragma once
 #include <cstdint>
+#include "xc2_driver_arts.h"
 #include <filesystem>
 #include <functional>
 #include "nxrt/abi.h"
@@ -24,6 +25,7 @@ enum class ReplaceResult { Idle, Pending, Refused, NoBackup, Applied, Mismatch }
 void status_active(bool open);
 uint64_t status_epoch();
 ReplaceResult submit_replacement(const Replacement &plan);
+ReplaceResult submit_arts(const arts::Plan &plan);
 ReplaceResult replacement_result();
 
 // Fitting Room full-height Gear & Loadouts drawer hooks (reuses Alvis catalog, snapshots & native equip).

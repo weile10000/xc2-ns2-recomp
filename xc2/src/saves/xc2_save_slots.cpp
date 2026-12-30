@@ -323,7 +323,9 @@ bool capture_codex_progress_guest(uint64_t mb, bool cur_ira, xc2::codex::LivePro
     if (!nxrt::mem::is_mapped(base_sd, 0x10B000u)) return false;
 
     // The complete base range was checked above. No Guest pointer escapes this tick.
-    if (!xc2::codex::parse_base_progress(reinterpret_cast<const uint8_t*>(base_sd), 0x10B000u,
+    const size_t progress_size = !cur_ira && nxrt::mem::is_mapped(base_sd, xc2::arts::Extent)
+                               ? xc2::arts::Extent : 0x10B000u;
+    if (!xc2::codex::parse_base_progress(reinterpret_cast<const uint8_t*>(base_sd), progress_size,
                                          out, xc2::codex::ProgressSource::Live, cur_ira)) return false;
     constexpr size_t discovery = 0xfbbc4u + 4u * (0xc7d9u / 32u);
     static_assert(discovery + sizeof(out.landmark_flags) <= 0x10B000u);

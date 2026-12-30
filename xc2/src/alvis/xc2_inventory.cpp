@@ -18,8 +18,10 @@
 #include <future>
 #include <mutex>
 #include <optional>
+#include <type_traits>
 #include <unordered_map>
 #include <utility>
+#include <variant>
 
 namespace xc2::inventory {
 namespace {
@@ -508,6 +510,65 @@ struct Native {
         }
         return applied && count(p.item) == p.count - 1 ? ReplaceResult::Applied : ReplaceResult::Mismatch;
     }
+    ReplaceResult replace(const arts::Plan &p) const {
+        constexpr auto no = ReplaceResult::Refused;
+        if (!p.valid()) return no;
+        for (auto fn : {0x296480, 0x52e6e0, 0x290db0, 0x296600, 0x296720, 0x296af0, 0x2965c0, 0x33d5e0})
+            if (!nxrt::fn_lookup(mb + fn)) return no;
+        const auto offset = arts::table(p.owner, p.weapon_type);
+        const auto lv = arts::level(p.owner, p.art);
+        if ((offset >= arts::Extra || lv >= arts::Extra) &&
+            !nxrt::mem::is_mapped(uint64_t(base), arts::Extent)) return no;
+        uint32_t identity{};
+        std::memcpy(&identity, base + codex::kBaseOffDrivers + (p.owner - 1)*codex::kDriverStride + 12, 4);
+        if (!(identity & 0xffff) || identity >> 16 != p.owner) return no;
+        const auto saved = *ctx;
+        const auto sp = (saved.x[31] & ~0xfull) - 32;
+        if (!nxrt::mem::is_mapped(sp, 32)) return no;
+        auto invoke = [&](uint32_t fn, uint64_t x0, uint64_t x1, uint64_t x2, uint64_t x3 = 0) {
+            ctx->x[31] = sp;
+            ctx->x[0] = x0;
+            ctx->x[1] = x1;
+            ctx->x[2] = x2;
+            ctx->x[3] = x3;
+            ctx->x[4] = 0;
+            nxrt::dispatch_call(ctx, mb + fn);
+            auto result = ctx->x[0];
+            *ctx = saved;
+            return result;
+        };
+        auto slots = [&] {
+            arts::Slots ids{};
+            std::memcpy(ids.data(), base + offset, sizeof ids);
+            return ids;
+        };
+        auto wp = [&] { return uint32_t(invoke(0x296720, p.owner, p.weapon_type, 0)); };
+        auto rank = [&] { return call(0x290db0, p.owner, p.art); };
+        if (invoke(0x296480, p.owner, p.weapon_type, 0) != uint64_t(base) + offset ||
+            slots() != p.before || wp() != p.wp || base[lv] != p.rank || rank() != p.rank) return no;
+
+        // Retail menu roster: three current slots and at most one learned reserve.
+        // Rebuild it in guest stack storage so stale or foreign art IDs cannot enter either mutator.
+        auto *scratch = reinterpret_cast<void *>(sp);
+        std::array<uint32_t, 4> ids{};
+        std::memcpy(scratch, ids.data(), sizeof ids);
+        const auto count = invoke(0x52e6e0, sp, p.owner, p.weapon_type);
+        std::memcpy(ids.data(), scratch, sizeof ids);
+        if (count < 3 || count > 4 || !std::equal(p.before.begin(), p.before.end(), ids.begin()) ||
+            std::find(ids.begin(), ids.begin() + count, p.art) == ids.begin() + count) return no;
+        const auto after = p.after();
+        if (p.upgrade()) {
+            if (call(0x296af0, p.art) <= p.rank || call(0x296600, p.owner, p.art) != p.cost) return no;
+            // The retail action loops up to its target level. Never forward an arbitrary target.
+            invoke(0x33d5e0, p.owner, p.art, p.rank + 1);
+        } else {
+            std::memcpy(scratch, after.data(), sizeof after);
+            invoke(0x2965c0, p.owner, p.weapon_type, sp);
+        }
+        const auto expected = p.rank + unsigned(p.upgrade());
+        return slots() == after && base[lv] == expected && rank() == expected && wp() == p.wp - p.cost
+             ? ReplaceResult::Applied : ReplaceResult::Mismatch;
+    }
     uint32_t cap(uint32_t id) const {
         auto v = call(0x35ec20, id);
         return v > 0 && v <= 1023 ? v : 0;
@@ -676,7 +737,7 @@ enum class Gate { Waiting, Unsupported, NoField, Busy, Conflict, Ready };
 struct Bridge {
     std::mutex mu;
     std::atomic<bool> open{false}, gear_open{false}, typing{false}, status_open{false};
-    std::optional<Replacement> replacement;
+    std::optional<std::variant<Replacement, arts::Plan>> replacement;
     ReplaceResult replace_result{};
     Clock::time_point replace_until{};
     std::shared_ptr<const Holdings> stock;
@@ -729,11 +790,18 @@ void update(const Native &native, uint64_t visit, bool safe, bool supported, boo
     if (b.replacement) {
         const auto p = *b.replacement;
         b.replacement.reset();
-        const bool valid = b.status_open && b.gate == Gate::Ready && p.epoch == b.epoch &&
-                           now <= b.replace_until && !b.request && !b.sell_request && !b.loadout_request;
-        b.replace_result = valid ? native.replace(p) : ReplaceResult::Refused;
-        NXLOG_I("alvis", "status replacement owner=%u item=%u slot=%u result=%d",
-                p.owner, p.item, p.slot, int(b.replace_result));
+        std::visit([&](const auto &plan) {
+            const bool valid = b.status_open && b.gate == Gate::Ready && plan.epoch == b.epoch &&
+                               now <= b.replace_until && !b.request && !b.sell_request && !b.loadout_request;
+            b.replace_result = valid ? native.replace(plan) : ReplaceResult::Refused;
+            if constexpr (std::is_same_v<std::decay_t<decltype(plan)>, arts::Plan>) {
+                NXLOG_I("alvis", "arts owner=%u type=%u art=%u target=%u rank=%u cost=%u result=%d",
+                        plan.owner, plan.weapon_type, plan.art, plan.target, plan.rank, plan.cost, int(b.replace_result));
+            } else {
+                NXLOG_I("alvis", "status replacement owner=%u item=%u slot=%u result=%d",
+                        plan.owner, plan.item, plan.slot, int(b.replace_result));
+            }
+        }, p);
     }
     if (!b.open && !b.gear_open) return;
     auto snap = live ? inspect(native.base) : Snapshot{};
@@ -2892,7 +2960,7 @@ ReplaceResult replacement_result() {
     std::lock_guard lock(bridge.mu);
     return bridge.replace_result;
 }
-ReplaceResult submit_replacement(const Replacement &p) {
+template <typename T> static ReplaceResult submit_status(const T &p) {
     std::lock_guard lock(browser_mutex);
     if (!p.epoch || status_epoch() != p.epoch || replacement_result() == ReplaceResult::Pending)
         return ReplaceResult::Refused;
@@ -2904,6 +2972,10 @@ ReplaceResult submit_replacement(const Replacement &p) {
     bridge.replacement = p;
     bridge.replace_until = Clock::now() + std::chrono::seconds(2);
     return bridge.replace_result = ReplaceResult::Pending;
+}
+ReplaceResult submit_replacement(const Replacement &p) { return submit_status(p); }
+ReplaceResult submit_arts(const arts::Plan &p) {
+    return p.valid() ? submit_status(p) : ReplaceResult::Refused;
 }
 void open_gear_drawer() {
     std::lock_guard lock(browser_mutex);

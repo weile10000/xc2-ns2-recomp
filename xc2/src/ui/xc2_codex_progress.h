@@ -36,6 +36,7 @@
 #undef max
 
 #include "xc2_world_codex.h"
+#include "../xc2_driver_arts.h"
 
 namespace xc2::codex {
 
@@ -166,7 +167,9 @@ struct DriverPouchSlot {
 struct DriverLiveStatus {
     std::array<uint16_t, 3> blades{};                // +0x12 engaged blade IDs
     std::array<DriverPouchSlot, 3> pouch{};          // +0x570..+0x587 (stride 8: f32 sec, u16 id, u8 unlocked, padding)
-    std::map<uint8_t, std::array<uint16_t, 3>> arts; // +0xc0 + (wt-1)*0x14 (3x u32 -> u16 BTL_Arts_Dr ID)
+    std::map<uint8_t, xc2::arts::Slots> arts;
+    std::map<uint8_t, uint32_t> wp;
+    std::array<uint8_t, 771> art_levels{};
     bool operator==(const DriverLiveStatus&) const = default;
 };
 
@@ -527,18 +530,21 @@ inline bool parse_base_progress(const uint8_t* base, size_t base_sz, LiveProgres
                         ds.pouch[s].remaining_sec = (std::isfinite(rem) && rem > 0.f && rem < 100000.f) ? rem : 0.f;
                     }
                 }
-                // Base GfDataDriver weapon-arts table covers WpnType 1..26 (+0xc0..+0x2c7, stride 0x14);
-                // +0x2d4 is NG+ accessory slot 3 and +0x2e0+ holds art-level bytes (0x0505 = 1285).
-                for (uint8_t wt = 1u; wt <= 26u; ++wt) {
-                    const size_t aoff = off + 0xc0u + static_cast<size_t>(wt - 1u) * 0x14u;
-                    if (aoff + 12u > off + 0x2d0u) break;
-                    uint32_t a0 = 0, a1 = 0, a2 = 0;
-                    std::memcpy(&a0, base + aoff, 4);
-                    std::memcpy(&a1, base + aoff + 4u, 4);
-                    std::memcpy(&a2, base + aoff + 8u, 4);
-                    if ((a0 > 0u && a0 < 1000u) || (a1 > 0u && a1 < 1000u) || (a2 > 0u && a2 < 1000u)) {
-                        ds.arts[wt] = {static_cast<uint16_t>(a0), static_cast<uint16_t>(a1), static_cast<uint16_t>(a2)};
+                if (did == d + 1) {
+                    for (uint8_t wt = 1; wt <= 37; ++wt) {
+                        const auto pos = arts::table(did, wt);
+                        if (!pos || pos + 20 > base_sz) continue;
+                        arts::Slots slots{};
+                        std::memcpy(slots.data(), base + pos, sizeof slots);
+                        if (slots == arts::Slots{} || std::any_of(slots.begin(), slots.end(),
+                                [](auto id) { return id > 770; })) continue;
+                        ds.arts[wt] = slots;
+                        std::memcpy(&ds.wp[wt], base + pos + 12, 4);
                     }
+                    std::memcpy(ds.art_levels.data() + 1, base + arts::level(did, 1), 639);
+                    const auto extra = arts::level(did, 640);
+                    if (extra + 131 <= base_sz)
+                        std::memcpy(ds.art_levels.data() + 640, base + extra, 131);
                 }
                 out.driver_status[did] = std::move(ds);
             }
