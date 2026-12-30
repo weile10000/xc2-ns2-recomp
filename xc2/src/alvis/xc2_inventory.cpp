@@ -324,6 +324,7 @@ struct Snapshot {
     Holdings stock;
     std::map<uint32_t, size_t> positions;
     std::vector<alvis::loadout::EquippedSlot> equipped_slots;
+    Selection party_owners;
 };
 Snapshot inspect(const uint8_t *bytes) {
     Snapshot out;
@@ -397,6 +398,19 @@ Snapshot inspect(const uint8_t *bytes) {
                 s.owners.push_back(it->second);
         }
         out.positions[id] = off;
+    }
+    // Record active party Drivers and their engaged Blades so loadout displays can prioritize active party.
+    for (unsigned s = 0; s < 3; ++s) {
+        const uint16_t did = get16(codex::kBaseOffPartyVanguard + s * codex::kPartySlotStride);
+        if (did && did <= 16) {
+            out.party_owners.insert(did);
+            const size_t boff = codex::kBaseOffDrivers + size_t(did - 1u) * codex::kDriverStride + codex::kDriverOffBlades;
+            for (unsigned b = 0; b < 3; ++b) {
+                const uint16_t bid = get16(boff + b * 2u);
+                if (bid)
+                    out.party_owners.insert(bid);
+            }
+        }
     }
     return out;
 }
@@ -543,9 +557,10 @@ enum class Message {
 enum class Gate { Waiting, Unsupported, NoField, Busy, Conflict, Ready };
 struct Bridge {
     std::mutex mu;
-    std::atomic<bool> open{false}, typing{false};
+    std::atomic<bool> open{false}, gear_open{false}, typing{false};
     std::shared_ptr<const Holdings> stock;
     std::shared_ptr<const std::vector<alvis::loadout::EquippedSlot>> equipped_slots;
+    std::shared_ptr<const Selection> party_owners;
     uint64_t epoch = 0, lastVisit = 0, lastBase = 0;
     Gate gate = Gate::Waiting;
     Selection interest;
@@ -564,7 +579,7 @@ struct Bridge {
 void update(const Native &native, uint64_t visit, bool safe, bool supported, bool logos_enabled) {
     auto &b = bridge;
     std::unique_lock lock(b.mu, std::try_to_lock);
-    if (!lock || !b.open)
+    if (!lock || (!b.open && !b.gear_open))
         return;
     auto now = Clock::now();
     if (!b.request && !b.loadout_request && now < b.next && visit == b.lastVisit &&
@@ -655,6 +670,8 @@ void update(const Native &native, uint64_t visit, bool safe, bool supported, boo
         b.stock = std::make_shared<Holdings>(std::move(snap.stock));
     if (!b.equipped_slots || *b.equipped_slots != snap.equipped_slots)
         b.equipped_slots = std::make_shared<std::vector<alvis::loadout::EquippedSlot>>(std::move(snap.equipped_slots));
+    if (!b.party_owners || *b.party_owners != snap.party_owners)
+        b.party_owners = std::make_shared<Selection>(std::move(snap.party_owners));
 }
 
 std::string paste() {
@@ -696,6 +713,7 @@ struct Browser {
     std::shared_ptr<const Holdings> stock = std::make_shared<Holdings>();
     std::shared_ptr<const std::vector<alvis::loadout::EquippedSlot>> equipped_slots =
         std::make_shared<std::vector<alvis::loadout::EquippedSlot>>();
+    std::shared_ptr<const Selection> party_owners = std::make_shared<Selection>();
     std::vector<alvis::loadout::Preset> presets;
     int preset_idx = 0, diff_page = 0;
     alvis::loadout::ApplyPlan apply_plan;
@@ -715,8 +733,21 @@ struct Browser {
     bool over = false, fill = false, reverting = false;
     int step = 0;
     std::function<bool()> backup;
+    std::function<std::filesystem::path()> preferences;
     std::function<bool()> logos_enabled = [] { return false; };
     bool edits_allowed() const { return logos_enabled && logos_enabled(); }
+    // Fitting Room Gear & Loadouts drawer UI state (shares catalog, stock, equipped_slots, presets & native apply).
+    int drawer_tab = 0;         // 0 = Current Character Gear, 1 = Team Loadouts
+    int drawer_pick_slot = -1;  // >= 0 when picking an item for slot_index
+    int drawer_pick_scroll = 0;
+    int drawer_diff_scroll = 0;
+    Sort drawer_pick_sort = Sort::EffectDesc;
+    bool drawer_spare_only = false;
+    bool drawer_confirm_apply = false;
+    bool drawer_confirm_undo = false;
+    Clock::time_point drawer_confirm_deadline{};
+    uint32_t drawer_last_owner = 0;
+    bool drawer_last_is_driver = false;
     uint32_t id() const { return index >= 0 && index < int(rows.size()) ? rows[index] : 0; }
     uint32_t cap(uint32_t key) const {
         auto i = limits.find(key);
@@ -778,7 +809,7 @@ struct Browser {
             msg = Message::SnapFull;
             return;
         }
-        const std::string name = "Loadout #" + std::to_string(presets.size() + 1);
+        const std::string name = std::string(tr("配装方案 #", "Loadout #")) + std::to_string(presets.size() + 1);
         presets.push_back({name, alvis::Title::XC2, *equipped_slots});
         preset_idx = int(presets.size()) - 1;
         diff_page = 0;
@@ -842,7 +873,7 @@ struct Browser {
         bridge.input.clear();
     }
     void tick() {
-        if (!bridge.open)
+        if (!bridge.open && !bridge.gear_open)
             return;
         bool dirty = q.english != ui::hub_english();
         if (job.valid() && job.wait_for(std::chrono::seconds(0)) == std::future_status::ready) {
@@ -865,6 +896,8 @@ struct Browser {
             }
             if (bridge.equipped_slots && equipped_slots != bridge.equipped_slots)
                 equipped_slots = bridge.equipped_slots;
+            if (bridge.party_owners && party_owners != bridge.party_owners)
+                party_owners = bridge.party_owners;
             if (epoch != bridge.epoch) {
                 epoch = bridge.epoch;
                 undo = {};
@@ -1699,13 +1732,596 @@ struct Browser {
         else
             info(.915f, tr("备份仅包含已存盘进度", "Backup covers saved progress only"), kDim, 14);
     }
+
+    // ---- Fitting Room Full-Height Gear & Loadouts Drawer ----
+    void ensure_drawer_loaded() {
+        if (file.empty() && preferences)
+            file = preferences();
+        if (!job.valid() && db.items.empty()) {
+            failed = false;
+            job = std::async(std::launch::async, load);
+        }
+        load_presets();
+        drawer_pick_slot = -1;
+        drawer_pick_scroll = 0;
+        drawer_diff_scroll = 0;
+        drawer_confirm_apply = false;
+        drawer_confirm_undo = false;
+        msg = {};
+        std::lock_guard lock(bridge.mu);
+        bridge.next = {};
+        bridge.gear_open = true;
+    }
+    std::vector<uint32_t> drawer_pick_items(bool is_driver) const {
+        Query pq{};
+        pq.category = is_driver ? 2u : 3u;
+        pq.filter = drawer_spare_only ? Filter::Spare : Filter::Owned;
+        pq.sort = drawer_pick_sort;
+        pq.english = ui::hub_english();
+        return search(db.items, *stock, pq, stars, {}, db.owner_names);
+    }
+    std::vector<alvis::loadout::EquippedSlot> slots_for_owner(uint32_t owner_id, bool is_driver) const {
+        std::vector<alvis::loadout::EquippedSlot> out;
+        if (!equipped_slots || !owner_id)
+            return out;
+        const auto want = is_driver ? alvis::loadout::SlotKind::Accessory : alvis::loadout::SlotKind::AuxCore;
+        for (const auto &es : *equipped_slots)
+            if (es.owner_id == owner_id && es.kind == want)
+                out.push_back(es);
+        std::sort(out.begin(), out.end(), [](const auto &a, const auto &b) { return a.slot_index < b.slot_index; });
+        return out;
+    }
+    bool submit_single_slot_swap(uint32_t owner_id, bool is_driver, uint8_t slot_idx, uint32_t target_item_id) {
+        if (gate != Gate::Ready || !equipped_slots || !stock || !backup) {
+            msg = Message::Refused;
+            return false;
+        }
+        alvis::loadout::Preset one{"Single", alvis::Title::XC2, *equipped_slots};
+        const auto want = is_driver ? alvis::loadout::SlotKind::Accessory : alvis::loadout::SlotKind::AuxCore;
+        bool found = false;
+        for (auto &es : one.slots) {
+            if (es.owner_id == owner_id && es.kind == want && es.slot_index == slot_idx) {
+                es.item_id = target_item_id;
+                es.serial = 0u;
+                found = true;
+                break;
+            }
+        }
+        if (!found)
+            one.slots.push_back({owner_id, want, slot_idx, target_item_id, 0u});
+        auto p = alvis::loadout::build_apply_plan(alvis::Title::XC2, epoch, one, *equipped_slots, *stock);
+        if (!p.valid(alvis::Title::XC2, epoch)) {
+            msg = Message::Refused;
+            return false;
+        }
+        if (!backup()) {
+            msg = Message::NoBackup;
+            return false;
+        }
+        std::lock_guard lock(bridge.mu);
+        if (bridge.gate != Gate::Ready || !p.valid(alvis::Title::XC2, bridge.epoch)) {
+            msg = Message::Stale;
+            return false;
+        }
+        pending_undo_loadout = alvis::loadout::Preset{"Undo", alvis::Title::XC2, *equipped_slots};
+        bridge.loadout_request = std::move(p);
+        bridge.loadout_undo = false;
+        bridge.expires = Clock::now() + std::chrono::seconds(2);
+        return true;
+    }
+    bool submit_drawer_preset(bool restore) {
+        if (gate != Gate::Ready || !equipped_slots || !stock || !backup) {
+            msg = Message::Refused;
+            return false;
+        }
+        const alvis::loadout::Preset *tgt = nullptr;
+        if (restore) {
+            if (!undo_loadout) {
+                msg = Message::NoUndo;
+                return false;
+            }
+            tgt = &*undo_loadout;
+        } else {
+            if (presets.empty() || preset_idx < 0 || preset_idx >= int(presets.size())) {
+                msg = Message::Refused;
+                return false;
+            }
+            tgt = &presets[preset_idx];
+        }
+        auto p = alvis::loadout::build_apply_plan(alvis::Title::XC2, epoch, *tgt, *equipped_slots, *stock);
+        if (!p.valid(alvis::Title::XC2, epoch)) {
+            msg = Message::Refused;
+            return false;
+        }
+        if (!backup()) {
+            msg = Message::NoBackup;
+            return false;
+        }
+        std::lock_guard lock(bridge.mu);
+        if (bridge.gate != Gate::Ready || !p.valid(alvis::Title::XC2, bridge.epoch)) {
+            msg = Message::Stale;
+            return false;
+        }
+        if (!restore)
+            pending_undo_loadout = alvis::loadout::Preset{"Undo", alvis::Title::XC2, *equipped_slots};
+        else
+            pending_undo_loadout.reset();
+        bridge.loadout_request = std::move(p);
+        bridge.loadout_undo = restore;
+        bridge.expires = Clock::now() + std::chrono::seconds(2);
+        return true;
+    }
+    struct RosterLine {
+        std::string text;
+        bool in_party = false;
+    };
+    std::vector<RosterLine> preset_roster_lines(const alvis::loadout::Preset &pr, bool en) const {
+        auto owner_label = [&](uint32_t oid) {
+            return db.owners.contains(oid) ? db.owners.at(oid).get(en) : "#" + std::to_string(oid);
+        };
+        auto item_name = [&](uint32_t iid) {
+            return db.items.contains(iid) ? db.items.at(iid).name.get(en) : "#" + std::to_string(iid);
+        };
+        // Active party Drivers -> Active party Blades -> Reserve Drivers -> Reserve Blades.
+        std::map<std::tuple<int, int, uint32_t>, std::vector<std::string>> grouped;
+        for (const auto &es : pr.slots) {
+            if (!es.item_id)
+                continue;
+            const bool in_p = party_owners && party_owners->contains(es.owner_id);
+            const int party_rank = in_p ? 0 : 1;
+            const int kind_rank = es.kind == alvis::loadout::SlotKind::Accessory ? 0 : 1;
+            grouped[{party_rank, kind_rank, es.owner_id}].push_back(item_name(es.item_id));
+        }
+        std::vector<RosterLine> lines;
+        for (const auto &[key, names] : grouped) {
+            const bool in_p = std::get<0>(key) == 0;
+            std::string line = (in_p ? "★ " : std::string(tr("替补 · ", "Bench · "))) +
+                               owner_label(std::get<2>(key)) + ": ";
+            for (size_t i = 0; i < names.size(); ++i)
+                line += (i ? " / " : "") + names[i];
+            lines.push_back({std::move(line), in_p});
+        }
+        return lines;
+    }
+    bool input_drawer(const ui::HubInputEvent &e, Rect box, float s, uint32_t owner_id, bool is_driver) {
+        if (owner_id != drawer_last_owner || is_driver != drawer_last_is_driver) {
+            drawer_last_owner = owner_id;
+            drawer_last_is_driver = is_driver;
+            drawer_pick_slot = -1;
+            drawer_pick_scroll = 0;
+        }
+        if ((drawer_confirm_apply || drawer_confirm_undo) && Clock::now() > drawer_confirm_deadline)
+            drawer_confirm_apply = drawer_confirm_undo = false;
+        auto hit = [&](Rect b) {
+            return e.mouse_click && e.mouse_in_safe && e.mouse_x >= b.x && e.mouse_x < b.x + b.w &&
+                   e.mouse_y >= b.y && e.mouse_y < b.y + b.h;
+        };
+        const float pad = 10.f * s;
+        const float iw = box.w - 2.f * pad;
+        const Rect close_btn{box.x + box.w - 28.f * s, box.y + 4.f * s, 24.f * s, 22.f * s};
+        const float tab_w = (iw - 34.f * s) * 0.5f;
+        const Rect tab0{box.x + pad, box.y + 6.f * s, tab_w, 24.f * s};
+        const Rect tab1{tab0.x + tab_w + 4.f * s, box.y + 6.f * s, tab_w, 24.f * s};
+        if (e.cancel) {
+            if (drawer_pick_slot >= 0) {
+                drawer_pick_slot = -1;
+                return true;
+            }
+            if (drawer_confirm_apply || drawer_confirm_undo) {
+                drawer_confirm_apply = drawer_confirm_undo = false;
+                return true;
+            }
+            return false;
+        }
+        if (hit(close_btn))
+            return false;
+        if (hit(tab0)) {
+            drawer_tab = 0;
+            drawer_pick_slot = -1;
+            drawer_confirm_apply = drawer_confirm_undo = false;
+            return true;
+        }
+        if (hit(tab1)) {
+            drawer_tab = 1;
+            drawer_pick_slot = -1;
+            drawer_confirm_apply = drawer_confirm_undo = false;
+            return true;
+        }
+        if (drawer_tab == 0) {
+            const auto oslots = slots_for_owner(owner_id, is_driver);
+            if (drawer_pick_slot >= 0) {
+                const float top = box.y + 38.f * s;
+                const Rect back_btn{box.x + pad, top, 78.f * s, 24.f * s};
+                const Rect spare_btn{back_btn.x + back_btn.w + 4.f * s, top, 82.f * s, 24.f * s};
+                const Rect sort_btn{spare_btn.x + spare_btn.w + 4.f * s, top,
+                                    (std::max)(60.f * s, box.x + box.w - pad - (spare_btn.x + spare_btn.w + 4.f * s)),
+                                    24.f * s};
+                if (hit(back_btn)) {
+                    drawer_pick_slot = -1;
+                    return true;
+                }
+                if (hit(spare_btn)) {
+                    drawer_spare_only = !drawer_spare_only;
+                    drawer_pick_scroll = 0;
+                    return true;
+                }
+                if (hit(sort_btn)) {
+                    drawer_pick_sort = drawer_pick_sort == Sort::EffectDesc ? Sort::EffectAsc
+                                       : drawer_pick_sort == Sort::EffectAsc ? Sort::Name
+                                       : drawer_pick_sort == Sort::Name      ? Sort::Rarity
+                                                                             : Sort::EffectDesc;
+                    drawer_pick_scroll = 0;
+                    return true;
+                }
+                const auto items = drawer_pick_items(is_driver);
+                const float list_top = top + 30.f * s;
+                const float list_h = (std::max)(100.f * s, box.y + box.h - list_top - 28.f * s);
+                const float row_h = 34.f * s;
+                const int vis = (std::max)(1, int(list_h / row_h));
+                const int max_scr = (std::max)(0, int(items.size()) - vis);
+                if (e.mouse_wheel_y < 0 || e.down)
+                    drawer_pick_scroll = (std::min)(max_scr, drawer_pick_scroll + (e.down ? 1 : 3));
+                else if (e.mouse_wheel_y > 0 || e.up)
+                    drawer_pick_scroll = (std::max)(0, drawer_pick_scroll - (e.up ? 1 : 3));
+                drawer_pick_scroll = std::clamp(drawer_pick_scroll, 0, max_scr);
+                for (int i = 0; i < vis && drawer_pick_scroll + i < int(items.size()); ++i) {
+                    const Rect r{box.x + pad, list_top + i * row_h, iw - 8.f * s, row_h - 3.f * s};
+                    if (hit(r)) {
+                        submit_single_slot_swap(owner_id, is_driver, uint8_t(drawer_pick_slot),
+                                                items[drawer_pick_scroll + i]);
+                        drawer_pick_slot = -1;
+                        return true;
+                    }
+                }
+                return true;
+            }
+            const float cards_top = box.y + 62.f * s;
+            const float card_h = 74.f * s;
+            for (size_t i = 0; i < oslots.size(); ++i) {
+                const Rect card{box.x + pad, cards_top + float(i) * (card_h + 8.f * s), iw, card_h};
+                const Rect unq{card.x + card.w - 64.f * s, card.y + 8.f * s, 56.f * s, 24.f * s};
+                if (oslots[i].item_id && hit(unq)) {
+                    submit_single_slot_swap(owner_id, is_driver, oslots[i].slot_index, 0u);
+                    return true;
+                }
+                if (hit(card)) {
+                    drawer_pick_slot = oslots[i].slot_index;
+                    drawer_pick_scroll = 0;
+                    return true;
+                }
+            }
+            return true;
+        }
+        // Sub-tab 1: Team Loadouts full-height scrollable diff
+        const float top = box.y + 38.f * s;
+        const Rect prev_btn{box.x + pad, top, 54.f * s, 24.f * s};
+        const Rect next_btn{box.x + box.w - pad - 54.f * s, top, 54.f * s, 24.f * s};
+        if ((hit(prev_btn) || e.left) && !presets.empty()) {
+            preset_idx = preset_idx ? preset_idx - 1 : int(presets.size()) - 1;
+            drawer_diff_scroll = 0;
+            drawer_confirm_apply = drawer_confirm_undo = false;
+            return true;
+        }
+        if ((hit(next_btn) || e.right) && !presets.empty()) {
+            preset_idx = (preset_idx + 1) % int(presets.size());
+            drawer_diff_scroll = 0;
+            drawer_confirm_apply = drawer_confirm_undo = false;
+            return true;
+        }
+        const float foot_h = 84.f * s;
+        const float list_top = top + 52.f * s;
+        const float list_h = (std::max)(80.f * s, box.y + box.h - list_top - foot_h);
+        const float row_h = 22.f * s;
+        const int vis = (std::max)(1, int(list_h / row_h));
+        if (!presets.empty() || drawer_confirm_undo) {
+            int total_rows = 0;
+            if (drawer_confirm_undo && undo_loadout) {
+                total_rows = int(alvis::loadout::diff_preset(*undo_loadout, *equipped_slots, *stock).changes.size());
+            } else if (drawer_confirm_apply && !presets.empty()) {
+                total_rows = int(alvis::loadout::diff_preset(presets[preset_idx], *equipped_slots, *stock).changes.size());
+            } else if (!presets.empty()) {
+                total_rows = int(preset_roster_lines(presets[preset_idx], ui::hub_english()).size());
+            }
+            const int max_scr = (std::max)(0, total_rows - vis);
+            if (e.mouse_wheel_y < 0 || e.down)
+                drawer_diff_scroll = (std::min)(max_scr, drawer_diff_scroll + (e.down ? 1 : 3));
+            else if (e.mouse_wheel_y > 0 || e.up)
+                drawer_diff_scroll = (std::max)(0, drawer_diff_scroll - (e.up ? 1 : 3));
+            drawer_diff_scroll = std::clamp(drawer_diff_scroll, 0, max_scr);
+        }
+        const float b1y = list_top + list_h + 6.f * s;
+        const float bh = 26.f * s;
+        const float half = (iw - 6.f * s) * 0.5f;
+        const float third = (iw - 10.f * s) / 3.f;
+        const Rect apply_btn{box.x + pad, b1y, half, bh};
+        const Rect undo_btn{box.x + pad + half + 6.f * s, b1y, half, bh};
+        const float b2y = b1y + bh + 5.f * s;
+        const Rect save_btn{box.x + pad, b2y, third, bh};
+        const Rect over_btn{save_btn.x + third + 5.f * s, b2y, third, bh};
+        const Rect del_btn{over_btn.x + third + 5.f * s, b2y, third, bh};
+        if (hit(apply_btn) || e.confirm) {
+            if (drawer_confirm_apply) {
+                drawer_confirm_apply = false;
+                drawer_diff_scroll = 0;
+                submit_drawer_preset(false);
+            } else if (!presets.empty()) {
+                drawer_confirm_apply = true;
+                drawer_confirm_undo = false;
+                drawer_diff_scroll = 0;
+                drawer_confirm_deadline = Clock::now() + std::chrono::seconds(20);
+            }
+            return true;
+        }
+        if (hit(undo_btn) || e.reset_view) {
+            if (drawer_confirm_undo) {
+                drawer_confirm_undo = false;
+                drawer_diff_scroll = 0;
+                submit_drawer_preset(true);
+            } else if (undo_loadout.has_value()) {
+                drawer_confirm_undo = true;
+                drawer_confirm_apply = false;
+                drawer_diff_scroll = 0;
+                drawer_confirm_deadline = Clock::now() + std::chrono::seconds(20);
+            }
+            return true;
+        }
+        if (hit(save_btn)) {
+            drawer_confirm_apply = drawer_confirm_undo = false;
+            capture_preset(false);
+            drawer_diff_scroll = 0;
+            return true;
+        }
+        if (hit(over_btn)) {
+            drawer_confirm_apply = drawer_confirm_undo = false;
+            capture_preset(true);
+            drawer_diff_scroll = 0;
+            return true;
+        }
+        if (hit(del_btn)) {
+            drawer_confirm_apply = drawer_confirm_undo = false;
+            delete_preset();
+            drawer_diff_scroll = 0;
+            return true;
+        }
+        return true;
+    }
+    void draw_drawer(const nxrt::gfx::CanvasBuildCtx &c, Rect box, float s, float alpha, uint32_t owner_id,
+                     bool is_driver, const std::string &owner_name) const {
+        using namespace ui::sdf;
+        const bool en = ui::hub_english();
+        auto n = [](auto v) { return std::to_string(v); };
+        flat_panel(c, box, alpha);
+        const float pad = 10.f * s;
+        const float iw = box.w - 2.f * pad;
+        const Rect close_btn{box.x + box.w - 28.f * s, box.y + 4.f * s, 24.f * s, 22.f * s};
+        const float tab_w = (iw - 34.f * s) * 0.5f;
+        const Rect tab0{box.x + pad, box.y + 6.f * s, tab_w, 24.f * s};
+        const Rect tab1{tab0.x + tab_w + 4.f * s, box.y + 6.f * s, tab_w, 24.f * s};
+        mini_pill(c, tab0, tr("当前角色装备", "Character Gear"), drawer_tab == 0, alpha);
+        mini_pill(c, tab1, tr("全队配装快照", "Team Loadouts"), drawer_tab == 1, alpha);
+        mini_pill(c, close_btn, "×", false, alpha);
+
+        auto item_name = [&](uint32_t iid) {
+            return db.items.contains(iid) ? db.items.at(iid).name.get(en) : "#" + n(iid);
+        };
+        auto owner_label = [&](uint32_t oid) {
+            return db.owners.contains(oid) ? db.owners.at(oid).get(en) : "#" + n(oid);
+        };
+
+        if (drawer_tab == 0) {
+            const auto oslots = slots_for_owner(owner_id, is_driver);
+            if (drawer_pick_slot >= 0) {
+                const float top = box.y + 38.f * s;
+                const Rect back_btn{box.x + pad, top, 78.f * s, 24.f * s};
+                const Rect spare_btn{back_btn.x + back_btn.w + 4.f * s, top, 82.f * s, 24.f * s};
+                const Rect sort_btn{spare_btn.x + spare_btn.w + 4.f * s, top,
+                                    (std::max)(60.f * s, box.x + box.w - pad - (spare_btn.x + spare_btn.w + 4.f * s)),
+                                    24.f * s};
+                mini_pill(c, back_btn, tr("← 返回", "← Back"), false, alpha);
+                mini_pill(c, spare_btn, drawer_spare_only ? tr("仅闲置", "Spare") : tr("全部持有", "Owned"),
+                          drawer_spare_only, alpha);
+                const char *slbl = drawer_pick_sort == Sort::EffectDesc ? tr("效果 高→低", "Effect ↓")
+                                   : drawer_pick_sort == Sort::EffectAsc ? tr("效果 低→高", "Effect ↑")
+                                   : drawer_pick_sort == Sort::Name      ? tr("名称 A-Z", "Name A-Z")
+                                                                         : tr("稀有度", "Rarity");
+                mini_pill(c, sort_btn, slbl, false, alpha);
+
+                const auto items = drawer_pick_items(is_driver);
+                const float list_top = top + 30.f * s;
+                const float list_h = (std::max)(100.f * s, box.y + box.h - list_top - 28.f * s);
+                const float row_h = 34.f * s;
+                const int vis = (std::max)(1, int(list_h / row_h));
+                const int scr = std::clamp(drawer_pick_scroll, 0, (std::max)(0, int(items.size()) - vis));
+                if (items.empty()) {
+                    label(c, box.x + pad, list_top + 10.f * s, 14.f, kDim,
+                          tr("没有可装备的物品", "No matching gear"), iw);
+                }
+                for (int i = 0; i < vis && scr + i < int(items.size()); ++i) {
+                    const uint32_t iid = items[scr + i];
+                    const auto &it = db.items.at(iid);
+                    const auto &st = lookup(*stock, iid);
+                    const Rect r{box.x + pad, list_top + i * row_h, iw - 8.f * s, row_h - 3.f * s};
+                    pill(c, r, false, alpha);
+                    draw_rarity_icons(c, r.x + 6.f * s, r.y + 7.f * s, 6.f * s, it.rarity, alpha);
+                    label(c, r.x + 34.f * s, r.y + 3.f * s, 13.f, kWhite, it.name.get(en), r.w - 84.f * s);
+                    if (!it.effect.cn.empty())
+                        label(c, r.x + 34.f * s, r.y + 17.f * s, 11.f, kDim, it.effect.get(en), r.w - 84.f * s);
+                    const bool has_spare = st.copies > st.equipped;
+                    label(c, r.x + r.w - 46.f * s, r.y + 8.f * s, 11.5f, has_spare ? kMint : kAmber,
+                          has_spare ? tr("闲置", "Free") : tr("已穿", "Worn"), 42.f * s);
+                }
+                ScrollbarStyle sb{};
+                sb.mode = nxrt::gfx::SdfMode::ChamferBox;
+                sb.min_thumb_h = 20.f * s;
+                sb.track_rgba = 0x26445866u;
+                sb.thumb_rgba0 = 0x70DEEDBBu;
+                sb.thumb_rgba1 = 0x70DEEDBBu;
+                scrollbar(c, {box.x + box.w - pad - 4.f * s, list_top, 3.f * s, list_h}, vis, int(items.size()), scr,
+                          alpha, sb);
+                label(c, box.x + pad, box.y + box.h - 22.f * s, 12.f, kCyan,
+                      owner_name + (is_driver ? tr(" · 选择饰品槽 ", " · Acc Slot ") : tr(" · 选择核心槽 ", " · Aux Slot ")) +
+                          n(drawer_pick_slot + 1),
+                      iw);
+                return;
+            }
+            label(c, box.x + pad, box.y + 38.f * s, 15.f, kGold,
+                  owner_name + (is_driver ? tr(" · 饰品装备", " · Accessories") : tr(" · 辅助核心", " · Aux Cores")),
+                  iw);
+            const float cards_top = box.y + 62.f * s;
+            const float card_h = 74.f * s;
+            if (oslots.empty()) {
+                label(c, box.x + pad, cards_top + 6.f * s, 13.5f, kDim,
+                      gate != Gate::Ready ? status() : tr("当前角色无可用本篇装备槽位", "No base-game gear slots"),
+                      iw);
+            }
+            for (size_t i = 0; i < oslots.size(); ++i) {
+                const auto &es = oslots[i];
+                const Rect card{box.x + pad, cards_top + float(i) * (card_h + 8.f * s), iw, card_h};
+                pill(c, card, false, alpha);
+                const std::string slot_lbl = (is_driver ? tr("饰品槽 ", "Slot ") : tr("核心槽 ", "Core ")) + n(es.slot_index + 1);
+                label(c, card.x + 10.f * s, card.y + 8.f * s, 12.5f, kCyan, slot_lbl, 86.f * s);
+                if (es.item_id && db.items.contains(es.item_id)) {
+                    const auto &it = db.items.at(es.item_id);
+                    draw_rarity_icons(c, card.x + 76.f * s, card.y + 11.f * s, 7.f * s, it.rarity, alpha);
+                    label(c, card.x + 10.f * s, card.y + 27.f * s, 15.f, kWhite, it.name.get(en), card.w - 20.f * s);
+                    label(c, card.x + 10.f * s, card.y + 49.f * s, 12.f, kDim, it.effect.get(en), card.w - 20.f * s);
+                    const Rect unq{card.x + card.w - 64.f * s, card.y + 8.f * s, 56.f * s, 24.f * s};
+                    mini_pill(c, unq, tr("卸下", "Clear"), false, alpha);
+                } else {
+                    label(c, card.x + 10.f * s, card.y + 32.f * s, 14.f, kDim, tr("（空槽位 · 点击选装）", "(Empty · Click to equip)"),
+                          card.w - 20.f * s);
+                }
+            }
+            const char *st_msg = *status() ? status() : tr("点击任意槽位单槽换装，原生穿脱实时刷新属性", "Click any slot to swap via native equip");
+            label(c, box.x + pad, box.y + box.h - 22.f * s, 12.f, *status() ? kAmber : kDim, st_msg, iw);
+            return;
+        }
+
+        // Sub-tab 1: Team Loadouts full-height scrollable list
+        const float top = box.y + 38.f * s;
+        const Rect prev_btn{box.x + pad, top, 54.f * s, 24.f * s};
+        const Rect next_btn{box.x + box.w - pad - 54.f * s, top, 54.f * s, 24.f * s};
+        mini_pill(c, prev_btn, "<", false, alpha, !presets.empty());
+        mini_pill(c, next_btn, ">", false, alpha, !presets.empty());
+        const std::string hdr = presets.empty()
+                                    ? tr("无快照 (0/12)", "No loadouts (0/12)")
+                                    : presets[preset_idx].name + "  (" + n(preset_idx + 1) + "/" + n(presets.size()) + ")";
+        label(c, prev_btn.x + prev_btn.w + 8.f * s, top + 4.f * s, 14.f, kGold, hdr,
+              next_btn.x - (prev_btn.x + prev_btn.w + 14.f * s));
+
+        const float foot_h = 84.f * s;
+        const float list_top = top + 52.f * s;
+        const float list_h = (std::max)(80.f * s, box.y + box.h - list_top - foot_h);
+        const float row_h = 22.f * s;
+        const int vis = (std::max)(1, int(list_h / row_h));
+        if (!presets.empty() || drawer_confirm_undo) {
+            const bool show_diff = (drawer_confirm_apply && !presets.empty()) || (drawer_confirm_undo && undo_loadout);
+            const auto &pr = (drawer_confirm_undo && undo_loadout) ? *undo_loadout : presets[preset_idx];
+            const auto diff = alvis::loadout::diff_preset(pr, *equipped_slots, *stock);
+            if (show_diff) {
+                if (diff.changes.empty()) {
+                    label(c, box.x + pad, top + 30.f * s, 13.f, kMint,
+                          tr("与当前配装一致，无需变动", "Already matches live gear"), iw);
+                } else {
+                    label(c, box.x + pad, top + 30.f * s, 13.f, diff.missing_count ? kCoral : kAmber,
+                          (drawer_confirm_undo ? tr("撤销变动 · 共 ", "Undo diff · ") : tr("换装变动 · 共 ", "Apply diff · ")) +
+                              n(diff.changes.size()) + tr(" 项 · 装+", " · Eq+") + n(diff.equip_count) +
+                              tr(" 卸-", " Un-") + n(diff.unequip_count) + tr(" 换", " Rep:") + n(diff.replace_count) +
+                              tr(" 缺", " Miss:") + n(diff.missing_count),
+                          iw);
+                    const int scr = std::clamp(drawer_diff_scroll, 0, (std::max)(0, int(diff.changes.size()) - vis));
+                    for (int i = 0; i < vis && scr + i < int(diff.changes.size()); ++i) {
+                        const auto &ch = diff.changes[scr + i];
+                        std::string line = owner_label(ch.owner_id) +
+                                           (ch.kind == alvis::loadout::SlotKind::Accessory ? tr(" 槽", " S") : tr(" 核", " C")) +
+                                           n(ch.slot_index + 1) + ": ";
+                        uint32_t col = kWhite;
+                        if (ch.diff == alvis::loadout::DiffKind::Missing) {
+                            line += tr("[缺] ", "[Miss] ") + item_name(ch.target_item_id);
+                            col = kCoral;
+                        } else if (ch.diff == alvis::loadout::DiffKind::Unequip) {
+                            line += tr("卸下 ", "Unequip ") + item_name(ch.current_item_id);
+                            col = kDim;
+                        } else if (ch.diff == alvis::loadout::DiffKind::Equip) {
+                            line += "+ " + item_name(ch.target_item_id);
+                            col = ch.conflict_owner_id ? kAmber : kMint;
+                        } else {
+                            line += item_name(ch.current_item_id) + " → " + item_name(ch.target_item_id);
+                            col = ch.conflict_owner_id ? kAmber : kWhite;
+                        }
+                        if (ch.conflict_owner_id)
+                            line += " (" + owner_label(ch.conflict_owner_id) + ")";
+                        label(c, box.x + pad, list_top + i * row_h, 12.5f, col, std::move(line), iw - 8.f * s);
+                    }
+                    ScrollbarStyle sb{};
+                    sb.mode = nxrt::gfx::SdfMode::ChamferBox;
+                    sb.min_thumb_h = 20.f * s;
+                    sb.track_rgba = 0x26445866u;
+                    sb.thumb_rgba0 = 0x70DEEDBBu;
+                    sb.thumb_rgba1 = 0x70DEEDBBu;
+                    scrollbar(c, {box.x + box.w - pad - 4.f * s, list_top, 3.f * s, list_h}, vis,
+                              int(diff.changes.size()), scr, alpha, sb);
+                }
+            } else {
+                const auto lines = preset_roster_lines(pr, en);
+                label(c, box.x + pad, top + 30.f * s, 13.f, diff.changes.empty() ? kMint : kCyan,
+                      diff.changes.empty()
+                          ? tr("方案配装清单 · 与当前完全一致", "Saved gear · matches current")
+                          : tr("方案配装清单 · 与当前有 ", "Saved gear · ") + n(diff.changes.size()) +
+                                tr(" 处差异（点应用查看变动）", " diffs (click Apply to preview)"),
+                      iw);
+                if (lines.empty()) {
+                    label(c, box.x + pad, list_top + 6.f * s, 13.f, kDim,
+                          tr("（该方案未装备任何饰品或辅助核心）", "(No equipped accessories or aux cores)"), iw);
+                } else {
+                    const int scr = std::clamp(drawer_diff_scroll, 0, (std::max)(0, int(lines.size()) - vis));
+                    for (int i = 0; i < vis && scr + i < int(lines.size()); ++i) {
+                        label(c, box.x + pad, list_top + i * row_h, 12.5f,
+                              lines[scr + i].in_party ? kWhite : kDim, lines[scr + i].text, iw - 8.f * s);
+                    }
+                    ScrollbarStyle sb{};
+                    sb.mode = nxrt::gfx::SdfMode::ChamferBox;
+                    sb.min_thumb_h = 20.f * s;
+                    sb.track_rgba = 0x26445866u;
+                    sb.thumb_rgba0 = 0x70DEEDBBu;
+                    sb.thumb_rgba1 = 0x70DEEDBBu;
+                    scrollbar(c, {box.x + box.w - pad - 4.f * s, list_top, 3.f * s, list_h}, vis, int(lines.size()),
+                              scr, alpha, sb);
+                }
+            }
+        } else {
+            label(c, box.x + pad, list_top + 6.f * s, 13.5f, kDim,
+                  tr("点击下方「保存当前」记录全队饰品与辅助核心", "Click Save to capture full party gear"), iw);
+        }
+        const float b1y = list_top + list_h + 6.f * s;
+        const float bh = 26.f * s;
+        const float half = (iw - 6.f * s) * 0.5f;
+        const float third = (iw - 10.f * s) / 3.f;
+        const Rect apply_btn{box.x + pad, b1y, half, bh};
+        const Rect undo_btn{box.x + pad + half + 6.f * s, b1y, half, bh};
+        const float b2y = b1y + bh + 5.f * s;
+        const Rect save_btn{box.x + pad, b2y, third, bh};
+        const Rect over_btn{save_btn.x + third + 5.f * s, b2y, third, bh};
+        const Rect del_btn{over_btn.x + third + 5.f * s, b2y, third, bh};
+        mini_pill(c, apply_btn,
+                  drawer_confirm_apply ? tr("再次点击确认换装", "Confirm apply?") : tr("一键应用快照", "Apply loadout"),
+                  drawer_confirm_apply || !presets.empty(), alpha, !presets.empty() && gate == Gate::Ready);
+        mini_pill(c, undo_btn,
+                  drawer_confirm_undo ? tr("确认撤销换装？", "Confirm undo?") : tr("撤销换装", "Undo swap"),
+                  drawer_confirm_undo || undo_loadout.has_value(), alpha, undo_loadout.has_value() && gate == Gate::Ready);
+        mini_pill(c, save_btn, tr("保存当前", "Save"), false, alpha, gate == Gate::Ready);
+        mini_pill(c, over_btn, tr("覆盖所选", "Overwrite"), false, alpha, !presets.empty() && gate == Gate::Ready);
+        mini_pill(c, del_btn, tr("删除", "Delete"), false, alpha, !presets.empty());
+        const char *fmsg = *status() ? status() : tr("滚轮/↑↓ 浏览全部差异 · 换装前自动 Alvis 备份", "Scroll diff · Auto Alvis backup before apply");
+        label(c, box.x + pad, b2y + bh + 4.f * s, 11.5f, *status() ? kAmber : kDim, fmsg, iw);
+    }
 };
 Browser browser;
 std::mutex browser_mutex;
 } // namespace
 
 bool active() {
-    return bridge.open.load();
+    return bridge.open.load() || bridge.gear_open.load();
 }
 void sample(Ctx *c, uint64_t mb, uint64_t visit, uint64_t base, bool safe, bool supported, bool logos_enabled) {
     update({c, mb, reinterpret_cast<uint8_t *>(base)}, visit, safe, supported, logos_enabled);
@@ -1750,6 +2366,7 @@ void poll_search(ui::RawHubPoll &hp) {
 void init(std::function<bool()> backup, std::function<std::filesystem::path()> preferences,
           std::function<bool()> logos_enabled) {
     browser.backup = std::move(backup);
+    browser.preferences = preferences;
     browser.logos_enabled = std::move(logos_enabled);
     ui::HubModuleDesc d{};
     d.id = "alvis_inventory";
@@ -1786,5 +2403,32 @@ void init(std::function<bool()> backup, std::function<std::filesystem::path()> p
         browser.draw(c, r, a);
     };
     ui::register_hub_module(std::move(d));
+}
+void open_gear_drawer() {
+    std::lock_guard lock(browser_mutex);
+    browser.ensure_drawer_loaded();
+}
+void close_gear_drawer() {
+    std::lock_guard lock(browser_mutex);
+    std::lock_guard bl(bridge.mu);
+    bridge.gear_open = false;
+    browser.drawer_pick_slot = -1;
+    browser.drawer_confirm_apply = browser.drawer_confirm_undo = false;
+}
+void tick_gear_drawer() {
+    if (!bridge.gear_open.load())
+        return;
+    std::lock_guard lock(browser_mutex);
+    browser.tick();
+}
+bool input_gear_drawer(const ui::HubInputEvent &e, nxrt::gfx::RectF box, float scale, uint32_t owner_id,
+                       bool is_driver) {
+    std::lock_guard lock(browser_mutex);
+    return browser.input_drawer(e, box, scale, owner_id, is_driver);
+}
+void draw_gear_drawer(const nxrt::gfx::CanvasBuildCtx &c, nxrt::gfx::RectF box, float scale, float alpha,
+                      uint32_t owner_id, bool is_driver, const std::string &owner_name) {
+    std::lock_guard lock(browser_mutex);
+    browser.draw_drawer(c, box, scale, alpha, owner_id, is_driver, owner_name);
 }
 } // namespace xc2::inventory

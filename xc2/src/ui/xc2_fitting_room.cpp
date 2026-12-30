@@ -4,6 +4,7 @@
 // 8-slot Team Presets, natural-only wardrobe_unlocks, unified apply via GameActions)
 // shared by World Codex Quick Fitting drawer and the peer Standalone Fitting Room module ("wardrobe", order 30).
 #include "ui/xc2_fitting_room.h"
+#include "alvis/xc2_inventory.h"
 #include "ui/xc2_hub_language.h"
 #include "ui/xc2_sdf_widgets.h"
 #include "xc2_game_actions.h"
@@ -845,6 +846,7 @@ struct RosterItem {
 struct WardrobeLayout {
     std::array<Rect, 6> filter_tabs{};  // Party / All / Drivers / Blades / Common / Mods
     Rect state_banner{};
+    Rect gear_btn{};
     Rect free_view_btn{};
     Rect list_panel{};
     Rect detail_panel{};
@@ -888,8 +890,9 @@ struct WardrobeLayout {
 
         const float dx = r.x + lw + 14.f * s;
         const float dw = r.w - lw - 14.f * s;
-        free_view_btn = {r.x + r.w - 158.f * s, r.y, 158.f * s, top_h};
-        state_banner = {dx, r.y, std::max(80.f * s, free_view_btn.x - dx - 8.f * s), top_h};
+        free_view_btn = {r.x + r.w - 168.f * s, r.y, 168.f * s, top_h};
+        gear_btn = {free_view_btn.x - 186.f * s - 8.f * s, r.y, 186.f * s, top_h};
+        state_banner = {dx, r.y, std::max(80.f * s, gear_btn.x - dx - 8.f * s), top_h};
 
         const float body_y = r.y + top_h + 10.f * s;
         const float body_h = r.h - top_h - 10.f * s;
@@ -986,6 +989,34 @@ struct StandaloneWardrobePanel {
     bool picker_open() const { return active_drawer() == Drawer::QuickFit; }
     bool presets_open() const { return active_drawer() == Drawer::FittingPresets; }
     bool tools_open() const { return active_drawer() == Drawer::FittingTools; }
+    bool gear_open() const { return active_drawer() == Drawer::FittingGear; }
+    bool gear_drawer_was_open = false;
+    void current_gear_owner(const CodexStore &store, uint32_t &owner_id, bool &is_driver,
+                            std::string &owner_name) const {
+        owner_id = 0;
+        is_driver = false;
+        owner_name.clear();
+        const bool en = ui::hub_english();
+        const auto *it = current_item();
+        if (!store.loaded || !it) return;
+        if (it->kind == FittingTargetKind::Driver) {
+            const auto &d = store.index.showcase.drivers[it->index];
+            owner_name = d.name.get(en);
+            if (!d.torna) {
+                owner_id = d.id;
+                is_driver = true;
+            }
+        } else if (it->kind == FittingTargetKind::Blade) {
+            const auto &b = store.index.showcase.blades[it->index];
+            owner_name = b.name.get(en);
+            if (!b.torna) owner_id = b.id;
+        } else if (it->kind == FittingTargetKind::LiveCommonBlade &&
+                   it->index < store.live_common_blades.size()) {
+            const auto &cb = store.live_common_blades[it->index];
+            owner_name = cb.name.get(en);
+            owner_id = cb.id;
+        }
+    }
 
     void refresh_roster_flags() {
         for (auto &ri : roster) {
@@ -1216,7 +1247,7 @@ struct StandaloneWardrobePanel {
     Rect model_view_rect(const WardrobeLayout &w, float s) const {
         const auto &vp = ui::shared_studio_viewport();
         if (vp.pure_view()) return w.view_rect;
-        if (picker_open() || presets_open()) {
+        if (picker_open() || presets_open() || gear_open()) {
             const Rect dbox = vp.quick_fit_drawer_rect(w.view_rect, s);
             const float left_w = dbox.x - w.view_rect.x - 8.f * s;
             if (left_w >= 200.f * s) {
@@ -1853,6 +1884,10 @@ struct StandaloneWardrobePanel {
         auto &vp = ui::shared_studio_viewport();
         active = value;
         if (!value) {
+            if (gear_drawer_was_open) {
+                xc2::inventory::close_gear_drawer();
+                gear_drawer_was_open = false;
+            }
             session.cancel_preview();
             session_initialized = false;
             vp.release(ui::studio_logic::ViewportOwner::FittingRoom);
@@ -1874,6 +1909,16 @@ struct StandaloneWardrobePanel {
         auto &store = shared_codex_store();
         auto &vp = ui::shared_studio_viewport();
         if (!active) return;
+
+        const bool gopen = gear_open();
+        if (gopen && !gear_drawer_was_open) {
+            xc2::inventory::open_gear_drawer();
+            gear_drawer_was_open = true;
+        } else if (!gopen && gear_drawer_was_open) {
+            xc2::inventory::close_gear_drawer();
+            gear_drawer_was_open = false;
+        }
+        if (gopen) xc2::inventory::tick_gear_drawer();
 
         store.poll_and_refresh(false);
         const bool data_changed = (seen_data_rev != store.data_rev);
@@ -1973,6 +2018,23 @@ struct StandaloneWardrobePanel {
                 if (handle_picker_input(store, e, vp.quick_fit_drawer_rect(w.view_rect, s), s)) return true;
             } else if (presets_open()) {
                 if (handle_presets_input(store, e, vp.quick_fit_drawer_rect(w.view_rect, s), s)) return true;
+            } else if (gear_open()) {
+                const Rect gbox = vp.quick_fit_drawer_rect(w.view_rect, s);
+                const bool in_gbox = e.mouse_in_safe && ui::sdf::rect_contains(e.mouse_x, e.mouse_y, gbox);
+                const bool drawer_mouse = (e.mouse_click || e.mouse_wheel_y != 0) && in_gbox;
+                const bool drawer_key = e.cancel || e.confirm || e.up || e.down || e.left || e.right || e.reset_view;
+                if (drawer_mouse || drawer_key) {
+                    uint32_t oid = 0;
+                    bool drv = false;
+                    std::string oname;
+                    current_gear_owner(store, oid, drv, oname);
+                    if (!xc2::inventory::input_gear_drawer(e, gbox, s, oid, drv)) {
+                        vp.close_drawers();
+                        xc2::inventory::close_gear_drawer();
+                        gear_drawer_was_open = false;
+                    }
+                    return true;
+                }
             } else if (tools_open()) {
                 if (handle_tools_input(store, e, w.tools_pop, s)) return true;
             }
@@ -1994,7 +2056,19 @@ struct StandaloneWardrobePanel {
             return true;
         }
 
-        // Top filter tabs & Free View toggle
+        // Top filter tabs, Gear drawer & Free View toggle
+        if (hit_click(e, w.gear_btn)) {
+            session.pending = -1;
+            vp.toggle_drawer(Drawer::FittingGear);
+            if (gear_open()) {
+                xc2::inventory::open_gear_drawer();
+                gear_drawer_was_open = true;
+            } else if (gear_drawer_was_open) {
+                xc2::inventory::close_gear_drawer();
+                gear_drawer_was_open = false;
+            }
+            return false;
+        }
         if (hit_click(e, w.free_view_btn)) {
             store.set_free_view(!store.free_view);
             seen_state_rev = store.state_rev;
@@ -2190,6 +2264,7 @@ struct StandaloneWardrobePanel {
             ui::sdf::label(c, w.state_banner.x + 10.f * s, w.state_banner.y + (w.state_banner.h - 14.f * s) * 0.5f,
                            12.f, bcol, btxt, w.state_banner.w - 20.f * s);
         }
+        ui::sdf::mini_pill(c, w.gear_btn, tr("装备与快照", "Gear & Sets"), gear_open(), alpha);
         draw_free_view_pill(c, w.free_view_btn, store.free_view, s, alpha);
 
         if (!store.loaded) {
@@ -2334,6 +2409,12 @@ struct StandaloneWardrobePanel {
             draw_picker_drawer(store, c, vp.quick_fit_drawer_rect(w.view_rect, s), s, alpha);
         } else if (presets_open()) {
             draw_presets_drawer(store, c, vp.quick_fit_drawer_rect(w.view_rect, s), s, alpha);
+        } else if (gear_open()) {
+            uint32_t oid = 0;
+            bool drv = false;
+            std::string oname;
+            current_gear_owner(store, oid, drv, oname);
+            xc2::inventory::draw_gear_drawer(c, vp.quick_fit_drawer_rect(w.view_rect, s), s, alpha, oid, drv, oname);
         } else if (tools_open()) {
             draw_tools_drawer(store, c, w.tools_pop, s, alpha);
         }

@@ -31,6 +31,7 @@ enum class OverlayDrawer : uint8_t {
     QuickFit = 3,        // Codex Quick Fitting drawer / Fitting Room Appearance Picker
     FittingPresets = 4,  // Standalone Fitting Room 8-slot Team Presets drawer
     FittingTools = 5,    // Standalone Fitting Room Quick Tools popover
+    FittingGear = 6,     // Standalone Fitting Room Alvis Gear & Loadouts drawer
 };
 
 // Canonical World Codex 10-tab visual order:
