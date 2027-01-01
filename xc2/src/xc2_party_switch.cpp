@@ -1148,7 +1148,7 @@ formation::Result enqueue_formation(::Ctx *ctx, uint64_t mb, const formation::Pl
         NXLOG_I("party", "formation blocked by pending native tasks");
         return R::Busy;
     }
-    if (!plan.from || !plan.to) {
+    if (plan.change == formation::Change::Members && (!plan.from || !plan.to)) {
         c->x[0] = 0xa9d;
         nxrt::dispatch_call(c, mb + 0x3007f0);
         if (c->x[0] & 1) return R::Locked;

@@ -678,6 +678,60 @@ static void test_formation() {
         after.gear[1].blades[4] = 0;
         assert(!p.matches(after));
     }
+    auto blades = r;
+    blades.unlocked = 3;
+    blades.gear[3].bonded = {1,0,3};
+    Plan swap{7,blades,0,2,Change::SwapBlades,3};
+    auto copy = req;
+    assert(prepare(copy.data(),swap));
+    auto expected = blades;
+    expected.gear[3] = {0,{1010,0,1105},{3,0,1}};
+    assert(swap.matches(expected) && !swap.matches(blades));
+    auto bytes = req;
+    bytes[44] = 0;
+    bytes[58] = 1;
+    std::memcpy(bytes.data()+48,expected.gear[3].blades.data(),6);
+    assert(copy == bytes);
+    expected.gear[3].bonded = {1,0,3};
+    assert(!swap.matches(expected));
+    Plan lead{7,blades,2,0,Change::LeadBlade,4};
+    expected = blades;
+    expected.gear[4].slot = 0;
+    assert(lead.matches(expected));
+    copy = req;
+    assert(prepare(copy.data(),lead));
+    bytes = req;
+    bytes[84] = 0;
+    bytes[98] = 1;
+    assert(copy == bytes);
+    for (unsigned i = 0; i <= 5; ++i) for (unsigned j = 0; j <= 5; ++j) {
+        Plan p{7,blades,i,j,Change::SwapBlades,4};
+        assert(p.valid() == (i < 3 && j < 3 && i != j));
+        if (p.valid()) {
+            auto g = p.blade_target();
+            assert(g.blades[g.slot] == 1007);
+        }
+        p.change = Change::LeadBlade;
+        assert(p.valid() == (i == 2 && j < 2));
+    }
+    for (auto driver : {0u,1u,5u,7u,99u}) {
+        auto bad = swap;
+        bad.driver = driver;
+        assert(!bad.valid());
+    }
+    auto bad = swap;
+    bad.to = 1;
+    assert(!bad.valid());
+    bad = swap;
+    bad.before.unlocked = 2;
+    assert(!bad.valid());
+    bad = swap;
+    bad.before.restricted[3] = true;
+    assert(!bad.valid());
+    bad = swap;
+    bad.before.gear[1].slot = 0;
+    bad.driver = 1;
+    assert(!bad.valid());
     Plan p{7,r,0,2};
     req[16] ^= 1;
     assert(!prepare(req.data(), p));

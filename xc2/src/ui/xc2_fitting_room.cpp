@@ -1697,8 +1697,8 @@ struct StandaloneWardrobePanel {
         std::chrono::steady_clock::time_point expires{};
     } lineup;
 
-    const char *party_message() const {
-        switch (lineup.result) {
+    static const char *party_message(PartyResult result) {
+        switch (result) {
         case PartyResult::Applied: return tr("已核对阵容、队长及异刃配置", "Party, leader and Blades verified");
         case PartyResult::Pending: return tr("等待原生编成完成…", "Waiting for the game…");
         case PartyResult::Mismatch: return tr("未能核实，请先检查原生菜单", "Unverified. Check native menu first");
@@ -1829,8 +1829,8 @@ struct StandaloneWardrobePanel {
             ui::sdf::mini_pill(c, secondary, tr("取消", "Cancel"), false, alpha);
             return;
         }
-        if (*party_message()) {
-            label(y+131, lineup.result == PartyResult::Applied ? kMint : kWarn, party_message());
+        if (*party_message(lineup.result)) {
+            label(y+131, lineup.result == PartyResult::Applied ? kMint : kWarn, party_message(lineup.result));
         } else if (moving) {
             label(y+131, kGold, name(ids[lineup.plan->from], true) +
                   tr("  ↔  请选择另一名成员", "  ↔  Select another member"));
@@ -1883,6 +1883,8 @@ struct StandaloneWardrobePanel {
         uint32_t source{};
         int focus{};
         blades::Filter filter{};
+        PartyEditor edit{};
+        unsigned cursor{};
     } blade_page;
 
     static const char *blade_reason(blades::State state) {
@@ -1943,7 +1945,7 @@ struct StandaloneWardrobePanel {
         };
         const auto &ids = live.roster.members;
         auto present = [&](uint16_t id) {
-            return id && live.driver_status.contains(id) && std::find(ids.begin(), ids.end(), id) != ids.end();
+            return id && id < live.roster.gear.size() && live.driver_status.contains(id) && std::find(ids.begin(), ids.end(), id) != ids.end();
         };
         uint16_t did = drv ? uint16_t(owner) : 0;
         if (!drv) {
@@ -1966,6 +1968,16 @@ struct StandaloneWardrobePanel {
             page.source = owner;
             page.selected = !drv ? uint16_t(owner) : ds.lead_blade;
         }
+        auto &edit = page.edit;
+        const auto &party = live.roster;
+        const auto epoch = live.in_game ? xc2::inventory::status_epoch() : 0;
+        const auto now = std::chrono::steady_clock::now();
+        if (edit.result == PartyResult::Pending) edit.result = xc2::inventory::formation_result();
+        if (edit.plan && (edit.plan->epoch != epoch || edit.plan->before != party || now > edit.expires)) {
+            edit = {};
+            edit.result = PartyResult::Refused;
+            if (event) return;
+        }
         const Rect next = rect(0, 39, w*.38f);
         if (click(next) || (event && event->action_y)) {
             const auto at = std::find(ids.begin(), ids.end(), did)-ids.begin();
@@ -1980,15 +1992,41 @@ struct StandaloneWardrobePanel {
         if (canvas) ui::sdf::mini_pill(*canvas, next, driver_name(did)+"  ›", true, alpha);
         const auto *job = blades::driver_class(idx, live, ds);
         label(w*.4f, 43, w*.6f, kGold, std::string(tr("职业  ", "Class  ")) + (job ? job->get(en) : "—"));
+        using Change = formation::Change;
+        const bool review_blades = edit.plan && edit.result == PartyResult::Review;
+        const bool picking = edit.plan && !review_blades;
+        auto swap_target = [&](unsigned i) {
+            auto p = *edit.plan;
+            p.to = i;
+            return p;
+        };
+        if (picking && event && (event->up || event->down)) {
+            for (int n = 0; n < 3; ++n) {
+                page.cursor = (page.cursor + (event->down ? 1 : 2)) % 3;
+                if (swap_target(page.cursor).valid()) break;
+            }
+        }
         const float sw = (w-8)/3;
         for (int i = 0; i < 3; ++i) {
             const auto id = ds.blades[i];
             const Rect r = rect(i*(sw+4), 66, sw);
-            if (id && click(r)) { page.filter = {}; page.selected = id; return; }
+            const bool target = picking && swap_target(i).valid();
+            if (target && (click(r) || (event && event->confirm && page.cursor == unsigned(i)))) {
+                edit.plan->to = i;
+                edit.result = PartyResult::Review;
+                return;
+            }
+            if (id && !edit.plan && click(r)) {
+                page.filter = {};
+                page.selected = id;
+                page.focus = 0;
+                return;
+            }
             const auto title = id ? blade_name(id) : std::string(i < live.unlocked_slots ?
                                 tr("空", "Empty") : tr("未解锁", "Locked"));
             if (canvas) ui::sdf::mini_pill(*canvas, r, std::to_string(i+1)+"  "+title,
-                                           id && id == ds.lead_blade, alpha, id != 0);
+                                           picking ? target && page.cursor == unsigned(i) : id && id == ds.lead_blade,
+                                           alpha, picking ? target : id != 0);
         }
         std::string lead = std::string(tr("首发  ", "Lead  ")) + blade_name(ds.lead_blade);
         if (did == 1) {
@@ -1996,6 +2034,37 @@ struct StandaloneWardrobePanel {
             lead += std::string(tr("    特殊槽  ", "    Extra  ")) + blade_name(extra[3]) + " / " + blade_name(extra[4]);
         }
         label(0, 93, w, kCyan, lead);
+
+        if (edit.plan) {
+            const auto &p = *edit.plan;
+            const auto &old = party.gear[did];
+            if (picking) {
+                label(0,122,w,kGold,blade_name(old.blades[p.from]) + tr("  ·  请选择交换目标", "  ·  Pick swap target"));
+                label(0,146,w,kWhite,tr("点击上方槽位或 ↑↓ 选择并确认", "Click a slot or use Up/Down + OK"));
+            } else {
+                const auto g = p.blade_target();
+                label(0,119,w,kGold,driver_name(did) + (p.change == Change::SwapBlades ?
+                    tr("  ·  交换槽位", "  ·  Swap slots") : tr("  ·  更改首发", "  ·  Change lead")));
+                for (unsigned i = 0; i < 3; ++i)
+                    label(0,146+i*22,w,g.blades[i] == old.blades[i] ? kWhite : kGold,
+                          std::to_string(i+1)+"   "+blade_name(old.blades[i])+"  →  "+blade_name(g.blades[i]));
+                label(0,217,w,kCyan,std::string(tr("首发  ", "Lead  "))+blade_name(ds.lead_blade)+
+                      "  →  "+blade_name(g.blades[g.slot]));
+                label(0,245,w,kWarn,tr("备份仅含磁盘存档，未保存进度不在内", "Disk backup excludes unsaved progress"));
+                const auto apply = rect(0,275,w);
+                if (canvas) ui::sdf::mini_pill(*canvas,apply,tr("确认应用", "Apply changes"),true,alpha);
+                if (click(apply) || (event && event->confirm)) {
+                    edit.result = xc2::inventory::submit_formation(p);
+                    edit.plan.reset();
+                    page.focus = 0;
+                    return;
+                }
+            }
+            const auto back = rect(0,310,w);
+            if (canvas) ui::sdf::mini_pill(*canvas,back,tr("取消", "Cancel"),false,alpha);
+            if (click(back)) edit = {};
+            return;
+        }
 
         auto rows = blades::collect(idx, live, did);
         auto &f = page.filter;
@@ -2005,7 +2074,7 @@ struct StandaloneWardrobePanel {
             f.element ? element_name(f.element,en) : tr("属性", "Element"),
             f.weapon ? weapon(f.weapon) : tr("武器", "Weapon")};
         const float edges[] = {0, .26f, .45f, .66f, 1};
-        if (event && event->action_x) page.focus = (page.focus+1)%4;
+        if (event && event->action_x) page.focus = (page.focus+1)%6;
         for (int i = 0; i < 4; ++i) {
             const Rect r = rect(w*edges[i], 112, w*(edges[i+1]-edges[i])-3);
             if (click(r) || (event && event->confirm && i == page.focus)) {
@@ -2026,7 +2095,7 @@ struct StandaloneWardrobePanel {
         }
         std::erase_if(rows, [&](const auto &row) { return !f.accepts(row); });
         const int count = int(rows.size());
-        const int visible = std::max(1, int((h-234)/22));
+        const int visible = std::max(1, int((h-261)/22));
         const auto found = std::find_if(rows.begin(), rows.end(), [&](const auto &r){return r.id == page.selected;});
         int sel = found == rows.end() ? 0 : int(found-rows.begin());
         if (event && count) {
@@ -2049,13 +2118,40 @@ struct StandaloneWardrobePanel {
         if (count) {
             const auto &b = rows[sel];
             page.selected = b.id;
-            label(0,h-91,w,kGold,"#"+std::to_string(b.id)+"  "+blade_name(b.id)+"  ·  "+weapon(b.weapon));
-            label(0,h-72,w,kWhite,std::string(tr("绑定  ", "Bond  "))+driver_name(b.bonded)+
+            label(0,h-118,w,kGold,"#"+std::to_string(b.id)+"  "+blade_name(b.id)+"  ·  "+weapon(b.weapon));
+            label(0,h-99,w,kWhite,std::string(tr("绑定  ", "Bond  "))+driver_name(b.bonded)+
                   tr("    当前配置  ", "    Engaged  ")+driver_name(b.equipped));
-            label(0,h-53,w,b.candidate() ? kMint : kCyan,blade_reason(b.state));
+            label(0,h-80,w,b.candidate() ? kMint : kCyan,blade_reason(b.state));
         } else label(0,151,w,kDim,tr("无匹配异刃，返回键清除筛选", "No matches. Back resets filters"));
-        label(0,h-28,w,kDim,std::to_string(count ? sel+1 : 0)+"/"+std::to_string(count)+
-              tr("   X 切筛选项 · 确认切值 · Y 换人 · 只读", "   X filter · OK cycle · Y Driver · View only"));
+        const auto &g = party.gear[did];
+        unsigned slot = 3;
+        for (unsigned i = 0; i < 3; ++i)
+            if (count && g.blades[i] == page.selected) slot = i;
+        formation::Plan lead_plan{epoch,party,g.slot,slot,Change::LeadBlade,did};
+        formation::Plan swap{epoch,party,slot,0,Change::SwapBlades,did};
+        while (swap.to < 3 && !swap.valid()) ++swap.to;
+        for (int i = 0; i < 2; ++i) {
+            const auto &plan = i ? swap : lead_plan;
+            const auto button = rect(i*(w+4)/2,h-55,(w-4)/2);
+            const bool enabled = plan.valid() && edit.result != PartyResult::Pending;
+            if (canvas) ui::sdf::mini_pill(*canvas,button,i ? tr("交换槽位","Swap slots") : tr("设为首发","Set lead"),
+                                           page.focus == i+4,alpha,enabled);
+            if (enabled && (click(button) || (event && event->confirm && page.focus == i+4))) {
+                edit.plan = plan;
+                edit.expires = now + std::chrono::seconds(20);
+                edit.result = i ? PartyResult::Idle : PartyResult::Review;
+                page.cursor = plan.to;
+                return;
+            }
+        }
+        if (*party_message(edit.result))
+            label(0,h-28,w,edit.result == PartyResult::Applied ? kMint : kWarn,party_message(edit.result));
+        else if (!epoch || !party.editable())
+            label(0,h-28,w,kDim,tr("只读 · 请在安全的本篇场景操作", "Read only · requires a safe field"));
+        else if (slot < 3 && !lead_plan.valid() && !swap.valid())
+            label(0,h-28,w,kDim,tr("当前槽位无可用操作 · 特殊配置受限", "No action · special slots restricted"));
+        else label(0,h-28,w,kDim,std::to_string(count ? sel+1 : 0)+"/"+std::to_string(count)+
+                   tr("   X 切筛选/操作 · 确认执行 · Y 换人", "   X focus · OK select · Y Driver"));
     }
 
     static float status_scale(Rect box, float scale) {
@@ -2076,6 +2172,7 @@ struct StandaloneWardrobePanel {
         if (!drawer_mouse && !drawer_key) return false;
 
         if (e.cancel) {
+            if (status_tab == 4 && blade_page.edit.plan) { blade_page.edit = {}; return true; }
             const auto &f = blade_page.filter;
             if (status_tab == 4 && (f.scope || f.role || f.element || f.weapon)) {
                 blade_page.filter = {};
@@ -3533,6 +3630,7 @@ struct StandaloneWardrobePanel {
         auto &vp = ui::shared_studio_viewport();
         active = value;
         if (!value) {
+            blade_page = {};
             if (lineup.result != PartyResult::Pending) lineup = {};
             xc2::inventory::status_active(false);
             reset_picker();
@@ -3565,7 +3663,7 @@ struct StandaloneWardrobePanel {
 
         if (!status_open() || status_tab != 4) blade_page = {};
         const bool editing_status = status_open() &&
-            (status_tab == 2 || status_tab == 3 || (status_tab == 1 && session.target.is_driver()));
+            (status_tab == 2 || status_tab == 3 || status_tab == 4 || (status_tab == 1 && session.target.is_driver()));
         if ((!status_open() || status_tab != 3) && lineup.result != PartyResult::Pending) lineup = {};
         xc2::inventory::status_active(editing_status);
         if (!editing_status) {

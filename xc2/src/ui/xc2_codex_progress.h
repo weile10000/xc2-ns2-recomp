@@ -170,8 +170,25 @@ using PartyRoster = formation::Roster;
 
 // Requires the same mapped base span as parse_base_progress. Preserve malformed
 // slots as a read-only view and never turn them into writable empty positions.
+inline uint8_t party_slots(const uint8_t *base) {
+    // Retail 0x52bbd0 reads two bits from the one-bit flag bank.
+    auto flag = [&](unsigned id) { return base[kBaseOffBookSeenBits + id/8] & (1u << (id%8)); };
+    return flag(0x8a00) ? 3 : flag(0x89ff) ? 2 : 1;
+}
+
+inline std::array<uint16_t, 18> party_mercs(const uint8_t *base) {
+    std::array<uint16_t, 18> mercs{};
+    uint32_t teams = 0;
+    std::memcpy(&teams, base+0x109940, 4);
+    for (uint32_t i = 0; i < teams && i < 3; ++i)
+        std::memcpy(mercs.data()+6*i, base+0x1098c8+i*0x28, 12);
+    return mercs;
+}
+
 inline PartyRoster read_party(const uint8_t *base) {
     PartyRoster out;
+    out.unlocked = party_slots(base);
+    const auto mercs = party_mercs(base);
     auto word = [](const uint8_t *p) {
         uint16_t v;
         std::memcpy(&v, p, 2);
@@ -208,7 +225,11 @@ inline PartyRoster read_party(const uint8_t *base) {
             if (!bid) continue;
             const auto *b = bid >= 1001 && bid <= 1422 ? records[bid-1001] : nullptr;
             if (!b || word(b) != 1 || word(b+4) != id) out.irregular = true;
-            else g.bonded[i] = word(b+2);
+            else {
+                g.bonded[i] = word(b+2);
+                if (b[0x8a0] || std::find(mercs.begin(), mercs.end(), bid) != mercs.end())
+                    out.restricted[id] = true;
+            }
         }
     }
     std::memcpy(&out.leader_kind, party+0x3c, 4);
@@ -502,16 +523,8 @@ inline bool parse_base_progress(const uint8_t* base, size_t base_sz, LiveProgres
     out.chapter = chapter_from_scenario(sc);
     out.ng_plus = (base[kBaseOffNgPlus] != 0u);
     out.is_torna = torna;
-    // Retail 0x52bbd0 reads two bits from the one-bit flag bank.
-    std::array<uint16_t, 18> mercs{};
-    if (!torna) {
-        auto flag = [&](unsigned id) { return base[kBaseOffBookSeenBits + id/8] & (1u << (id%8)); };
-        out.unlocked_slots = flag(0x8a00) ? 3 : flag(0x89ff) ? 2 : 1;
-        uint32_t teams = 0;
-        std::memcpy(&teams, base+0x109940, 4);
-        for (uint32_t i = 0; i < teams && i < 3; ++i)
-            std::memcpy(mercs.data()+6*i, base+0x1098c8+i*0x28, 12);
-    }
+    const auto mercs = torna ? std::array<uint16_t, 18>{} : party_mercs(base);
+    if (!torna) out.unlocked_slots = party_slots(base);
     auto flag4 = [&](uint32_t id) -> uint8_t {
         const size_t off = kBaseOffFlags4Bit + static_cast<size_t>(id >> 3u) * 4u;
         if (off + 4u > base_sz) return 0u;

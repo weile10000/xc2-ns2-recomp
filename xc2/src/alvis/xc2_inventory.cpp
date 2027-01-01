@@ -811,7 +811,8 @@ void update(const Native &native, uint64_t visit, bool safe, bool supported, boo
             if (b.lineup_result == R::Pending) {
                 b.tracking = true;
                 b.lineup_until = now + std::chrono::seconds(30);
-                NXLOG_I("party", "formation accepted ticket=%u swap=%u/%u", b.ticket, p.from, p.to);
+                NXLOG_I("party", "formation accepted ticket=%u change=%d driver=%u slots=%u/%u",
+                        b.ticket, int(p.change), p.driver, p.from, p.to);
             }
         }
         b.gate = Gate::Busy;
