@@ -436,12 +436,57 @@ struct Plan {
         }
         return true;
     }
+    // Predict only validated ordinary edits. Shared by the preset planner and native readback.
+    Roster projected(bool before_loan_marker = false) const {
+        if (!valid() || direct() || identity()) return {};
+        auto expected = before;
+        if (change == Change::Members) {
+            expected.members = target();
+            expected.leader_id = expected.members[0];
+            return expected;
+        }
+        expected.gear[driver] = blade_target();
+        if (source()) expected.gear[source()] = source_target();
+        auto &g = expected.gear[driver];
+        if (change == Change::Aegis) expected.aegis_form ^= 1;
+        if (change == Change::Linked) {
+            expected.linked_form ^= 1;
+            const auto old = before.gear[driver].blades[to];
+            for (auto &e : expected.records) {
+                if (e.id == old) {
+                    e.owner = 0;
+                    if (driver == 1) e.restore = 0;
+                }
+                if (e.id == g.blades[to]) {
+                    e.owner = uint16_t(driver);
+                    e.restore = before.record(old)->restore;
+                }
+            }
+        }
+        // 0x31a600 detaches changed slots before re-equipping them. Free
+        // Blades acquire the new bond even on a physical swap (not a lead edit).
+        for (auto &e : expected.records) {
+            if (replacing() && e.id == before.gear[driver].blades[to]) {
+                e.owner = e.restore = 0;
+                if (free_engage(e.id)) e.bond = 0;
+            }
+            if (binding() && e.id == incoming) {
+                e.owner = uint16_t(driver);
+                if (free_engage(incoming)) e.bond = uint16_t(driver);
+                e.restore = uint8_t(borrowing() && !before_loan_marker);
+            }
+            if (change == Change::SwapBlades && free_engage(e.id))
+                for (auto i : {from,to})
+                    if (g.blades[i] == e.id) e.bond = uint16_t(driver);
+        }
+        return expected;
+    }
     bool matches(const Roster &after, bool before_loan_marker = false) const {
         if (change != Change::Members) {
             if (!valid()) return false;
             if (identity()) return identity_matches(after);
-            auto expected = before;
             if (change == Change::Overdrive) {
+                auto expected = before;
                 --expected.overdrives;
                 if (incoming == 1050) expected.mirror_bond = uint16_t(driver);
                 for (auto &e : expected.records)
@@ -450,6 +495,7 @@ struct Plan {
                 return expected == after;
             }
             if (change == Change::Recall) {
+                auto expected = before;
                 const auto team = before.squad(incoming);
                 expected.missions[team] = 0;
                 std::fill_n(expected.mercs.begin()+6*team,6,0);
@@ -463,41 +509,7 @@ struct Plan {
                 }
                 return expected == after;
             }
-            expected.gear[driver] = blade_target();
-            if (source()) expected.gear[source()] = source_target();
-            auto &g = expected.gear[driver];
-            if (change == Change::Aegis) expected.aegis_form ^= 1;
-            if (change == Change::Linked) {
-                expected.linked_form ^= 1;
-                const auto old = before.gear[driver].blades[to];
-                for (auto &e : expected.records) {
-                    if (e.id == old) {
-                        e.owner = 0;
-                        if (driver == 1) e.restore = 0;
-                    }
-                    if (e.id == g.blades[to]) {
-                        e.owner = uint16_t(driver);
-                        e.restore = before.record(old)->restore;
-                    }
-                }
-            }
-            // 0x31a600 detaches changed slots before re-equipping them. Free
-            // Blades acquire the new bond even on a physical swap (not a lead edit).
-            for (auto &e : expected.records) {
-                if (replacing() && e.id == before.gear[driver].blades[to]) {
-                    e.owner = e.restore = 0;
-                    if (free_engage(e.id)) e.bond = 0;
-                }
-                if (binding() && e.id == incoming) {
-                    e.owner = uint16_t(driver);
-                    if (free_engage(incoming)) e.bond = uint16_t(driver);
-                    e.restore = uint8_t(borrowing() && !before_loan_marker);
-                }
-                if (change == Change::SwapBlades && free_engage(e.id))
-                    for (auto i : {from,to})
-                        if (g.blades[i] == e.id) e.bond = uint16_t(driver);
-            }
-            return after == expected;
+            return after == projected(before_loan_marker);
         }
         const auto ids = target();
         return valid() && after.editable() && after.members == ids && after.leader_id == ids[0] &&

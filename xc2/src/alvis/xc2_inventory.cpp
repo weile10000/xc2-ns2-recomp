@@ -6,6 +6,7 @@
 #include "nxrt/dispatch.h"
 #include "nxrt/log.h"
 #include "ui/xc2_codex_progress.h"
+#include "ui/xc2_party_restore.h"
 #include "ui/xc2_hub_language.h"
 #include "ui/xc2_sdf_widgets.h"
 #include "xc2_game_state.h"
@@ -701,6 +702,20 @@ struct Bridge {
     std::atomic<bool> open{false}, gear_open{false}, typing{false}, status_open{false};
     std::optional<std::variant<Replacement, arts::Plan>> replacement;
     ReplaceResult replace_result{};
+    std::optional<party_presets::Restore> restore;
+    RestoreProgress progress{};
+    Clock::time_point restore_until{};
+    bool presets_open{};
+    void stop_restore(formation::Result reason) {
+        restore.reset();
+        progress.result = reason;
+    }
+    void finish_step(formation::Result result) {
+        if (!restore) return;
+        if (result != formation::Result::Applied) { stop_restore(result); return; }
+        ++progress.completed;
+        restore_until = Clock::now() + std::chrono::seconds(3);
+    }
     std::optional<formation::Plan> lineup;
     std::array<float,3> lineup_position{};
     bool relaxed{}, menu_open{}, marker_checked{};
@@ -736,7 +751,7 @@ void update(const Native &native, uint64_t visit, bool safe, bool supported, boo
     if (!lock || (!b.open && !b.gear_open && !b.status_open && !b.tracking))
         return;
     auto now = Clock::now();
-    if (!b.lineup && !b.request && !b.loadout_request && !b.sell_request && !b.replacement && now < b.next && visit == b.lastVisit &&
+    if (!b.restore && !b.lineup && !b.request && !b.loadout_request && !b.sell_request && !b.replacement && now < b.next && visit == b.lastVisit &&
         (!b.lastBase || uint64_t(native.base) == b.lastBase))
         return;
     b.next = now + std::chrono::milliseconds(250);
@@ -760,6 +775,45 @@ void update(const Native &native, uint64_t visit, bool safe, bool supported, boo
         b.menu_open = b.status_open && live && party::formation_menu_open(native.ctx,native.mb);
         b.relaxed = b.status_open && !b.menu_open && b.gate == Gate::Ready && native.ctx &&
                     nxrt::fn_lookup(native.mb+0x308480) && (native.call(0x308480,0) & 1);
+    }
+    // Admit at most one operation per sample. An accepted native task keeps its own ticket
+    // even when the panel closes. Cancellation removes only the remaining restore queue.
+    if (b.restore && !b.lineup) {
+        using R = formation::Result;
+        auto &work = *b.restore;
+        const auto index = b.progress.completed;
+        if (!b.presets_open || !b.status_open || !live || b.epoch != work.epoch ||
+            b.request || b.sell_request || b.loadout_request || b.replacement || now > b.restore_until) {
+            b.stop_restore(R::Refused);
+            return;
+        }
+        if (b.menu_open) { b.stop_restore(R::MenuOpen); return; }
+        if (b.gate != Gate::Ready) {
+            b.stop_restore(R::Busy);
+            return;
+        }
+        codex::LiveProgressSnapshot current;
+        size_t length = nxrt::mem::is_mapped(key,arts::Extent) ? arts::Extent : codex::kFormationExtent;
+        if (!native.ctx || !nxrt::mem::is_mapped(key,length) ||
+            !codex::parse_base_progress(native.base,length,current,codex::ProgressSource::Live) ||
+            !work.matches(current,index)) {
+            b.stop_restore(R::Mismatch);
+            return;
+        }
+        if (index == work.size()) { b.stop_restore(R::Applied); return; }
+        if (index < work.edits.size()) {
+            b.lineup = work.edits[index];
+            b.ticket = ~uint64_t{};
+            b.lineup_until = now + std::chrono::seconds(2);
+        } else {
+            const auto &a = work.assignments[index-work.edits.size()];
+            const auto outcome = native.replace(a);
+            if (outcome == ReplaceResult::Applied)
+                work.expected_arts[{a.owner,a.weapon_type}] = a.after();
+            b.finish_step(outcome == ReplaceResult::Applied ? R::Applied :
+                          outcome == ReplaceResult::Mismatch ? R::Mismatch : R::Refused);
+            return;
+        }
     }
     if (b.lineup) {
         using R = formation::Result;
@@ -824,6 +878,7 @@ void update(const Native &native, uint64_t visit, bool safe, bool supported, boo
         if (b.lineup_result != R::Pending) {
             NXLOG_I("party", "formation end ticket=%llu result=%d change=%d driver=%u target=%u incoming=%u",
                     static_cast<unsigned long long>(b.ticket), int(b.lineup_result), int(p.change), p.driver, p.to, unsigned(p.incoming));
+            b.finish_step(b.lineup_result);
             b.tracking = false;
             b.lineup.reset();
             b.next = {};
@@ -2987,8 +3042,10 @@ void init(std::function<bool()> backup, std::function<std::filesystem::path()> p
     };
     ui::register_hub_module(std::move(d));
 }
-void status_active(bool open) {
+void status_active(bool open, bool presets) {
     std::lock_guard lock(bridge.mu);
+    bridge.presets_open = open && presets;
+    if (!bridge.presets_open && bridge.restore) bridge.stop_restore(formation::Result::Refused);
     if (bridge.status_open == open) return;
     bridge.status_open = open;
     if (!open && bridge.lineup && !bridge.tracking) {
@@ -3002,7 +3059,7 @@ void status_active(bool open) {
 }
 uint64_t status_epoch() {
     std::lock_guard lock(bridge.mu);
-    return bridge.status_open && !bridge.lineup && bridge.gate == Gate::Ready ? bridge.epoch : 0;
+    return bridge.status_open && !bridge.restore && !bridge.lineup && bridge.gate == Gate::Ready ? bridge.epoch : 0;
 }
 bool formation_menu_open() {
     std::lock_guard lock(bridge.mu);
@@ -3016,6 +3073,32 @@ formation::Result formation_result() {
     std::lock_guard lock(bridge.mu);
     return bridge.lineup_result;
 }
+RestoreProgress restore_progress() {
+    std::lock_guard lock(bridge.mu);
+    return bridge.progress;
+}
+void cancel_restore() {
+    std::lock_guard lock(bridge.mu);
+    if (bridge.restore) bridge.stop_restore(formation::Result::Refused);
+}
+RestoreProgress submit_restore(const party_presets::Restore &plan) {
+    using R = formation::Result;
+    std::lock_guard lock(browser_mutex);
+    if (!plan.ready() || status_epoch()!=plan.epoch || formation_menu_open()) return {R::Refused};
+    for (const auto &edit : plan.edits)
+        if (edit.epoch!=plan.epoch || edit.identity() || edit.form() || edit.direct() || !edit.valid())
+            return {R::Refused};
+    for (const auto &a : plan.assignments)
+        if (a.epoch!=plan.epoch || a.upgrade() || !a.valid()) return {R::Refused};
+    if (!browser.backup || !browser.backup()) return {R::NoBackup};
+    std::lock_guard bl(bridge.mu);
+    if (!bridge.presets_open || !bridge.status_open || bridge.menu_open || bridge.epoch!=plan.epoch ||
+        bridge.gate!=Gate::Ready || bridge.request || bridge.sell_request || bridge.loadout_request ||
+        bridge.replacement || bridge.lineup || bridge.restore) return {R::Refused};
+    bridge.restore = plan;
+    bridge.restore_until = Clock::now() + std::chrono::seconds(3);
+    return bridge.progress = {R::Pending,0};
+}
 formation::Result submit_formation(const formation::Plan &p) {
     using R = formation::Result;
     std::lock_guard lock(browser_mutex);
@@ -3024,7 +3107,7 @@ formation::Result submit_formation(const formation::Plan &p) {
     if (!browser.backup || !browser.backup()) return R::NoBackup;
     std::lock_guard bl(bridge.mu);
     if (!bridge.status_open || bridge.epoch != p.epoch || bridge.gate != Gate::Ready ||
-        bridge.request || bridge.sell_request || bridge.loadout_request || bridge.replacement || bridge.lineup)
+        bridge.request || bridge.sell_request || bridge.loadout_request || bridge.replacement || bridge.lineup || bridge.restore)
         return R::Refused;
     bridge.lineup = p;
     bridge.ticket = ~uint64_t{};
@@ -3042,7 +3125,7 @@ template <typename T> static ReplaceResult submit_status(const T &p) {
     if (!browser.backup || !browser.backup()) return ReplaceResult::NoBackup;
     std::lock_guard bl(bridge.mu);
     if (!bridge.status_open || bridge.epoch != p.epoch || bridge.gate != Gate::Ready ||
-        bridge.request || bridge.sell_request || bridge.loadout_request || bridge.replacement || bridge.lineup)
+        bridge.request || bridge.sell_request || bridge.loadout_request || bridge.replacement || bridge.lineup || bridge.restore)
         return ReplaceResult::Refused;
     bridge.replacement = p;
     bridge.replace_until = Clock::now() + std::chrono::seconds(2);

@@ -8,6 +8,7 @@
 #include "nxrt/abi.h"
 #include "ui/xc2_quick_hub.h"
 
+namespace xc2::party_presets { struct Restore; }
 namespace xc2::inventory {
 void init(std::function<bool()> backup, std::function<std::filesystem::path()> preferences,
           std::function<bool()> logos_enabled = [] { return false; });
@@ -23,7 +24,14 @@ struct Replacement {
     bool operator==(const Replacement &) const = default;
 };
 enum class ReplaceResult { Idle, Pending, Refused, NoBackup, Applied, Mismatch };
-void status_active(bool open);
+void status_active(bool open, bool presets = false);
+struct RestoreProgress {
+    formation::Result result{};
+    size_t completed{};
+};
+RestoreProgress submit_restore(const party_presets::Restore &plan);
+RestoreProgress restore_progress();
+void cancel_restore();
 uint64_t status_epoch();
 bool formation_menu_open();
 bool blade_relaxed(uint64_t epoch);

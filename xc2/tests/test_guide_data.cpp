@@ -2,7 +2,7 @@
 // Synthetic host tests, no game archive required.
 #include "../src/ui/xc2_codex_progress.h"
 #include "../src/ui/xc2_party_comparison.h"
-#include "../src/ui/xc2_party_presets.h"
+#include "../src/ui/xc2_party_restore.h"
 #include <chrono>
 #include "../src/saves/xc2_travel_sequence.h"
 #include "../src/ui/xc2_fitting.h"
@@ -1994,6 +1994,119 @@ static void test_fitting_status() {
     assert(w.preview(sc) == &sc.weapons[0]);
 }
 
+static void test_party_restore() {
+    using namespace xc2::party_presets;
+    using namespace xc2::formation;
+    xc2::codex::LiveProgressSnapshot live;
+    live.valid=live.in_game=true;
+    auto &r=live.roster;
+    r.members={1,2,3,4,6};
+    r.leader_kind=3;
+    r.leader_id=r.control[0]=1;
+    r.scenario=8000;
+    r.unlocked=3;
+    r.gear[1]={0,{1001,0,0,1002,1003},{1,0,0,1,1}};
+    r.gear[2]={0,{1004,1015},{2,2}};
+    r.gear[3]={0,{1010},{3}};
+    r.gear[4]={0,{1005,1006,1007},{4,4,4}};
+    r.gear[6]={0,{1009},{6}};
+    for (auto id:r.members) if (id) {
+        live.driver_status[id]={};
+        for (auto b:r.gear[id].blades) if (b) {
+            live.blade_status[b].bonded_driver=id;
+            r.records.push_back({b,1,id,id,uint16_t(b-(b>=1014 ? 994 : 1001))});
+        }
+    }
+    const auto original=capture(live,{},"fixture").value();
+    world::Index db;
+    auto plan=[&](const Preset &p){ return plan_restore(p,live,db,7,true); };
+    assert(!plan(original).ready() && plan(original).issue==Issue::None);
+    auto p=original;
+    unsigned permutations=0;
+    do {
+        p.leader_id=p.members[0];
+        auto check=plan(p);
+        assert(check.issue==Issue::None && check.target.members==p.members);
+        auto projected=r;
+        for (auto &step:check.edits) {
+            assert(step.before==projected && step.valid() && step.change==Change::Members);
+            projected=step.projected();
+            assert(step.matches(projected));
+        }
+        ++permutations;
+    } while (std::next_permutation(p.members.begin(),p.members.begin()+5));
+    assert(permutations==120);
+    p=original;
+    auto &tora=p.drivers[3];
+    do {
+        for (uint16_t i=0;i<3;++i) {
+            tora.lead=i;
+            auto check=plan(p);
+            assert(check.issue==Issue::None && check.target.gear[4].slot==i &&
+                   check.target.gear[4].blades==tora.blades);
+        }
+    } while (std::next_permutation(tora.blades.begin(),tora.blades.begin()+3));
+    p=original;
+    p.drivers[0].blades[1]=1015;
+    p.drivers[0].lead=1;
+    p.drivers[1].blades[1]=0;
+    auto loan=plan(p);
+    assert(loan.ready() && loan.edits.size()==1 && loan.edits[0].borrowing());
+    assert(loan.target.record(1015)->restore && loan.target.gear[1].slot==1);
+    auto before=r;
+    r=loan.target;
+    auto back=plan(original);
+    assert(back.ready() && back.target==before);
+    r=before;
+    r.mercs[0]=1015;
+    assert(plan(p).issue==Issue::Blade && !plan(p).size());
+    r=before;
+    p=original;
+    p.drivers[1].blades[2]=1015;
+    assert(plan(p).issue==Issue::Blade);
+    p.drivers[1].blades[1]=0;
+    auto move=plan(p);
+    assert(move.ready() && move.edits.size()==2 && move.target.gear[2].blades[2]==1015);
+    p=original;
+    p.nia_state=1;
+    assert(plan(p).issue==Issue::Identity);
+    p=original;
+    p.aegis=1;
+    assert(plan(p).issue==Issue::Form);
+    p=original;
+    p.members[3]=1;
+    assert(plan(p).issue==Issue::Members);
+    p=original;
+    p.drivers[0].id=65535;
+    assert(plan(p).issue==Issue::Members);
+    p=original;
+    p.drivers[0].lead=65535;
+    assert(plan(p).issue==Issue::Form);
+    p=original;
+    auto &ds=live.driver_status[1];
+    ds.arts[1]={1,2,3};
+    ds.wp[1]=100;
+    db.arts_by_weapon[{1,1}]={1,2,3,4};
+    p.drivers[0].sets={{1,{4,2,3}}};
+    assert(plan(p).issue==Issue::Arts);
+    ds.art_levels.fill(1);
+    auto a=plan(p);
+    assert(a.assignments.size()==1 && !a.assignments.front().upgrade() && !a.assignments.front().cost);
+    assert(a.matches(live,0));
+    ds.wp[1]++;
+    assert(!a.matches(live,0));
+    ds.wp[1]--;
+    ds.art_levels[4]=2;
+    assert(!a.matches(live,0));
+    ds.art_levels[4]=1;
+    ds.arts[1]={3,2,1};
+    assert(!a.matches(live,0));
+    p.drivers[0].sets={{1,{4,4,3}}};
+    assert(plan(p).issue==Issue::Arts);
+    p.drivers[0].sets={{1,{5,2,3}}};
+    assert(plan(p).issue==Issue::Arts);
+}
+
 static void test_party_presets() {
     using namespace xc2::party_presets;
     namespace fs = std::filesystem;
@@ -2048,6 +2161,7 @@ static void test_party_presets() {
 }
 
 int main() {
+    test_party_restore();
     test_party_presets();
     test_fitting_status();
     test_gathering_rank();

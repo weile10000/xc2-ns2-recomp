@@ -45,7 +45,7 @@ std::string xc2::nav::ArchiveTable::text(uint32_t, const char *) const {
 }
 static uint32_t mode[3]{};
 static uint64_t object = reinterpret_cast<uint64_t>(mode);
-static uint32_t data[xc2::codex::kBaseOffNgPlus / 4 + 1]{};
+static uint32_t data[xc2::arts::Extent / 4 + 1]{};
 static auto base = reinterpret_cast<uint8_t *>(data);
 static uint32_t mock_guest_stack[64]{};
 bool is_mock_stack(uint64_t p) {
@@ -654,6 +654,78 @@ int main() {
     put(kBaseOffBladeTable+4, 2);
     assert(!read_party(base).editable());
     put(kBaseOffBladeTable+4, 1);
+    {
+        // Restore one member swap then three Arts assignments. The ticket must retire
+        // before the first assignment. A changed menu, visit or stale group stops the queue.
+        using namespace xc2::party_presets;
+        status_active(true,true);
+        Slots begin{4,5,6}, end{7,6,4};
+        std::memcpy(base+off,begin.data(),12);
+        LiveProgressSnapshot live;
+        assert(parse_base_progress(base,sizeof(data),live,ProgressSource::Live));
+        auto target=capture(live,{},"Party");
+        assert(target);
+        std::swap(target->members[0],target->members[1]);
+        target->leader_id=2;
+        target->drivers.front().sets={{1,end}};
+        xc2::guide::world::Index db;
+        db.arts_by_weapon[{1,1}]={4,5,6,7};
+        auto batch=plan_restore(*target,live,db,status_epoch(),false);
+        assert(batch.ready() && batch.edits.size()==1 && batch.assignments.size()==3);
+        const unsigned edits_before=native_changes;
+        const auto wp_before=data[off/4+3];
+        ok=false;
+        assert(submit_restore(batch).result==F::NoBackup);
+        ok=true;
+        assert(submit_restore(batch).result==F::Pending);
+        menu=true;
+        tick();
+        assert(restore_progress().result==F::MenuOpen && !submitted);
+        menu=false;
+        tick();
+        assert(submit_restore(batch).result==F::Pending);
+        put(kBaseOffScenarioFlag,4001);
+        tick();
+        assert(restore_progress().result==F::Mismatch && !submitted);
+        put(kBaseOffScenarioFlag,4000);
+        for (int attempt=0; attempt<3; ++attempt) {
+            tick();
+            assert(submit_restore(batch).result==F::Pending);
+            assert(submit_restore(batch).result==F::Refused);
+            tick();
+            assert(bridge.tracking && submitted==unsigned(attempt+1));
+            waiting=true;
+            tick();
+            assert(native_changes==edits_before);
+            if (!attempt) status_active(false);
+            put(party_off,2);
+            put(party_off+6,1);
+            put(party_off+64,2);
+            waiting=false;
+            tick();
+            if (!attempt) {
+                assert(!bridge.tracking && restore_progress().result==F::Refused);
+                status_active(true,true);
+            } else if (attempt==1) {
+                assert(restore_progress().completed==1);
+                data[off/4]=7;
+                tick();
+                assert(restore_progress().result==F::Mismatch && native_changes==edits_before);
+                data[off/4]=4;
+            } else {
+                for (int i=0;i<4;++i) tick();
+                assert(restore_progress().result==F::Applied && restore_progress().completed==4);
+                assert(native_changes==edits_before+3 && !std::memcmp(base+off,end.data(),12));
+                assert(data[off/4+3]==wp_before && base[level(1,4)]==2);
+            }
+            put(party_off,1);
+            put(party_off+6,2);
+            put(party_off+64,1);
+        }
+        submitted=0;
+        status_active(true);
+        tick();
+    }
     ok = false;
     assert(submit_formation(plan) == F::NoBackup);
     ok = true;

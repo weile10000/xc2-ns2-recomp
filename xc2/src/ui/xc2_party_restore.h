@@ -1,0 +1,203 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+#pragma once
+#include "xc2_party_presets.h"
+
+namespace xc2::party_presets {
+enum class Issue { None, Field, Members, Identity, Form, Blade, Slots, Arts, Leader };
+using WeaponKey = std::pair<uint32_t,uint32_t>;
+struct Restore {
+    uint64_t epoch{};
+    Issue issue{};
+    unsigned subject{};
+    formation::Block block{};
+    std::vector<formation::Plan> edits;
+    std::vector<arts::Plan> assignments;
+    formation::Roster target;
+    std::vector<Blade> identities;
+    std::map<WeaponKey,arts::Slots> expected_arts;
+    size_t size() const { return edits.size()+assignments.size(); }
+    bool ready() const { return epoch && issue == Issue::None && size(); }
+    bool changes_free_bond() const {
+        using namespace formation;
+        for (const auto &step : edits) {
+            if (step.change == Change::Members || step.change == Change::LeadBlade) continue;
+            const auto &slots = step.before.gear[step.driver].blades;
+            if (free_engage(step.incoming) || free_engage(slots[step.to]) ||
+                (step.change == Change::SwapBlades && free_engage(slots[step.from]))) return true;
+        }
+        return false;
+    }
+
+    // Recheck the complete party and every saved weapon group before each write, including
+    // groups that required no action during planning. The native setters check rank and WP.
+    bool matches(const codex::LiveProgressSnapshot &live, size_t completed) const {
+        if (!live.valid || !live.in_game || live.is_torna || completed > size()) return false;
+        const auto &expected = completed < edits.size() ? edits[completed].before : target;
+        if (live.roster != expected) return false;
+        for (const auto &b : identities) if (!identifiable(live,b)) return false;
+        for (const auto &a : assignments) {
+            auto d = live.driver_status.find(uint16_t(a.owner));
+            if (d == live.driver_status.end() || !a.valid() || d->second.art_levels[a.art] != a.rank) return false;
+            auto wp = d->second.wp.find(uint8_t(a.weapon_type));
+            if (wp == d->second.wp.end() || wp->second != a.wp) return false;
+        }
+        for (const auto &[key,slots] : expected_arts) {
+            auto d = live.driver_status.find(uint16_t(key.first));
+            if (d == live.driver_status.end()) return false;
+            auto group = d->second.arts.find(uint8_t(key.second));
+            if (group == d->second.arts.end() || group->second != slots) return false;
+        }
+        return true;
+    }
+};
+
+inline Restore plan_restore(const Preset &p, const codex::LiveProgressSnapshot &live,
+                            const guide::world::Index &db, uint64_t epoch, bool relaxed) {
+    using namespace formation;
+    Restore result;
+    auto reject = [](Issue why, unsigned id=0, Block block=Block::None) {
+        Restore failed;
+        failed.issue=why;
+        failed.subject=id;
+        failed.block=block;
+        return failed;
+    };
+    auto r = live.roster;
+    if (!epoch || !live.valid || !live.in_game || live.is_torna || !r.editable()) return reject(Issue::Field);
+    if (p.nia_id != r.nia_driver_id || p.nia_state != r.nia_driver_state) return reject(Issue::Identity);
+    if (p.aegis != r.aegis_form || p.linked != r.linked_form) return reject(Issue::Form);
+    if (p.leader_kind != 3 || (p.leader_id && p.leader_id != p.members[0]) || p.secondary_id ||
+        (p.secondary_kind && p.secondary_kind != 3)) return reject(Issue::Leader);
+
+    // A preset file is untrusted. Only accept the same set of present Drivers, with exactly
+    // one definition per Driver and per Blade. Never substitute a recycled Common Blade ID.
+    std::set<uint16_t> ids, blades;
+    for (size_t i=0;i<p.members.size();++i) {
+        auto id = p.members[i];
+        if (bool(id) != bool(r.members[i])) return reject(Issue::Members,id);
+        if (id && (!ids.insert(id).second || std::find(r.members.begin(),r.members.end(),id)==r.members.end()))
+            return reject(Issue::Members,id);
+    }
+    for (const auto &d : p.drivers) {
+        if (!ids.erase(d.id) || !live.driver_status.contains(d.id)) return reject(Issue::Members,d.id);
+        const auto &g = r.gear[d.id];
+        if (d.blades[3]!=g.blades[3] || d.blades[4]!=g.blades[4] ||
+            d.lead>=d.blades.size() || !d.blades[d.lead] || (d.lead>=3 && d.lead!=g.slot &&
+            !(d.id==1 && d.lead==3 && r.aegis_form==1))) return reject(Issue::Form,d.id);
+        for (auto bid : d.blades)
+            if (bid && (bid<1001 || bid>1422 || !blades.insert(bid).second)) return reject(Issue::Blade,bid);
+    }
+    if (!ids.empty()) return reject(Issue::Members);
+    for (auto &b : p.blades) {
+        if (!blades.erase(b.id) || !identifiable(live,b)) return reject(Issue::Blade,b.id);
+        const auto *e = r.record(b.id);
+        if (!e || e->state!=1 || r.dispatched(b.id)) return reject(Issue::Blade,b.id,Block::Unavailable);
+        if (!free_engage(b.id) && e->bond!=b.bond) return reject(Issue::Blade,b.id,Block::Bond);
+    }
+    if (!blades.empty()) return reject(Issue::Blade,*blades.begin());
+    result.epoch=epoch;
+    result.identities=p.blades;
+    auto append = [&](Plan step) {
+        if (!step.valid()) return false;
+        r=step.projected();
+        result.edits.push_back(std::move(step));
+        return true;
+    };
+    auto swap = [&](unsigned a, unsigned b) { return append({epoch,r,a,b}); };
+    for (unsigned i=0;i<p.members.size();++i) {
+        if (r.members[i]==p.members[i]) continue;
+        unsigned j=unsigned(std::find(r.members.begin(),r.members.end(),p.members[i])-r.members.begin());
+        if (i<3) {
+            if (!swap(i,j)) return reject(Issue::Leader);
+        } else {
+            // Two reserves cannot be exchanged directly. Use a non-leader active slot if possible.
+            const unsigned via = r.members[1] ? 1 : 0;
+            if (!swap(via,i) || !swap(via,j) || !swap(via,i)) return reject(Issue::Members);
+        }
+    }
+
+    // Each pass fixes a slot or a lead, or frees a misplaced Blade for an empty slot.
+    // Never recruit a temporary Blade, change identity, recall a Merc team or use a Protocol.
+    auto next = [&]() -> bool {
+        for (const auto &d : p.drivers) {
+            const auto &g = r.gear[d.id];
+            for (unsigned i=0;i<3;++i) {
+                if (!d.blades[i] || !g.blades[i] || g.blades[i]==d.blades[i]) continue;
+                for (unsigned j=0;j<3;++j)
+                    if (g.blades[j]==d.blades[i] && append({epoch,r,j,i,Change::SwapBlades,d.id})) return true;
+            }
+            const auto lead = d.lead==3 ? r.pyra_slot() : unsigned(d.lead);
+            if (lead<3 && d.lead!=g.slot && g.blades[lead]==d.blades[lead] &&
+                r.normal_lead(d.id)!=lead && append({epoch,r,r.normal_lead(d.id),lead,Change::LeadBlade,d.id}))
+                return true;
+        }
+        // Try a two-ended transfer before detaching its source in a separate operation.
+        for (bool transfer : {true,false}) for (const auto &d : p.drivers) {
+            const auto &g = r.gear[d.id];
+            for (unsigned i=0;i<3;++i) {
+                const auto id = d.blades[i];
+                if (!id || id==g.blades[i]) continue;
+                const auto *e = r.record(id);
+                if (!e || e->owner==d.id || bool(e->owner)!=transfer) continue;
+                Plan edit{epoch,r,0,i,d.lead==i ? Change::EngageLead : Change::Engage,d.id,id,relaxed};
+                if (append(edit)) return true;
+                result.block=edit.check();
+                result.subject=d.id;
+            }
+        }
+        for (const auto &d : p.drivers) {
+            const auto &g = r.gear[d.id];
+            for (unsigned i=0;i<3;++i) {
+                auto id=g.blades[i];
+                if (!id || id==d.blades[i]) continue;
+                auto at=std::find(d.blades.begin(),d.blades.begin()+3,id);
+                if (d.blades[i] && (at==d.blades.begin()+3 || g.blades[at-d.blades.begin()])) continue;
+                Plan edit{epoch,r,0,i,Change::Remove,d.id,0,relaxed};
+                if (append(edit)) return true;
+                result.block=edit.check();
+                result.subject=d.id;
+            }
+        }
+        return false;
+    };
+    while (result.edits.size()<64 && next()) {}
+    for (const auto &d : p.drivers) {
+        const auto &g = r.gear[d.id];
+        if (g.blades!=d.blades || g.slot!=d.lead || !r.editable())
+            return reject(Issue::Slots,d.id,result.subject==d.id ? result.block : Block::None);
+    }
+    result.block=Block::None;
+    result.subject=0;
+    result.target=std::move(r);
+    for (const auto &d : p.drivers) {
+        const auto &ds=live.driver_status.at(d.id);
+        for (const auto &set : d.sets) {
+            const auto wt=set.weapon;
+            const WeaponKey key{d.id,wt};
+            if (!arts::table(d.id,wt) || !ds.arts.contains(wt) ||
+                !result.expected_arts.emplace(key,ds.arts.at(wt)).second) return reject(Issue::Arts,d.id);
+            auto slots=ds.arts.at(wt);
+            if (slots==set.slots) continue;
+            auto it=db.arts_by_weapon.find(key);
+            if (it==db.arts_by_weapon.end() || !ds.wp.contains(wt)) return reject(Issue::Arts,d.id);
+            const auto &group=it->second;
+            auto learned = [&](uint32_t id) {
+                return arts::level(d.id,id) && ds.art_levels[id]>=1 && ds.art_levels[id]<=5 &&
+                       std::find(group.begin(),group.end(),id)!=group.end();
+            };
+            for (unsigned i=0;i<3;++i) {
+                auto id=set.slots[i];
+                if (!learned(id) || !learned(ds.arts.at(wt)[i]) ||
+                    std::count(set.slots.begin(),set.slots.end(),id)!=1) return reject(Issue::Arts,d.id);
+                if (slots[i]==id) continue;
+                arts::Plan edit{epoch,d.id,wt,id,ds.art_levels[id],ds.wp.at(wt),0,slots,i};
+                if (!edit.valid()) return reject(Issue::Arts,d.id);
+                result.assignments.push_back(edit);
+                slots=edit.after();
+            }
+            if (slots!=set.slots) return reject(Issue::Arts,d.id);
+        }
+    }
+    return result;
+}
+} // namespace xc2::party_presets
