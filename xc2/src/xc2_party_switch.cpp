@@ -1127,6 +1127,14 @@ void register_hook(uint64_t rva, nxrt::GuestFn wrapper, nxrt::GuestFn& orig_out,
 
 }  // namespace
 
+bool formation_menu_open(::Ctx *ctx, uint64_t mb) {
+    // Menu polling in the leader hotkey hook may be disabled.
+    if (ctx && mb && mb == g_main_base && nxrt::fn_lookup(mb+0x3e1300) &&
+        nxrt::fn_lookup(mb+0x7891c0) && nxrt::fn_lookup(mb+0x7892a0))
+        update_game_menu_state(ctx);
+    return g_game_menu_open;
+}
+
 bool formation_position(::Ctx *ctx, uint64_t mb, std::array<float,3> &pos) {
     if (!ctx || !mb || mb != g_main_base) return false;
     auto copy = *ctx;
@@ -1149,7 +1157,8 @@ formation::Result enqueue_formation(::Ctx *ctx, uint64_t mb, const formation::Pl
     const auto req = request_buffer_below_sp(ctx);
     if (!req) return R::Refused;
     update_game_menu_state(ctx);
-    if (!is_cycle_state_ready(false) || g_restore_pending.load() || g_cycle_req.load()) return R::Busy;
+    if (g_game_menu_open) return R::MenuOpen;
+    if (!is_cycle_state_ready(true) || g_restore_pending.load() || g_cycle_req.load()) return R::Busy;
     // Run native probes on a copy. Reserve the entire request and actor handle above guest SP.
     auto copy = *ctx;
     auto *c = &copy;
@@ -1186,6 +1195,8 @@ formation::Result enqueue_formation(::Ctx *ctx, uint64_t mb, const formation::Pl
                    probe(0x52ca20,in,plan.driver))) return R::Refused;
         if (out) {
             const auto code = probe(0x52ca20,out);
+            NXLOG_I("party", "Blade release driver=%u slot=%u out=%u in=%u restriction=%u",
+                    plan.driver, plan.to, unsigned(out), unsigned(in), code);
             if (code && (code != 3 || !plan.permits_last(probe(0x308480) & 1, probe(0x308b00) & 1)))
                 return R::Refused;
         }

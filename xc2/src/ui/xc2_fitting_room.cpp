@@ -1706,6 +1706,8 @@ struct StandaloneWardrobePanel {
         case PartyResult::Refused: return tr("状态变化或请求失效，请重新选择", "State changed. Select again");
         case PartyResult::Busy: return tr("场景或任务忙，请稍后再试", "Field or task busy. Try later");
         case PartyResult::Locked: return tr("剧情限制，暂不能更换队长", "Leader locked by story");
+        case PartyResult::MenuOpen: return tr("请退出原生菜单，回到大地图再操作", "Close the game menu and return to the field");
+        case PartyResult::PositionUnverified: return tr("配置已生效，请核对现场位置", "Applied. Check field position");
         case PartyResult::NoPosition: return tr("无法定位操控角色，未提交", "No field position. No changes");
         default: return "";
         }
@@ -1736,11 +1738,13 @@ struct StandaloneWardrobePanel {
         const float y = 113.f + 26.f*std::max(1, last/3);
         const Rect primary{x, box.y+(y+154)*s, (w-6*s)*.5f, 24*s};
         const Rect secondary{x+primary.w+6*s, primary.y, primary.w, primary.h};
-        const auto epoch = live.in_game ? xc2::inventory::status_epoch() : 0;
+        const bool menu_open = xc2::inventory::formation_menu_open();
+        const auto epoch = live.in_game && !menu_open ? xc2::inventory::status_epoch() : 0;
         const auto now = std::chrono::steady_clock::now();
         const auto pos = owner ? unsigned(std::find(ids.begin(), ids.end(), owner)-ids.begin()) : 10u;
         const bool selectable = pos < ids.size() && epoch && party.editable();
         if (lineup.result == PartyResult::Pending) lineup.result = xc2::inventory::formation_result();
+        if (!menu_open && lineup.result == PartyResult::MenuOpen) lineup.result = PartyResult::Idle;
         if (lineup.plan && (lineup.plan->before != party || lineup.plan->epoch != epoch ||
                             now > lineup.expires || (lineup.result == PartyResult::Review && pos != lineup.plan->from))) {
             lineup = {};
@@ -1829,7 +1833,9 @@ struct StandaloneWardrobePanel {
             ui::sdf::mini_pill(c, secondary, tr("取消", "Cancel"), false, alpha);
             return;
         }
-        if (*party_message(lineup.result)) {
+        if (menu_open) {
+            label(y+131, kWarn, party_message(PartyResult::MenuOpen));
+        } else if (*party_message(lineup.result)) {
             label(y+131, lineup.result == PartyResult::Applied ? kMint : kWarn, party_message(lineup.result));
         } else if (moving) {
             label(y+131, kGold, name(ids[lineup.plan->from], true) +
@@ -1984,10 +1990,12 @@ struct StandaloneWardrobePanel {
         }
         auto &edit = page.edit;
         const auto &party = live.roster;
-        const auto epoch = live.in_game ? xc2::inventory::status_epoch() : 0;
+        const bool menu_open = xc2::inventory::formation_menu_open();
+        const auto epoch = live.in_game && !menu_open ? xc2::inventory::status_epoch() : 0;
         const bool relaxed = xc2::inventory::blade_relaxed(epoch);
         const auto now = std::chrono::steady_clock::now();
         if (edit.result == PartyResult::Pending) edit.result = xc2::inventory::formation_result();
+        if (!menu_open && edit.result == PartyResult::MenuOpen) edit.result = PartyResult::Idle;
         if (edit.plan && (edit.plan->epoch != epoch || edit.plan->before != party ||
                           edit.plan->native_relaxed != relaxed || now > edit.expires)) {
             edit = {};
@@ -2066,7 +2074,7 @@ struct StandaloneWardrobePanel {
                 }
             } else {
                 const auto g = p.blade_target();
-                const auto action = p.change == Change::SwapBlades ? tr("交换槽位", "Swap slots") :
+                const auto action = p.change == Change::SwapBlades ? tr("交换槽位，首发不变", "Swap slots, keep lead") :
                                     p.change == Change::Remove ? tr("卸下", "Disengage") :
                                     p.change == Change::EngageLead ? tr("绑定并首发", "Engage as lead") :
                                     p.binding() ? tr("绑定", "Engage") : tr("更改首发", "Change lead");
@@ -2183,7 +2191,7 @@ struct StandaloneWardrobePanel {
             const auto action = idle ? (i ? Change::EngageLead : Change::Engage) :
                                 i == 0 ? Change::LeadBlade : i == 1 ? Change::SwapBlades : Change::Remove;
             const char *name = idle ? (i ? tr("绑定并首发","Engage as lead") : tr("绑定","Engage")) :
-                               i == 0 ? tr("设为首发","Set lead") : i == 1 ? tr("交换槽位","Swap") :
+                               i == 0 ? tr("设为首发","Set lead") : i == 1 ? tr("交换（保留首发）","Swap (keep lead)") :
                                tr("卸下","Disengage");
             const bool pick = idle || action == Change::SwapBlades;
             formation::Plan plan{epoch,party,action == Change::LeadBlade ? g.slot : slot,
@@ -2205,7 +2213,8 @@ struct StandaloneWardrobePanel {
                 return;
             }
         }
-        if (*party_message(edit.result))
+        if (menu_open) label(0,h-28,w,kWarn,party_message(PartyResult::MenuOpen));
+        else if (*party_message(edit.result))
             label(0,h-28,w,edit.result == PartyResult::Applied ? kMint : kWarn,party_message(edit.result));
         else if (!epoch || !party.editable())
             label(0,h-28,w,kDim,tr("只读 · 请在安全的本篇场景操作", "Read only · requires a safe field"));

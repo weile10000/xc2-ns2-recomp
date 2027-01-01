@@ -66,7 +66,10 @@ static bool compatible = true, debit = true;
 static bool waiting;
 static unsigned submitted;
 static float drift;
+static bool menu, missing_actor;
+bool xc2::party::formation_menu_open(Ctx *, uint64_t) { return menu; }
 bool xc2::party::formation_position(Ctx *, uint64_t, std::array<float,3> &pos) {
+    if (missing_actor) return false;
     pos = {drift,0,0};
     return true;
 }
@@ -728,6 +731,19 @@ int main() {
     assert(formation_result() == F::Applied && submitted == 5);
     tick();
     const xc2::formation::Plan drop{status_epoch(), read_party(base), 1, 1, Change::Remove, 2};
+    menu = true;
+    tick();
+    const int previous_backups = backups;
+    assert(formation_menu_open() && submit_formation(drop) == F::MenuOpen);
+    assert(backups == previous_backups && submitted == 5);
+    menu = false;
+    tick();
+    assert(submit_formation(drop) == F::Pending);
+    menu = true; // menu opened between confirmation and the next game update
+    tick();
+    assert(formation_result() == F::MenuOpen && submitted == 5);
+    menu = false;
+    tick();
     assert(submit_formation(drop) == F::Pending);
     tick();
     put(second+20, 0);
@@ -743,7 +759,31 @@ int main() {
     put(second+16, 0);
     drift = 100.f;
     tick();
-    assert(formation_result() == F::Mismatch && submitted == 7);
+    assert(formation_result() == F::PositionUnverified && submitted == 7);
+    drift = 0;
+    tick();
+    const xc2::formation::Plan refill{status_epoch(),read_party(base),3,1,Change::EngageLead,2,1111};
+    assert(submit_formation(refill) == F::Pending);
+    tick();
+    put(second+20, 1111);
+    put(second+16, 1);
+    put(elma+2, 2);
+    put(elma+4, 2);
+    missing_actor = true;
+    tick();
+    assert(formation_result() == F::Pending && submitted == 8);
+    missing_actor = false;
+    tick();
+    assert(formation_result() == F::Applied && submitted == 8);
+    tick();
+    assert(submit_formation(drop) == F::Pending);
+    tick();
+    put(second+20, 0);
+    put(second+16, 2);
+    put(elma+2, 0);
+    put(elma+4, 0);
+    tick();
+    assert(formation_result() == F::Applied && submitted == 9);
     status_active(false);
 
     mode[2] = 1;

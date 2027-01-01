@@ -256,5 +256,5 @@ inline bool prepare(uint8_t *req, const Plan &p) {
     return true;
 }
 
-enum class Result { Idle, Review, Pending, Refused, NoBackup, Applied, Mismatch, Busy, Locked, NoPosition };
+enum class Result { Idle, Review, Pending, Refused, NoBackup, Applied, Mismatch, Busy, Locked, NoPosition, MenuOpen, PositionUnverified };
 } // namespace xc2::formation

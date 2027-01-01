@@ -742,7 +742,8 @@ struct Bridge {
     ReplaceResult replace_result{};
     std::optional<formation::Plan> lineup;
     std::array<float,3> lineup_position{};
-    bool relaxed{};
+    bool relaxed{}, menu_open{};
+    Clock::time_point position_until{};
     std::atomic<bool> tracking{false}; // Keep polling an accepted task even after F2 closes.
     uint32_t ticket{};
     formation::Result lineup_result{};
@@ -794,9 +795,11 @@ void update(const Native &native, uint64_t visit, bool safe, bool supported, boo
              : nxrt::cheats::loaded_count() ? Gate::Conflict
              : !native.ready()              ? Gate::Unsupported
                                             : Gate::Ready;
-    if (!b.tracking)
-        b.relaxed = b.status_open && b.gate == Gate::Ready && native.ctx &&
+    if (!b.tracking) {
+        b.menu_open = b.status_open && live && party::formation_menu_open(native.ctx,native.mb);
+        b.relaxed = b.status_open && !b.menu_open && b.gate == Gate::Ready && native.ctx &&
                     nxrt::fn_lookup(native.mb+0x308480) && (native.call(0x308480,0) & 1);
+    }
     if (b.lineup) {
         using R = formation::Result;
         const auto &p = *b.lineup;
@@ -806,28 +809,37 @@ void update(const Native &native, uint64_t visit, bool safe, bool supported, boo
             // A missing ticket is meaningful only after successful admission on this visit.
             if (!same) b.lineup_result = R::Mismatch;
             else if (!(native.call(0x641640, b.ticket) & 1)) {
-                bool verified = p.matches(codex::read_party(native.base));
-                if (verified && p.change != formation::Change::Members) {
+                // The slots may already be correct while field actors are still being recreated.
+                // Only poll for the actor. Never resubmit a completed party change.
+                if (!p.matches(codex::read_party(native.base))) b.lineup_result = R::Mismatch;
+                else if (p.change == formation::Change::Members) b.lineup_result = R::Applied;
+                else {
                     std::array<float,3> pos{};
-                    verified = party::formation_position(native.ctx, native.mb, pos);
-                    float distance2 = 0;
-                    for (unsigned i = 0; i < pos.size(); ++i) {
-                        const float delta = pos[i] - b.lineup_position[i];
-                        distance2 += delta*delta;
-                    }
-                    NXLOG_I("party", "Blade edit position valid=%d delta2=%.3f", int(verified), distance2);
-                    verified = verified && distance2 <= 25.f;
+                    if (party::formation_position(native.ctx, native.mb, pos)) {
+                        float distance2 = 0;
+                        for (unsigned i = 0; i < pos.size(); ++i) {
+                            const float delta = pos[i] - b.lineup_position[i];
+                            distance2 += delta*delta;
+                        }
+                        NXLOG_I("party", "Blade edit position delta2=%.3f", distance2);
+                        b.lineup_result = distance2 <= 25.f ? R::Applied : R::PositionUnverified;
+                    } else if (b.position_until == Clock::time_point{}) {
+                        b.position_until = now + std::chrono::seconds(2);
+                        NXLOG_I("party", "Blade slots verified, waiting for control actor");
+                    } else if (now >= b.position_until) b.lineup_result = R::PositionUnverified;
                 }
-                b.lineup_result = verified ? R::Applied : R::Mismatch;
             } else if (now > b.lineup_until) b.lineup_result = R::Mismatch;
         } else {
             const bool ready = same && b.status_open && b.gate == Gate::Ready && now <= b.lineup_until &&
                                !b.request && !b.sell_request && !b.loadout_request && !b.replacement &&
                                (!p.replacing() || p.native_relaxed == b.relaxed) &&
                                codex::read_party(native.base) == p.before;
-            b.lineup_result = ready ? party::enqueue_formation(native.ctx, native.mb, p, b.ticket, b.lineup_position) : R::Refused;
+            if (b.menu_open) b.lineup_result = R::MenuOpen;
+            else b.lineup_result = ready ? party::enqueue_formation(native.ctx, native.mb, p, b.ticket,
+                                                                     b.lineup_position) : R::Refused;
             if (b.lineup_result == R::Pending) {
                 b.tracking = true;
+                b.position_until = {};
                 b.lineup_until = now + std::chrono::seconds(30);
                 NXLOG_I("party", "formation accepted ticket=%u change=%d driver=%u slots=%u/%u",
                         b.ticket, int(p.change), p.driver, p.from, p.to);
@@ -835,7 +847,8 @@ void update(const Native &native, uint64_t visit, bool safe, bool supported, boo
         }
         b.gate = Gate::Busy;
         if (b.lineup_result != R::Pending) {
-            NXLOG_I("party", "formation end ticket=%u result=%d", b.ticket, int(b.lineup_result));
+            NXLOG_I("party", "formation end ticket=%u result=%d change=%d driver=%u target=%u incoming=%u",
+                    b.ticket, int(b.lineup_result), int(p.change), p.driver, p.to, unsigned(p.incoming));
             b.tracking = false;
             b.lineup.reset();
             b.next = {};
@@ -3016,6 +3029,10 @@ uint64_t status_epoch() {
     std::lock_guard lock(bridge.mu);
     return bridge.status_open && !bridge.lineup && bridge.gate == Gate::Ready ? bridge.epoch : 0;
 }
+bool formation_menu_open() {
+    std::lock_guard lock(bridge.mu);
+    return bridge.status_open && bridge.menu_open;
+}
 bool blade_relaxed(uint64_t epoch) {
     std::lock_guard lock(bridge.mu);
     return epoch && epoch == bridge.epoch && bridge.relaxed;
@@ -3027,6 +3044,7 @@ formation::Result formation_result() {
 formation::Result submit_formation(const formation::Plan &p) {
     using R = formation::Result;
     std::lock_guard lock(browser_mutex);
+    if (formation_menu_open()) return R::MenuOpen;
     if (!p.valid() || status_epoch() != p.epoch) return R::Refused;
     if (!browser.backup || !browser.backup()) return R::NoBackup;
     std::lock_guard bl(bridge.mu);
