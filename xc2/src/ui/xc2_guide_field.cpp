@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Battle lessons and the shared World Codex material browser.
 #include "ui/xc2_guide_internal.h"
+#include "ui/xc2_field_skills.h"
 #include "xc2_nav_overlay.h"
 #include "nxrt/log.h"
 #include "nxrt/services.h"
@@ -437,9 +438,11 @@ std::vector<WorldPanel::TalkLine> WorldPanel::material_lines() const {
                 tr("    物品权重 ", "    Item weight ") + std::to_string(s.weight) +
                 tr("    点位总抽取配置 ", "    Site draw range ") +
                 std::to_string(s.minimum) + "–" + std::to_string(s.maximum));
-            if (!s.skill.get(en).empty())
-                add(tr("关联技能  ·  ", "Field skill  ·  ") + s.skill.get(en) +
-                    tr("（触发追加产出，采集本身无等级门槛）", " (bonus yield, no level gate)"), A::Info, 0, kMint);
+            if (!s.skill.get(en).empty()) {
+                const auto stats = field::levels(field::analyze(index, live_prog), s.skill_id, en);
+                add(tr("关联技能  ·  ", "Field skill  ·  ") + s.skill.get(en) + stats, A::Info, 0, kMint);
+                add(tr("可触发追加产出，采集本身无等级门槛", "Bonus yield, no level gate"), A::Info, 0, kDim);
+            }
         }
         const auto note = gathering_note(index, s, map, en, now);
         add(note.text.empty() ? tr("未见额外环境限制", "No listed environmental restriction") : note.text,

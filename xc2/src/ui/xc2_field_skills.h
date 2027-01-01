@@ -115,4 +115,12 @@ inline Report analyze(const world::Index &db, const codex::LiveProgressSnapshot 
     }
     return r;
 }
+inline std::string levels(const Report &report, unsigned id, bool en) {
+    if (report.skills.empty()) return {};
+    const auto it = report.skills.find(id);
+    const auto total = it == report.skills.end() ? 0 : it->second.total;
+    const auto best = it == report.skills.end() ? 0 : it->second.best;
+    return std::string(en ? "  Sum " : "  累计 ") + std::to_string(total) +
+        (en ? " / Best " : " / 单体最高 ") + std::to_string(best) + (report.uncertain ? " ?" : "");
+}
 } // namespace xc2::guide::field

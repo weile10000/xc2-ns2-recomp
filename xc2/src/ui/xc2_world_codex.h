@@ -561,6 +561,7 @@ struct GatheringSite {
     Point point{};
     Text area, type, skill;
     bool torna{}, salvage{};
+    uint32_t skill_id{};
 };
 struct Material {
     Text name, tag;
@@ -701,6 +702,7 @@ struct QuestEntry {
     Text title, summary, result_a, result_b, zone_name, client_name;
     std::vector<uint32_t> blade_ids;
     std::vector<Text> field_skill_names;
+    std::vector<uint32_t> field_skill_ids;
     uint32_t reward_exp{}, reward_gold{}, reward_sp{}, reward_trust{}, reward_dev{};
     std::vector<QuestRewardItem> reward_items;
     std::vector<uint32_t> unlocked_shops;

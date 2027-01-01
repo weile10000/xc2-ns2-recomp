@@ -1,8 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Synthetic host tests, no game archive required.
 #include "../src/ui/xc2_codex_progress.h"
-#include "../src/ui/xc2_party_synergy.h"
-#include "../src/ui/xc2_field_skills.h"
+#include "../src/ui/xc2_party_comparison.h"
 #include "../src/saves/xc2_travel_sequence.h"
 #include "../src/ui/xc2_fitting.h"
 #include "../src/ui/xc2_world_codex.h"
@@ -1050,6 +1049,44 @@ static void test_formation() {
     assert(move.valid() && move.source() == 3 && move.source_slot() == 0);
     assert(move.source_target().blades[0] == 0 && move.source_target().slot == 2);
     assert(move.blade_target().bonded[1] == 2 && !move.borrowing());
+    {
+        xc2::codex::LiveProgressSnapshot live, preview;
+        live.valid = live.in_game = true;
+        live.roster = move.before;
+        for (auto did : live.roster.members) {
+            if (!did) continue;
+            const auto &gear = live.roster.gear[did];
+            auto &ds = live.driver_status[did];
+            std::copy_n(gear.blades.begin(), 3, ds.blades.begin());
+            ds.lead_blade = gear.blades[gear.slot];
+            live.joined_drivers.insert(did);
+            for (auto id : gear.blades) if (id) {
+                auto &b = live.blade_status[id];
+                b.state = 1;
+                b.owner_driver = b.bonded_driver = did;
+                b.element = uint8_t(did);
+            }
+        }
+        live.blade_status[1105].field_skills[0] = {7,3};
+        const auto untouched = live;
+        assert(comparison::project(live, move, preview) && untouched == live);
+        assert(preview.driver_status.at(2).blades[1] == 1105 && !preview.driver_status.at(3).blades[0]);
+        assert(preview.blade_status.at(1105).owner_driver == 2 && preview.blade_status.at(1105).bonded_driver == 2);
+        world::Index db;
+        assert(field::analyze(db, preview).skills.at(7).total == 3);
+        Plan swap_driver{7,live.roster,2,3};
+        assert(comparison::project(live,swap_driver,preview) && preview.roster.members[2] == 6);
+        assert(!synergy::analyze(db,preview).elements[3] && synergy::analyze(db,preview).elements[6]);
+        assert(field::analyze(db,preview).skills.at(7).sources.front().origin == field::Origin::Reserve);
+        assert(!comparison::project(live,move,live));
+        for (auto kind : {Change::NiaBlade,Change::NiaDriver,Change::Overdrive,Change::Recall}) {
+            auto unsupported = move;
+            unsupported.change = kind;
+            assert(!comparison::supported(unsupported));
+        }
+        ++live.roster.scenario;
+        assert(!comparison::project(live,move,preview));
+    }
     copy = req;
     copy[4] = 0;
     std::memcpy(copy.data()+8, blades.gear[1].blades.data(), 10);

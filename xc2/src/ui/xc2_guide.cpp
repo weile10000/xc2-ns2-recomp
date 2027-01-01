@@ -280,6 +280,10 @@ void WorldPanel::consume_external_jump() {
         }
     } else if (j.kind == ExternalJumpKind::Material && j.id) {
         open_material(j.id);
+        if (j.index != size_t(-1) && mode == 2 && material_page.id == j.id && index.materials.contains(j.id)) {
+            const auto &sites = index.materials.at(j.id).sites;
+            if (j.index < sites.size() && site_visible(sites[j.index])) material_page.site = j.index;
+        }
     } else if (j.kind == ExternalJumpKind::Pouch && j.id) {
         open_pouch(j.id);
     } else if (j.kind == ExternalJumpKind::Talk && j.id) {
@@ -613,11 +617,31 @@ bool dispatch_jump(detail::WorldPanel::ExternalJump j) {
 }
 } // namespace
 
+std::vector<FieldLink> visible_field_links(uint32_t skill) {
+    std::vector<FieldLink> links;
+    const auto p = detail::g_world_panel.lock();
+    if (!skill || !p || !p->loaded) return links;
+    for (const auto &[uid, q] : p->index.quests.quests) {
+        if (!q.torna && std::find(q.field_skill_ids.begin(), q.field_skill_ids.end(), skill) != q.field_skill_ids.end()
+            && p->quest_visible(q)) links.push_back({FieldLinkKind::Quest, uid});
+    }
+    for (const auto &[id, item] : p->index.materials) {
+        if (item.key && !p->free_view) continue;
+        for (size_t i = 0; i < item.sites.size(); ++i) {
+            const auto &site = item.sites[i];
+            if (site.skill_id != skill || site.torna || !p->site_visible(site)) continue;
+            links.push_back({FieldLinkKind::Material, id, i});
+            break;
+        }
+    }
+    return links;
+}
+
 bool jump_to_monster(size_t entry_idx, bool auto_travel) {
     return dispatch_jump({detail::WorldPanel::ExternalJumpKind::Monster, entry_idx, 0u, auto_travel});
 }
-bool jump_to_material(uint32_t item_id) {
-    return dispatch_jump({detail::WorldPanel::ExternalJumpKind::Material, 0u, item_id, false});
+bool jump_to_material(uint32_t item_id, size_t site) {
+    return dispatch_jump({detail::WorldPanel::ExternalJumpKind::Material, site, item_id, false});
 }
 bool jump_to_pouch(uint32_t item_id) {
     return dispatch_jump({detail::WorldPanel::ExternalJumpKind::Pouch, 0u, item_id, false});

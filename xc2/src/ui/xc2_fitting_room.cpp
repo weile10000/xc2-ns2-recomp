@@ -4,8 +4,7 @@
 // 8-slot Team Presets, natural-only wardrobe_unlocks, unified apply via GameActions)
 // shared by World Codex Quick Fitting drawer and the peer Standalone Fitting Room module ("wardrobe", order 30).
 #include "ui/xc2_fitting_room.h"
-#include "ui/xc2_party_synergy.h"
-#include "ui/xc2_field_skills.h"
+#include "ui/xc2_party_comparison.h"
 #include "alvis/xc2_inventory.h"
 #include "ui/xc2_guide.h"
 #include "ui/xc2_hub_language.h"
@@ -1696,7 +1695,108 @@ struct StandaloneWardrobePanel {
         std::optional<formation::Plan> plan;
         PartyResult result{};
         std::chrono::steady_clock::time_point expires{};
+        bool comparing{};
+        int scroll{};
     } lineup;
+
+    bool comparison_page(const CodexStore &store, PartyEditor &edit, Rect box, float s,
+                         const Canvas *canvas, const Event *event, float alpha) {
+        if (!edit.comparing || !edit.plan || edit.result != PartyResult::Review) return false;
+        const float x = box.x+12*s, w = box.w-24*s;
+        const Rect back{x, box.y+40*s, w, 23*s};
+        if (event) {
+            if (event->confirm || event->action_y || event->cancel || hit_click(*event, back))
+                edit.comparing = false;
+            else edit.scroll = std::max(0, edit.scroll + int(event->down) - int(event->up) +
+                3*((event->mouse_wheel_y < 0.f) - (event->mouse_wheel_y > 0.f)));
+            return true;
+        }
+        if (!canvas) return true;
+        const bool en = ui::hub_english();
+        const auto &db = store.index;
+        const auto &live = store.live_prog;
+        const auto &p = *edit.plan;
+        ui::sdf::mini_pill(*canvas, back, tr("‹ 返回确认页  ·  仅预览", "‹ Back to review  ·  Preview only"), true, alpha);
+        codex::LiveProgressSnapshot next;
+        if (!comparison::project(live, p, next)) {
+            ui::sdf::label(*canvas, x, box.y+72*s, 12, kWarn, tr("配置不完整，无法预览", "Incomplete loadout"), w);
+            return true;
+        }
+        const auto a = synergy::analyze(db, live), b = synergy::analyze(db, next);
+        std::vector<std::pair<std::string,uint32_t>> lines;
+        auto add = [&](std::string text, uint32_t color = kWhite) { lines.emplace_back(std::move(text), color); };
+        auto name = [&](unsigned id) { return id ? lookup_person_name(store,id,id<1001,en) : std::string("—"); };
+        auto delta = [](auto x, auto y) { return std::to_string(x) + " → " + std::to_string(y); };
+        auto elements = [](const auto &r) { return std::count(r.elements.begin(),r.elements.end(),true); };
+        add(tr("出战属性  ", "Elements  ") + delta(elements(a),elements(b)) +
+            tr("    异刃连击路线  ", "    Paths  ") + delta(a.routes.size(),b.routes.size()), kGold);
+        add(tr("从破防连续覆盖  ", "Chain from Break  ") + delta(a.chain_depth,b.chain_depth) + "/4", kCyan);
+        if (a.incomplete || b.incomplete || a.unknown_arts || b.unknown_arts)
+            add(tr("部分数据不全，仅对比已知配置", "Partial data • known coverage only"), kWarn);
+        if (p.change == formation::Change::Members) {
+            for (unsigned i = 0; i < 3; ++i)
+                if (live.roster.members[i] != next.roster.members[i])
+                    add("#" + std::to_string(i+1) + "  " + name(live.roster.members[i]) + " → " + name(next.roster.members[i]));
+        } else for (unsigned id : {p.driver, p.source()}) {
+            if (!id) continue;
+            const auto &old = live.driver_status.at(uint16_t(id)), &now = next.driver_status.at(uint16_t(id));
+            auto c1 = blades::driver_class(db,live,old), c2 = blades::driver_class(db,next,now);
+            add(name(id) + "   " + (c1 ? c1->get(en) : "—") + " → " + (c2 ? c2->get(en) : "—"), kGold);
+            if (old.lead_blade != now.lead_blade)
+                add(tr("首发  ", "Lead  ") + name(old.lead_blade) + " → " + name(now.lead_blade));
+        }
+        std::string roles;
+        for (uint8_t i=1; i<=3; ++i)
+            roles += std::string(role_name(i,en)) + " " + delta(a.roles[i],b.roles[i]) + "   ";
+        add(roles);
+        const char *stages[] = {tr("破防","Break"),tr("倒地","Topple"),tr("浮空","Launch"),tr("猛击","Smash")};
+        auto providers = [&](const auto &sources) {
+            std::string text;
+            for (auto src : sources) {
+                if (!text.empty()) text += ", ";
+                text += name(src.driver) + "/" + name(src.blade);
+            }
+            return text.empty() ? std::string("—") : text;
+        };
+        for (int i=0; i<4; ++i) {
+            const auto left = providers(a.equipped[i]), right = providers(b.equipped[i]);
+            if (left == right) continue;
+            add(std::string(stages[i]) + "   " + left + " → " + right, b.equipped[i].empty() ? kWarn : kMint);
+        }
+        for (uint8_t i=1; i<=8; ++i)
+            if (a.elements[i] != b.elements[i])
+                add(std::string(b.elements[i] ? "+ " : "- ") + element_name(i,en), b.elements[i] ? kMint : kWarn);
+        const auto fa = field::analyze(db,live), fb = field::analyze(db,next);
+        add(tr("场景技能  ·  累计达标行  ", "Field checks  ") + delta(fa.passed,fb.passed), kGold);
+        for (const auto &[id, skill] : fa.skills) {
+            const auto it = fb.skills.find(id);
+            const auto total = it == fb.skills.end() ? 0 : it->second.total;
+            if (total != skill.total)
+                add((db.field_names.contains(id) ? db.field_names.at(id).get(en) : "#"+std::to_string(id)) +
+                    "  " + delta(skill.total,total), total > skill.total ? kMint : kWarn);
+        }
+        auto routes = [&](const auto &from, const auto &other, bool gain) {
+            for (const auto &path : from.routes) {
+                if (std::find(other.routes.begin(),other.routes.end(),path) != other.routes.end()) continue;
+                add(std::string(gain ? "+ " : "- ") + element_name(path[0],en) + " → " +
+                    element_name(path[1],en) + " → " + element_name(path[2],en), gain ? kMint : kWarn);
+            }
+        };
+        routes(b,a,true);
+        routes(a,b,false);
+        const int n = int(lines.size()), vis = std::max(1,int((box.h/s-96)/19));
+        edit.scroll = std::clamp(edit.scroll,0,std::max(0,n-vis));
+        for (int i=0; i<vis && edit.scroll+i<n; ++i) {
+            const auto &[text,color] = lines[edit.scroll+i];
+            ui::sdf::label(*canvas,x,box.y+(70+i*19)*s,12,color,text,w-6*s);
+        }
+        if (n>vis) ui::sdf::scrollbar(*canvas,{x+w-3*s,box.y+70*s,3*s,vis*19*s},vis,n,edit.scroll,alpha,{});
+        ui::sdf::label(*canvas,x,box.y+box.h-21*s,11,kDim,
+            tr("上下滚动 · 确认返回 · 原确认时限仍有效", "Scroll · OK returns · Original timeout applies"),w);
+        return true;
+    }
+
+
 
     static const char *party_message(PartyResult result) {
         switch (result) {
@@ -1738,7 +1838,7 @@ struct StandaloneWardrobePanel {
         while (last >= 3 && !ids[last]) --last;
         const float y = 113.f + 26.f*std::max(1, last/3);
         const Rect primary{x, box.y+(y+154)*s, (w-6*s)*.5f, 24*s};
-        const Rect secondary{x+primary.w+6*s, primary.y, primary.w, primary.h};
+        Rect secondary{x+primary.w+6*s, primary.y, primary.w, primary.h};
         const bool menu_open = xc2::inventory::formation_menu_open();
         const auto epoch = live.in_game && !menu_open ? xc2::inventory::status_epoch() : 0;
         const auto now = std::chrono::steady_clock::now();
@@ -1753,6 +1853,17 @@ struct StandaloneWardrobePanel {
             if (event) return;
         }
         const bool staged = lineup.result == PartyResult::Review && lineup.plan;
+        if (comparison_page(store, lineup, box, s, canvas, event, alpha)) return;
+        const Rect compare{secondary.x, secondary.y, (secondary.w-4*s)/2, secondary.h};
+        if (staged) {
+            secondary.x += compare.w+4*s;
+            secondary.w = compare.w;
+            if (event && (event->action_y || hit_click(*event, compare))) {
+                lineup.comparing = true;
+                lineup.scroll = 0;
+                return;
+            }
+        }
         const bool moving = lineup.plan && !staged;
         const bool pair = moving && selectable && lineup.plan->from != pos && (lineup.plan->from < 3 || pos < 3);
         const bool can_start = selectable && lineup.result != PartyResult::Pending && (!moving || pair);
@@ -1831,6 +1942,7 @@ struct StandaloneWardrobePanel {
             label(y+100, kDim, tr("确认前自动备份磁盘存档", "Auto-backup of disk save before applying"));
             label(y+120, kWarn, tr("不含未存档进度  ·  20 秒内确认", "Unsaved progress excluded  ·  20 s"));
             ui::sdf::mini_pill(c, primary, tr("确认应用", "Apply"), true, alpha);
+            ui::sdf::mini_pill(c, compare, tr("Y 对比", "Y Diff"), false, alpha);
             ui::sdf::mini_pill(c, secondary, tr("取消", "Cancel"), false, alpha);
             return;
         }
@@ -2016,6 +2128,7 @@ struct StandaloneWardrobePanel {
             edit.result = PartyResult::Refused;
             if (event) return;
         }
+        if (comparison_page(store, edit, box, s, canvas, event, alpha)) return;
         const Rect next = rect(0, 39, w*.38f);
         if (!edit.plan && (click(next) || (event && event->action_y))) {
             const auto at = std::find(ids.begin(), ids.end(), did)-ids.begin();
@@ -2171,7 +2284,17 @@ struct StandaloneWardrobePanel {
                           "  →  "+(next_job ? next_job->get(en) : "—"));
                 }
                 label(0,255,w,kWarn,tr("备份仅含磁盘存档，未保存进度不在内", "Disk backup excludes unsaved progress"));
-                const auto apply = rect(0,275,w);
+                const bool can_compare = comparison::supported(p);
+                const auto apply = rect(0,275,can_compare ? w*.6f : w);
+                if (can_compare) {
+                    const auto compare = rect(w*.6f+4,275,w*.4f-4);
+                    if (canvas) ui::sdf::mini_pill(*canvas,compare,tr("Y 对比", "Y Compare"),false,alpha);
+                    if (click(compare) || (event && event->action_y)) {
+                        edit.comparing = true;
+                        edit.scroll = 0;
+                        return;
+                    }
+                }
                 if (canvas) ui::sdf::mini_pill(*canvas,apply,tr("确认应用", "Apply changes"),true,alpha);
                 if (click(apply) || (event && event->confirm)) {
                     edit.result = xc2::inventory::submit_formation(p);
@@ -2409,6 +2532,8 @@ struct StandaloneWardrobePanel {
 
     struct FieldPage {
         int mode{}, cursor{}, scroll{}, detail_scroll{};
+        int link_cursor{}, link_scroll{};
+        bool links{}, unavailable{};
         unsigned selected{};
     } field_page;
 
@@ -2447,6 +2572,7 @@ struct StandaloneWardrobePanel {
         auto footer = [&](const std::string &hint) { label(box.h/s-20, hint, kDim); };
         const auto selected = report.skills.find(p.selected);
         if (selected == report.skills.end()) {
+            p.links = false;
             p.selected = 0;
             const char *modes[] = {tr("持有", "Owned"), tr("持有缺口", "Owned gaps"), tr("全表", "All checks")};
             for (int i = 0; i < 3; ++i) {
@@ -2488,9 +2614,66 @@ struct StandaloneWardrobePanel {
             return;
         }
         const auto &skill = selected->second;
-        if (button(0, 3, tr("‹ 返回", "‹ Back"), false)) { p.selected = 0; return; }
+        if (p.links) {
+            std::vector<FieldLink> links;
+            for (const auto &src : skill.sources) {
+                for (const auto &blade : db.showcase.blades) {
+                    if (blade.id != src.blade || blade.torna || blade.group == world::BladeGroup::Common) continue;
+                    if (store.blade_unlock(blade).unlocked && db.affinity.by_blade.contains(blade.id))
+                        links.push_back({FieldLinkKind::Blade,blade.id});
+                    break;
+                }
+            }
+            auto uses = visible_field_links(p.selected);
+            links.insert(links.end(),uses.begin(),uses.end());
+            const int n = int(links.size());
+            if (!n) {
+                label(72,tr("暂无可见百科条目", "No visible Codex entries"),kDim);
+                return;
+            }
+            p.link_cursor = std::clamp(p.link_cursor+move,0,n-1);
+            p.link_scroll = std::clamp(p.link_scroll,std::max(0,p.link_cursor-vis+1),std::min(p.link_cursor,std::max(0,n-vis)));
+            label(66, p.unavailable ? tr("百科暂不可用", "Codex unavailable") :
+                tr("牵绊圆环 · 任务推荐 · 采集加成", "Affinity · Quest hints · Gathering bonuses"), kGold);
+            for (int i=0; i<vis && p.link_scroll+i<n; ++i) {
+                const int row = p.link_scroll+i;
+                const auto &link = links[row];
+                const float y = 86.f+i*19;
+                const bool focused = row == p.link_cursor;
+                std::string title;
+                if (link.kind == FieldLinkKind::Blade)
+                    title = tr("牵绊  ·  ", "Affinity  ·  ") + lookup_person_name(store,link.id,false,en);
+                else if (link.kind == FieldLinkKind::Quest)
+                    title = tr("推荐  ·  ", "Quest  ·  ") + db.quests.quests.at(link.id).title.get(en);
+                else {
+                    const auto &item = db.materials.at(link.id);
+                    title = tr("采集  ·  ", "Gather  ·  ") + item.name.get(en) + " / " + item.sites.at(link.site).area.get(en);
+                }
+                label(y,(focused ? "> " : "  ")+title,focused ? kGold : kWhite);
+                if (!event || !((focused && event->confirm) || hit_click(*event,{x,box.y+y*s,w,19*s}))) continue;
+                p.link_cursor = row;
+                const bool opened = link.kind == FieldLinkKind::Blade ? jump_to_blade_affinity(link.id) :
+                    link.kind == FieldLinkKind::Quest ? jump_to_quest(link.id) : jump_to_material(link.id,link.site);
+                p.unavailable = !opened;
+                return;
+            }
+            bar(n,p.link_scroll);
+            footer(tr("确认打开百科 · 不自动传送 · B 返回", "OK opens Codex · No auto-travel · B back"));
+            return;
+        }
+        if (button(0, 3, tr("‹ 返回", "‹ Back"), false)) {
+            if (p.links) p.links = false;
+            else p.selected = 0;
+            return;
+        }
+        if (button(2, 3, tr("X 世界百科", "X Codex"), p.links) || (event && event->action_x)) {
+            p.links = !p.links;
+            p.unavailable = false;
+            p.link_cursor = p.link_scroll = 0;
+            return;
+        }
         if (canvas) ui::sdf::label(*canvas, x+w*.35f, box.y+44*s, 13, kGold,
-            skill_name(p.selected) + " #" + std::to_string(p.selected), w*.65f);
+            skill_name(p.selected), w*.30f);
         label(66, tr("累计 ", "Sum ") + std::to_string(skill.total) + tr("   单体最高 ", "   Best individual ") +
             std::to_string(skill.best), kCyan);
         std::vector<std::pair<std::string,uint32_t>> lines;
@@ -2549,6 +2732,7 @@ struct StandaloneWardrobePanel {
         const bool in_box = e.mouse_in_safe && ui::sdf::rect_contains(e.mouse_x, e.mouse_y, box);
         const bool drawer_mouse = (e.mouse_click || e.mouse_wheel_y != 0) && in_box;
         const bool drawer_key = e.cancel || e.up || e.down || e.left || e.right || e.confirm ||
+                                (status_tab == 3 && e.action_y) ||
                                 (status_tab == 6 && e.action_x) ||
                                 (status_tab == 4 && (e.action_x || e.action_y)) ||
                                 ((status_tab == 2 || status_tab == 3) && e.action_x) ||
@@ -2556,6 +2740,9 @@ struct StandaloneWardrobePanel {
         if (!drawer_mouse && !drawer_key) return false;
 
         if (e.cancel) {
+            if (status_tab == 3 && lineup.comparing) { lineup.comparing = false; return true; }
+            if (status_tab == 4 && blade_page.edit.comparing) { blade_page.edit.comparing = false; return true; }
+            if (status_tab == 6 && field_page.links) { field_page.links = false; return true; }
             if (status_tab == 6 && field_page.selected) { field_page.selected = 0; return true; }
             if (status_tab == 4 && blade_page.edit.plan) { blade_page.edit = {}; return true; }
             const auto &f = blade_page.filter;
