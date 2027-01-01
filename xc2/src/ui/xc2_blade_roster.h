@@ -14,7 +14,7 @@ struct Row {
     uint16_t id{}, bonded{}, equipped{};
     uint8_t weapon{}, element{}, role{};
     State state{};
-    bool candidate() const { return state == State::Candidate || state == State::Cross; }
+    bool candidate() const { return state == State::Candidate; }
 };
 
 inline uint8_t value(const std::unordered_map<uint32_t, uint8_t> &table, uint32_t id) {
@@ -60,15 +60,18 @@ inline State classify(const LiveProgressSnapshot &live, uint16_t driver, uint16_
     if (id == 1002 || id == 1003) return State::Linked;
     if (placeholder(id) ||
         (id >= 1124 && id <= 1132) || id == 1113 || id == 1114) return State::Special;
-    if (b.mercenary) return State::Merc;
+    if (b.mercenary || b.state == 2) return State::Merc;
     if (b.state != 1 || b.restricted) return State::Away;
     if (id == 1011) return State::Nia;
     if (poppi(id) != (driver == 4)) return State::Poppi;
     if (b.owner_driver && (!live.driver_joined(b.owner_driver) || b.owner_driver == driver))
         return State::Unknown;
     if (id == 1008 && b.owner_driver == 5) return State::Special;
+    if (id == 1042 || id == 1001 || (id > 1189 && id < 1197)) return State::Special;
+    if (formation::free_engage(id) && (driver == 1 || driver == 2 || driver == 3 || driver == 6))
+        return b.owner_driver ? State::Busy : State::Candidate;
+    if (!b.bonded_driver) return State::Unbound;
     if (b.bonded_driver != driver && !poppi(id)) {
-        if (!b.bonded_driver && driver != 1) return State::Unbound;
         if (driver != 1 && driver != 11) return State::Bond;
         if (b.bonded_driver && (live.scenario_flag < 7060 || live.scenario_flag > 10048))
             return State::RexStory;

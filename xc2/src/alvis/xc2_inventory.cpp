@@ -741,6 +741,8 @@ struct Bridge {
     std::optional<std::variant<Replacement, arts::Plan>> replacement;
     ReplaceResult replace_result{};
     std::optional<formation::Plan> lineup;
+    std::array<float,3> lineup_position{};
+    bool relaxed{};
     std::atomic<bool> tracking{false}; // Keep polling an accepted task even after F2 closes.
     uint32_t ticket{};
     formation::Result lineup_result{};
@@ -792,6 +794,9 @@ void update(const Native &native, uint64_t visit, bool safe, bool supported, boo
              : nxrt::cheats::loaded_count() ? Gate::Conflict
              : !native.ready()              ? Gate::Unsupported
                                             : Gate::Ready;
+    if (!b.tracking)
+        b.relaxed = b.status_open && b.gate == Gate::Ready && native.ctx &&
+                    nxrt::fn_lookup(native.mb+0x308480) && (native.call(0x308480,0) & 1);
     if (b.lineup) {
         using R = formation::Result;
         const auto &p = *b.lineup;
@@ -800,14 +805,27 @@ void update(const Native &native, uint64_t visit, bool safe, bool supported, boo
         if (b.tracking) {
             // A missing ticket is meaningful only after successful admission on this visit.
             if (!same) b.lineup_result = R::Mismatch;
-            else if (!(native.call(0x641640, b.ticket) & 1))
-                b.lineup_result = p.matches(codex::read_party(native.base)) ? R::Applied : R::Mismatch;
-            else if (now > b.lineup_until) b.lineup_result = R::Mismatch;
+            else if (!(native.call(0x641640, b.ticket) & 1)) {
+                bool verified = p.matches(codex::read_party(native.base));
+                if (verified && p.change != formation::Change::Members) {
+                    std::array<float,3> pos{};
+                    verified = party::formation_position(native.ctx, native.mb, pos);
+                    float distance2 = 0;
+                    for (unsigned i = 0; i < pos.size(); ++i) {
+                        const float delta = pos[i] - b.lineup_position[i];
+                        distance2 += delta*delta;
+                    }
+                    NXLOG_I("party", "Blade edit position valid=%d delta2=%.3f", int(verified), distance2);
+                    verified = verified && distance2 <= 25.f;
+                }
+                b.lineup_result = verified ? R::Applied : R::Mismatch;
+            } else if (now > b.lineup_until) b.lineup_result = R::Mismatch;
         } else {
             const bool ready = same && b.status_open && b.gate == Gate::Ready && now <= b.lineup_until &&
                                !b.request && !b.sell_request && !b.loadout_request && !b.replacement &&
+                               (!p.replacing() || p.native_relaxed == b.relaxed) &&
                                codex::read_party(native.base) == p.before;
-            b.lineup_result = ready ? party::enqueue_formation(native.ctx, native.mb, p, b.ticket) : R::Refused;
+            b.lineup_result = ready ? party::enqueue_formation(native.ctx, native.mb, p, b.ticket, b.lineup_position) : R::Refused;
             if (b.lineup_result == R::Pending) {
                 b.tracking = true;
                 b.lineup_until = now + std::chrono::seconds(30);
@@ -2997,6 +3015,10 @@ void status_active(bool open) {
 uint64_t status_epoch() {
     std::lock_guard lock(bridge.mu);
     return bridge.status_open && !bridge.lineup && bridge.gate == Gate::Ready ? bridge.epoch : 0;
+}
+bool blade_relaxed(uint64_t epoch) {
+    std::lock_guard lock(bridge.mu);
+    return epoch && epoch == bridge.epoch && bridge.relaxed;
 }
 formation::Result formation_result() {
     std::lock_guard lock(bridge.mu);

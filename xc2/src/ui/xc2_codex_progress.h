@@ -189,6 +189,11 @@ inline PartyRoster read_party(const uint8_t *base) {
     PartyRoster out;
     out.unlocked = party_slots(base);
     const auto mercs = party_mercs(base);
+    out.mercs = mercs;
+    out.aegis_form = base[0x10ae7d];
+    for (unsigned bit : {0xbdcd, 0xd880})
+        if (base[kBaseOffBookSeenBits + bit/8] & (1u << (bit%8)))
+            out.relaxation_flags |= bit == 0xbdcd ? 1 : 2;
     auto word = [](const uint8_t *p) {
         uint16_t v;
         std::memcpy(&v, p, 2);
@@ -210,6 +215,16 @@ inline PartyRoster read_party(const uint8_t *base) {
     }
     // Verify both sides of each engagement, including Rex's two extra slots.
     // The bonded Driver (+2) need not be the equipped Driver (+4).
+    // An idle record can still be referenced by a temporarily absent Driver.
+    std::array<bool, kBladeSlotCount> absent{};
+    for (unsigned id = 1; id <= kDriverCount; ++id) {
+        if (std::find(out.members.begin(), out.members.end(), id) != out.members.end()) continue;
+        const auto *slots = base + kBaseOffDrivers + (id-1)*kDriverStride + kDriverOffBlades;
+        for (unsigned i = 0; i < (id == 1 ? 5u : 3u); ++i) {
+            auto blade = word(slots+2*i);
+            if (blade >= 1001 && blade <= 1422) absent[blade-1001] = true;
+        }
+    }
     std::array<const uint8_t *, kBladeSlotCount> records{};
     for (size_t i = 0; i < kBladeSlotCount; ++i) {
         const auto *b = base + kBaseOffBladeTable + i*kBladeSlotStride;
@@ -217,6 +232,15 @@ inline PartyRoster read_party(const uint8_t *base) {
         if (!word(b) || id < 1001 || id > 1422) continue;
         if (records[id-1001]) out.irregular = true;
         records[id-1001] = b;
+        out.records.push_back({id, word(b), word(b+2), word(b+4), uint16_t(i),
+                               b[0x89e], uint8_t(b[0x8a0] || absent[id-1001]), b[0x821]});
+    }
+    for (const auto &e : out.records) {
+        if (!e.owner || e.owner >= out.gear.size() ||
+            std::find(out.members.begin(), out.members.end(), e.owner) == out.members.end()) continue;
+        const auto &slots = out.gear[e.owner].blades;
+        if (!e.canonical() || std::find(slots.begin(), slots.end(), e.id) == slots.end())
+            out.restricted[e.owner] = true;
     }
     for (size_t id = 1; id < out.gear.size(); ++id) {
         auto &g = out.gear[id];
@@ -227,7 +251,7 @@ inline PartyRoster read_party(const uint8_t *base) {
             if (!b || word(b) != 1 || word(b+4) != id) out.irregular = true;
             else {
                 g.bonded[i] = word(b+2);
-                if (b[0x8a0] || std::find(mercs.begin(), mercs.end(), bid) != mercs.end())
+                if (absent[bid-1001] || b[0x8a0] || std::find(mercs.begin(), mercs.end(), bid) != mercs.end())
                     out.restricted[id] = true;
             }
         }

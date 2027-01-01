@@ -25,6 +25,7 @@ struct Replacement {
 enum class ReplaceResult { Idle, Pending, Refused, NoBackup, Applied, Mismatch };
 void status_active(bool open);
 uint64_t status_epoch();
+bool blade_relaxed(uint64_t epoch);
 ReplaceResult submit_replacement(const Replacement &plan);
 ReplaceResult submit_arts(const arts::Plan &plan);
 ReplaceResult replacement_result();

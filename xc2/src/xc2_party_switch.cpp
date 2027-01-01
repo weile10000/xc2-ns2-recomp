@@ -589,14 +589,8 @@ int init_party_change_request(::Ctx* c, uint64_t req) {
     return active;
 }
 
-// Captures the live field positions of the party into req+288..567 (the 9 PartyChangeRequest position slots) and
-// overrides slot 0 (req+288, rot@304, valid@308) with the currently controlled actor's exact position. Without this,
-// switching back to Nia after dismounting Dromarch (or from a Blade leader whose Driver actor is absent) can leave
-// f_710031c420's slot 0 invalid so f_710063e2c0 falls back to f_71006452c0 (last quick-travel landmark, issue #271).
-bool capture_spawn_positions(::Ctx* c, uint64_t req, uint64_t scratch_handle) {
-    c->x[0] = req + 288ull;
-    nxrt::dispatch_call(c, g_main_base + 0x31c420ull);  // saveCurrentPartyPositions(req + 288)
-
+// Capture the exact position of the controlled actor, including after a party callback.
+bool capture_control_position(::Ctx* c, uint64_t req, uint64_t scratch_handle) {
     nxrt::dispatch_call(c, g_main_base + 0x305d30ull);  // getControlActor()
     const uint64_t ctrl_h = c->x[0];
     if (ctrl_h == ~0ull) return false;
@@ -612,6 +606,13 @@ bool capture_spawn_positions(::Ctx* c, uint64_t req, uint64_t scratch_handle) {
 
     write_guest(req + 308ull, uint8_t{1});
     return true;
+}
+
+// Save the party, then override slot 0 to avoid fallback to the last landmark (#271).
+bool capture_spawn_positions(::Ctx* c, uint64_t req, uint64_t scratch_handle) {
+    c->x[0] = req + 288ull;
+    nxrt::dispatch_call(c, g_main_base + 0x31c420ull);
+    return capture_control_position(c, req, scratch_handle);
 }
 
 uint32_t enqueue_party_change_leader(::Ctx* c, uint64_t req, uint32_t leader_type, uint32_t leader_id) {
@@ -1126,7 +1127,20 @@ void register_hook(uint64_t rva, nxrt::GuestFn wrapper, nxrt::GuestFn& orig_out,
 
 }  // namespace
 
-formation::Result enqueue_formation(::Ctx *ctx, uint64_t mb, const formation::Plan &plan, uint32_t &ticket) {
+bool formation_position(::Ctx *ctx, uint64_t mb, std::array<float,3> &pos) {
+    if (!ctx || !mb || mb != g_main_base) return false;
+    auto copy = *ctx;
+    const auto req = request_buffer_below_sp(&copy);
+    if (!req) return false;
+    copy.x[31] = req;
+    if (!capture_control_position(&copy, req, req + 0x240)) return false;
+    for (unsigned i = 0; i < pos.size(); ++i)
+        if (!read_guest(req+288+4*i, pos[i]) || !std::isfinite(pos[i])) return false;
+    return true;
+}
+
+formation::Result enqueue_formation(::Ctx *ctx, uint64_t mb, const formation::Plan &plan, uint32_t &ticket,
+                                    std::array<float,3> &position) {
     using R = formation::Result;
     if (!ctx || !mb || mb != g_main_base || !plan.valid()) return R::Refused;
     for (auto rva : {0x2e77e0, 0x319500, 0x3007f0, 0x641520, 0x641640, 0x63ddb0, 0x31c420,
@@ -1153,6 +1167,29 @@ formation::Result enqueue_formation(::Ctx *ctx, uint64_t mb, const formation::Pl
         nxrt::dispatch_call(c, mb + 0x3007f0);
         if (c->x[0] & 1) return R::Locked;
     }
+    if (plan.replacing()) {
+        for (auto rva : {0x2831f0, 0x3454a0, 0x52ca20, 0x308480, 0x308b00, 0x52bbd0})
+            if (!nxrt::fn_lookup(mb + rva)) return R::Refused;
+        auto probe = [&](unsigned rva, unsigned a = 0, unsigned b = 0) {
+            c->x[0] = a;
+            c->x[1] = b;
+            c->x[2] = 0; // No exclusion list.
+            nxrt::dispatch_call(c, mb + rva);
+            return uint32_t(c->x[0]);
+        };
+        if (probe(0x52bbd0) != plan.before.unlocked) return R::Refused;
+        const auto in = plan.incoming;
+        const auto out = plan.before.gear[plan.driver].blades[plan.to];
+        for (auto id : {in, out})
+            if (id && bool(probe(0x2831f0,id) & 1) != formation::free_engage(id)) return R::Refused;
+        if (in && ((!formation::free_engage(in) && !(probe(0x3454a0,plan.driver,in) & 1)) ||
+                   probe(0x52ca20,in,plan.driver))) return R::Refused;
+        if (out) {
+            const auto code = probe(0x52ca20,out);
+            if (code && (code != 3 || !plan.permits_last(probe(0x308480) & 1, probe(0x308b00) & 1)))
+                return R::Refused;
+        }
+    }
     game::fill_party_request(c, req);
     if (!formation::prepare(reinterpret_cast<uint8_t *>(req), plan)) {
         NXLOG_W("party", "formation paused: native slots differ from the reviewed roster");
@@ -1162,6 +1199,7 @@ formation::Result enqueue_formation(::Ctx *ctx, uint64_t mb, const formation::Pl
     for (auto offset : {288, 292, 296, 304}) {
         float value;
         if (!read_guest(req + offset, value) || !std::isfinite(value)) return R::NoPosition;
+        if (offset < 300) position[(offset-288)/4] = value;
     }
     c->x[0] = req;
     nxrt::dispatch_call(c, mb + 0x63ddb0);

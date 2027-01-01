@@ -65,7 +65,13 @@ static unsigned chip_stock = 2, native_changes = 0;
 static bool compatible = true, debit = true;
 static bool waiting;
 static unsigned submitted;
-xc2::formation::Result xc2::party::enqueue_formation(Ctx *, uint64_t, const formation::Plan &p, uint32_t &ticket) {
+static float drift;
+bool xc2::party::formation_position(Ctx *, uint64_t, std::array<float,3> &pos) {
+    pos = {drift,0,0};
+    return true;
+}
+xc2::formation::Result xc2::party::enqueue_formation(Ctx *, uint64_t, const formation::Plan &p, uint32_t &ticket, std::array<float,3> &position) {
+    position = {};
     assert(p.valid());
     ++submitted;
     ticket = 0; // Zero is a valid task serial.
@@ -73,6 +79,7 @@ xc2::formation::Result xc2::party::enqueue_formation(Ctx *, uint64_t, const form
 }
 void nxrt::dispatch_call(Ctx *c, uint64_t fn) {
     const uint64_t rva = fn - mb;
+    if (rva == 0x308480) { c->x[0] = 0; return; }
     if (rva == 0x641640) {
         assert(c->x[0] == 0);
         c->x[0] = waiting;
@@ -613,7 +620,7 @@ int main() {
         put(d+16, 0);
         std::memset(base+d+18, 0, 10);
         put(d+18, 1001+j*3);
-        auto record = kBaseOffBladeTable + j*kBladeSlotStride;
+        auto record = kBaseOffBladeTable + 3*j*kBladeSlotStride;
         put(record, 1);
         put(record+2, 1);
         put(record+4, j+1);
@@ -670,7 +677,7 @@ int main() {
     tick();
     base[kBaseOffBookSeenBits + 0x8a00/8] |= 1;
     const auto second = kBaseOffDrivers + kDriverStride;
-    const auto extra = kBaseOffBladeTable + 2*kBladeSlotStride;
+    const auto extra = kBaseOffBladeTable + 111*kBladeSlotStride;
     put(second+22, 1105);
     put(extra, 1);
     put(extra+2, 2);
@@ -700,6 +707,43 @@ int main() {
     put(second+16, 0);
     tick();
     assert(formation_result() == F::Applied && submitted == 4);
+    const auto elma = kBaseOffBladeTable + 117*kBladeSlotStride;
+    put(elma, 1);
+    put(elma+6, 1111);
+    tick();
+    const xc2::formation::Plan fill{status_epoch(), read_party(base), 3, 1, Change::EngageLead, 2, 1111};
+    assert(submit_formation(fill) == F::Pending);
+    put(elma+0x89e, 1);
+    tick();
+    assert(formation_result() == F::Refused && submitted == 4);
+    put(elma+0x89e, 0);
+    tick();
+    assert(submit_formation(fill) == F::Pending);
+    tick();
+    put(elma+2, 2);
+    put(elma+4, 2);
+    put(second+20, 1111);
+    put(second+16, 1);
+    tick();
+    assert(formation_result() == F::Applied && submitted == 5);
+    tick();
+    const xc2::formation::Plan drop{status_epoch(), read_party(base), 1, 1, Change::Remove, 2};
+    assert(submit_formation(drop) == F::Pending);
+    tick();
+    put(second+20, 0);
+    put(second+16, 2);
+    put(elma+4, 0);
+    tick();
+    assert(formation_result() == F::Mismatch && submitted == 6); // stale free bond
+    tick();
+    put(elma+2, 0);
+    const xc2::formation::Plan again{status_epoch(), read_party(base), 2, 0, Change::LeadBlade, 2};
+    assert(submit_formation(again) == F::Pending);
+    tick();
+    put(second+16, 0);
+    drift = 100.f;
+    tick();
+    assert(formation_result() == F::Mismatch && submitted == 7);
     status_active(false);
 
     mode[2] = 1;

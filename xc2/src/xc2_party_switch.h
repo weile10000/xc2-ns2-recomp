@@ -12,7 +12,9 @@ struct Ctx;
 namespace xc2::party {
 
 // Called only on the game thread after checking the live save and field gates.
-formation::Result enqueue_formation(::Ctx *ctx, uint64_t mb, const formation::Plan &plan, uint32_t &ticket);
+formation::Result enqueue_formation(::Ctx *ctx, uint64_t mb, const formation::Plan &plan, uint32_t &ticket,
+                                    std::array<float,3> &position);
+bool formation_position(::Ctx *ctx, uint64_t mb, std::array<float,3> &pos);
 
 // Registers the 3.0.1 runtime hooks (GameApplet::update, TargetManager::onReset, Special HUD, Blade HUD binders).
 void arm_301(uint64_t main_base);

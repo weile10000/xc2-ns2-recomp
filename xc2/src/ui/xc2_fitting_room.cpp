@@ -1887,20 +1887,34 @@ struct StandaloneWardrobePanel {
         unsigned cursor{};
     } blade_page;
 
+    static const char *blade_block(formation::Block block) {
+        using B = formation::Block;
+        switch (block) {
+        case B::LockedSlot: return tr("尚未解锁", "Slot locked");
+        case B::Story: return tr("剧情保护，未确认可卸下", "Story release not verified");
+        case B::Special: return tr("特殊形态或身份受保护", "Protected form or identity");
+        case B::Last: return tr("须保留一把有效异刃", "Must keep one Blade");
+        case B::Bond: return tr("暂不支持借用或归还", "Loans not supported");
+        case B::Unavailable: return tr("派遣、恢复标记或记录异常", "Dispatch, restore or data conflict");
+        case B::Invalid: return tr("不可选", "Unavailable");
+        default: return tr("可选", "Available");
+        }
+    }
+
     static const char *blade_reason(blades::State state) {
         using S = blades::State;
         switch (state) {
         case S::Equipped: return tr("当前御刃者已配置", "Engaged by this Driver");
         case S::Linked: return tr("圣杯特殊形态 · 非独立常规槽", "Aegis form · not a separate normal slot");
         case S::Candidate: return tr("初筛候选 · 换入前仍需原生校验", "Candidate · native swap checks still required");
-        case S::Cross: return tr("跨绑定候选 · 仍需原生校验", "Cross-bond candidate · native checks required");
-        case S::Busy: return tr("其他御刃者已配置 · 需检查换出限制", "Engaged elsewhere · release checks required");
+        case S::Cross: return tr("跨调谐借用暂未开放", "Borrowing unavailable");
+        case S::Busy: return tr("其他御刃者已绑定 · 暂不支持转移", "Engaged elsewhere · no transfer");
         case S::Merc: return tr("在佣兵团名单中 · 需核对派遣状态", "Merc group member · check dispatch status");
         case S::Away: return tr("特殊状态 · 暂不列入候选", "Special status · excluded from candidates");
         case S::Poppi: return tr("虎与花有专属配置限制", "Tora and Poppi have exclusive slots");
-        case S::Unbound: return tr("尚无绑定 · 需检查专属条件", "No bond · special checks required");
-        case S::Bond: return tr("绑定限制 · 非该御刃者的异刃", "Bonded to a different Driver");
-        case S::RexStory: return tr("当前剧情未满足跨绑定条件", "Cross-bond story condition not met");
+        case S::Unbound: return tr("尚无调谐者 · 需检查专属条件", "No bond · special checks required");
+        case S::Bond: return tr("调谐限制 · 非该御刃者的异刃", "Bonded to a different Driver");
+        case S::RexStory: return tr("当前剧情未满足借用条件", "Cross-bond story condition not met");
         case S::Nia: return tr("尼娅身份切换 · 需单独处理", "Nia form change handled separately");
         case S::Special: return tr("剧情或联动配置 · 需单独处理", "Story or linked configuration");
         default: return tr("归属或配置待核对", "Check bond and engagement");
@@ -1971,15 +1985,17 @@ struct StandaloneWardrobePanel {
         auto &edit = page.edit;
         const auto &party = live.roster;
         const auto epoch = live.in_game ? xc2::inventory::status_epoch() : 0;
+        const bool relaxed = xc2::inventory::blade_relaxed(epoch);
         const auto now = std::chrono::steady_clock::now();
         if (edit.result == PartyResult::Pending) edit.result = xc2::inventory::formation_result();
-        if (edit.plan && (edit.plan->epoch != epoch || edit.plan->before != party || now > edit.expires)) {
+        if (edit.plan && (edit.plan->epoch != epoch || edit.plan->before != party ||
+                          edit.plan->native_relaxed != relaxed || now > edit.expires)) {
             edit = {};
             edit.result = PartyResult::Refused;
             if (event) return;
         }
         const Rect next = rect(0, 39, w*.38f);
-        if (click(next) || (event && event->action_y)) {
+        if (!edit.plan && (click(next) || (event && event->action_y))) {
             const auto at = std::find(ids.begin(), ids.end(), did)-ids.begin();
             for (size_t n = 1; n <= ids.size(); ++n) {
                 const auto id = ids[(at+n)%ids.size()];
@@ -1995,7 +2011,7 @@ struct StandaloneWardrobePanel {
         using Change = formation::Change;
         const bool review_blades = edit.plan && edit.result == PartyResult::Review;
         const bool picking = edit.plan && !review_blades;
-        auto swap_target = [&](unsigned i) {
+        auto slot_target = [&](unsigned i) {
             auto p = *edit.plan;
             p.to = i;
             return p;
@@ -2003,14 +2019,14 @@ struct StandaloneWardrobePanel {
         if (picking && event && (event->up || event->down)) {
             for (int n = 0; n < 3; ++n) {
                 page.cursor = (page.cursor + (event->down ? 1 : 2)) % 3;
-                if (swap_target(page.cursor).valid()) break;
+                if (slot_target(page.cursor).valid()) break;
             }
         }
         const float sw = (w-8)/3;
         for (int i = 0; i < 3; ++i) {
             const auto id = ds.blades[i];
             const Rect r = rect(i*(sw+4), 66, sw);
-            const bool target = picking && swap_target(i).valid();
+            const bool target = picking && slot_target(i).valid();
             if (target && (click(r) || (event && event->confirm && page.cursor == unsigned(i)))) {
                 edit.plan->to = i;
                 edit.result = PartyResult::Review;
@@ -2019,6 +2035,7 @@ struct StandaloneWardrobePanel {
             if (id && !edit.plan && click(r)) {
                 page.filter = {};
                 page.selected = id;
+                if (edit.result != PartyResult::Pending) edit.result = PartyResult::Idle;
                 page.focus = 0;
                 return;
             }
@@ -2039,18 +2056,36 @@ struct StandaloneWardrobePanel {
             const auto &p = *edit.plan;
             const auto &old = party.gear[did];
             if (picking) {
-                label(0,122,w,kGold,blade_name(old.blades[p.from]) + tr("  ·  请选择交换目标", "  ·  Pick swap target"));
+                label(0,122,w,kGold,blade_name(p.binding() ? p.incoming : old.blades[p.from]) +
+                      tr("  ·  请选择目标槽", "  ·  Pick target slot"));
                 label(0,146,w,kWhite,tr("点击上方槽位或 ↑↓ 选择并确认", "Click a slot or use Up/Down + OK"));
+                for (unsigned i = 0; i < 3; ++i) {
+                    const auto option = slot_target(i);
+                    label(0,174+i*24,w,option.valid() ? kMint : kDim,
+                          std::to_string(i+1)+"  "+blade_name(old.blades[i])+"  ·  "+blade_block(option.check()));
+                }
             } else {
                 const auto g = p.blade_target();
-                label(0,119,w,kGold,driver_name(did) + (p.change == Change::SwapBlades ?
-                    tr("  ·  交换槽位", "  ·  Swap slots") : tr("  ·  更改首发", "  ·  Change lead")));
+                const auto action = p.change == Change::SwapBlades ? tr("交换槽位", "Swap slots") :
+                                    p.change == Change::Remove ? tr("卸下", "Disengage") :
+                                    p.change == Change::EngageLead ? tr("绑定并首发", "Engage as lead") :
+                                    p.binding() ? tr("绑定", "Engage") : tr("更改首发", "Change lead");
+                label(0,119,w,kGold,driver_name(did) + "  ·  " + action);
                 for (unsigned i = 0; i < 3; ++i)
-                    label(0,146+i*22,w,g.blades[i] == old.blades[i] ? kWhite : kGold,
+                    label(0,140+i*18,w,g.blades[i] == old.blades[i] ? kWhite : kGold,
                           std::to_string(i+1)+"   "+blade_name(old.blades[i])+"  →  "+blade_name(g.blades[i]));
+                if ((p.replacing() && (formation::free_engage(p.incoming) || formation::free_engage(old.blades[p.to]))) ||
+                    (p.change == Change::SwapBlades &&
+                     (formation::free_engage(old.blades[p.from]) || formation::free_engage(old.blades[p.to]))))
+                    label(0,198,w,kMint,tr("自由异刃随绑定更新调谐者", "Free Blade bonds follow engagement"));
                 label(0,217,w,kCyan,std::string(tr("首发  ", "Lead  "))+blade_name(ds.lead_blade)+
                       "  →  "+blade_name(g.blades[g.slot]));
-                label(0,245,w,kWarn,tr("备份仅含磁盘存档，未保存进度不在内", "Disk backup excludes unsaved progress"));
+                codex::DriverLiveStatus preview{};
+                std::copy_n(g.blades.begin(), 3, preview.blades.begin());
+                const auto *next_job = blades::driver_class(idx, live, preview);
+                label(0,236,w,kGold,std::string(tr("职业  ","Class  "))+(job ? job->get(en) : "—")+
+                      "  →  "+(next_job ? next_job->get(en) : "—"));
+                label(0,255,w,kWarn,tr("备份仅含磁盘存档，未保存进度不在内", "Disk backup excludes unsaved progress"));
                 const auto apply = rect(0,275,w);
                 if (canvas) ui::sdf::mini_pill(*canvas,apply,tr("确认应用", "Apply changes"),true,alpha);
                 if (click(apply) || (event && event->confirm)) {
@@ -2074,7 +2109,7 @@ struct StandaloneWardrobePanel {
             f.element ? element_name(f.element,en) : tr("属性", "Element"),
             f.weapon ? weapon(f.weapon) : tr("武器", "Weapon")};
         const float edges[] = {0, .26f, .45f, .66f, 1};
-        if (event && event->action_x) page.focus = (page.focus+1)%6;
+
         for (int i = 0; i < 4; ++i) {
             const Rect r = rect(w*edges[i], 112, w*(edges[i+1]-edges[i])-3);
             if (click(r) || (event && event->confirm && i == page.focus)) {
@@ -2107,7 +2142,11 @@ struct StandaloneWardrobePanel {
             const auto &b = rows[i];
             const float y = 140.f + 22*(i-start);
             const Rect r = rect(0,y,w,21);
-            if (click(r)) { page.selected = b.id; return; }
+            if (click(r)) {
+                if (edit.result != PartyResult::Pending) edit.result = PartyResult::Idle;
+                page.selected = b.id;
+                return;
+            }
             if (canvas && i == sel) ui::sdf::pill(*canvas,r,true,alpha);
             label(6,y+3,w*.31f-7,i == sel ? kGold : kWhite,blade_name(b.id));
             label(w*.31f,y+3,w*.18f,element_color(b.element),element_name(b.element,en));
@@ -2119,27 +2158,49 @@ struct StandaloneWardrobePanel {
             const auto &b = rows[sel];
             page.selected = b.id;
             label(0,h-118,w,kGold,"#"+std::to_string(b.id)+"  "+blade_name(b.id)+"  ·  "+weapon(b.weapon));
-            label(0,h-99,w,kWhite,std::string(tr("绑定  ", "Bond  "))+driver_name(b.bonded)+
-                  tr("    当前配置  ", "    Engaged  ")+driver_name(b.equipped));
-            label(0,h-80,w,b.candidate() ? kMint : kCyan,blade_reason(b.state));
+            label(0,h-99,w,kWhite,std::string(tr("调谐  ", "Bond  "))+driver_name(b.bonded)+
+                  tr("    当前绑定  ", "    Engaged  ")+driver_name(b.equipped));
+            const auto equipped = live.driver_status.find(b.equipped);
+            const bool first = equipped != live.driver_status.end() && equipped->second.lead_blade == b.id;
+            std::string reason = first ? tr("首发 · ", "Lead · ") : "";
+            if (formation::free_engage(b.id)) reason += tr("自由绑定 · ", "Free · ");
+            reason += blade_reason(b.state);
+            label(0,h-80,w,b.candidate() ? kMint : kCyan,reason);
         } else label(0,151,w,kDim,tr("无匹配异刃，返回键清除筛选", "No matches. Back resets filters"));
         const auto &g = party.gear[did];
         unsigned slot = 3;
         for (unsigned i = 0; i < 3; ++i)
             if (count && g.blades[i] == page.selected) slot = i;
-        formation::Plan lead_plan{epoch,party,g.slot,slot,Change::LeadBlade,did};
-        formation::Plan swap{epoch,party,slot,0,Change::SwapBlades,did};
-        while (swap.to < 3 && !swap.valid()) ++swap.to;
-        for (int i = 0; i < 2; ++i) {
-            const auto &plan = i ? swap : lead_plan;
-            const auto button = rect(i*(w+4)/2,h-55,(w-4)/2);
+        const bool idle = count && rows[sel].candidate();
+        const int actions = idle ? 2 : slot < 3 ? 3 : 0;
+        if (event && edit.result != PartyResult::Pending &&
+            (event->up || event->down || event->action_x || event->mouse_wheel_y || event->mouse_click))
+            edit.result = PartyResult::Idle;
+        if (event && event->action_x) page.focus = (page.focus+1)%(4+actions);
+        if (page.focus >= 4+actions) page.focus = 0;
+        const char *reason = nullptr;
+        for (int i = 0; i < actions; ++i) {
+            const auto action = idle ? (i ? Change::EngageLead : Change::Engage) :
+                                i == 0 ? Change::LeadBlade : i == 1 ? Change::SwapBlades : Change::Remove;
+            const char *name = idle ? (i ? tr("绑定并首发","Engage as lead") : tr("绑定","Engage")) :
+                               i == 0 ? tr("设为首发","Set lead") : i == 1 ? tr("交换槽位","Swap") :
+                               tr("卸下","Disengage");
+            const bool pick = idle || action == Change::SwapBlades;
+            formation::Plan plan{epoch,party,action == Change::LeadBlade ? g.slot : slot,
+                                 pick ? 0u : slot,action,did,uint16_t(idle ? page.selected : 0),relaxed};
+            if (pick) while (plan.to < 2 && !plan.valid()) ++plan.to;
+            const auto button = rect(i*(w+4)/actions,h-55,(w+4)/actions-4);
             const bool enabled = plan.valid() && edit.result != PartyResult::Pending;
-            if (canvas) ui::sdf::mini_pill(*canvas,button,i ? tr("交换槽位","Swap slots") : tr("设为首发","Set lead"),
-                                           page.focus == i+4,alpha,enabled);
-            if (enabled && (click(button) || (event && event->confirm && page.focus == i+4))) {
+            const bool focused = page.focus == i+4;
+            if (!enabled && (focused || (!reason && (idle || action == Change::Remove))))
+                reason = action == Change::LeadBlade && slot == g.slot ? tr("已是首发","Already leading") :
+                         blade_block(plan.check());
+            if (!enabled && click(button)) { page.focus = i+4; return; }
+            if (canvas) ui::sdf::mini_pill(*canvas,button,name,focused,alpha,enabled);
+            if (enabled && (click(button) || (event && event->confirm && focused))) {
                 edit.plan = plan;
                 edit.expires = now + std::chrono::seconds(20);
-                edit.result = i ? PartyResult::Idle : PartyResult::Review;
+                edit.result = pick ? PartyResult::Idle : PartyResult::Review;
                 page.cursor = plan.to;
                 return;
             }
@@ -2148,8 +2209,7 @@ struct StandaloneWardrobePanel {
             label(0,h-28,w,edit.result == PartyResult::Applied ? kMint : kWarn,party_message(edit.result));
         else if (!epoch || !party.editable())
             label(0,h-28,w,kDim,tr("只读 · 请在安全的本篇场景操作", "Read only · requires a safe field"));
-        else if (slot < 3 && !lead_plan.valid() && !swap.valid())
-            label(0,h-28,w,kDim,tr("当前槽位无可用操作 · 特殊配置受限", "No action · special slots restricted"));
+        else if (reason) label(0,h-28,w,kDim,reason);
         else label(0,h-28,w,kDim,std::to_string(count ? sel+1 : 0)+"/"+std::to_string(count)+
                    tr("   X 切筛选/操作 · 确认执行 · Y 换人", "   X focus · OK select · Y Driver"));
     }
