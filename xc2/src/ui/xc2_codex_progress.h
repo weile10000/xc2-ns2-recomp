@@ -191,6 +191,22 @@ inline PartyRoster read_party(const uint8_t *base, size_t size = kFormationExten
     out.unlocked = party_slots(base);
     const auto mercs = party_mercs(base);
     out.mercs = mercs;
+    uint64_t team_count{};
+    std::memcpy(&team_count,base+0x109940,8);
+    if (team_count > 3) out.irregular = true;
+    for (unsigned i = 0; i < 3; ++i) {
+        out.teams[i] = UINT32_MAX-i;
+        if (i >= team_count) continue;
+        const auto *row = base+0x1098c8+i*0x28;
+        std::memcpy(&out.teams[i],row+16,4);
+        std::memcpy(&out.missions[i],row+20,4);
+    }
+    if (size >= kBaseOffItemBox + kItemBoxSlotsBytes)
+        for (size_t off = 0; off+kItemSlotStride <= kItemBoxSlotsBytes; off += kItemSlotStride) {
+            uint32_t w{};
+            std::memcpy(&w,base+kBaseOffItemBox+off,4);
+            if ((w & 0x7ffffu) == ((6u << 13) | 408u)) out.overdrives += (w >> 19) & 1023u;
+        }
     out.aegis_form = base[0x10ae7d];
     for (unsigned bit : {0xbdcd, 0xd880})
         if (base[kBaseOffBookSeenBits + bit/8] & (1u << (bit%8)))

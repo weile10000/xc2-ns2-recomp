@@ -1192,6 +1192,67 @@ formation::Result enqueue_formation(::Ctx *ctx, uint64_t mb, const formation::Pl
         if (c->x[0] & 1) return R::Locked;
     }
     using Change = formation::Change;
+    if (plan.direct()) {
+        // These native menu operations complete synchronously, without a party serial.
+        auto call = [&](unsigned rva, uint64_t a = 0, uint32_t b = 0) {
+            c->x[0] = a;
+            c->x[1] = b;
+            c->x[2] = 0;
+            nxrt::dispatch_call(c,mb+rva);
+            return uint32_t(c->x[0]);
+        };
+        const auto &r = plan.before;
+        const auto id = plan.incoming;
+        if (plan.change == Change::Recall) {
+            for (auto fn : {0x29eda0,0x29f0a0,0x2a0680,0x29fc50,0x280f70,0x365960,0x368180})
+                if (!nxrt::fn_lookup(mb+fn)) return R::Refused;
+            const auto i = r.squad(id);
+            const auto team = r.teams[i], mission = r.missions[i];
+            if (call(0x29f0a0,mission) != team || call(0x2a0680,team) != mission ||
+                call(0x29fc50,mission) != 2) return R::Refused; // Never discard a completed mission.
+            for (unsigned j = i*6; j < i*6+6; ++j) {
+                const auto member = r.mercs[j];
+                if (member && (!(call(0x280f70,member)&1) || call(0x29eda0,member) != team))
+                    return R::Refused;
+            }
+            // Standalone cancellation releases the entire team, including Poppi handling.
+            call(0x365960,mission);
+            if (call(0x2a0680,team) || call(0x29fc50,mission) != 1) return R::Mismatch;
+            call(0x368180,team);
+        } else {
+            for (auto fn : {0x31dde0,0x308b00,0x52c980,0x277ea0,0x2831f0,0x2808b0,0x275b90,
+                            0x52c760,0x52c580,0x35e6d0,0x275ad0,0x35e960})
+                if (!nxrt::fn_lookup(mb+fn)) return R::Refused;
+            const auto bond = r.record(id)->bond;
+            if ((call(0x52c980,id)&1) || call(0x277ea0) == id || (call(0x2831f0,id)&1) ||
+                (call(0x2808b0,id)&1) || call(0x275b90,id) != bond || (call(0x52c760,id)&1) ||
+                (bond == 1 && (call(0x52c580,id)&1)) ||
+                (plan.driver == 1 && (call(0x308b00)&1))) return R::Refused;
+            // Same Driver list as the Overdrive menu. Keep the count in guest scratch.
+            std::memset(reinterpret_cast<void *>(req),0,72);
+            call(0x31dde0,req,2);
+            uint64_t count{};
+            if (!read_guest(req+64,count) || count > 32) return R::Refused;
+            bool found = false;
+            for (unsigned i = 0; i < count; ++i) {
+                uint16_t target{};
+                if (!read_guest(req+2*i,target)) return R::Refused;
+                if (target == plan.driver) found = true;
+            }
+            if (!found || call(0x35e6d0,25408) != r.overdrives) return R::Refused;
+            call(0x275ad0,id,plan.driver);
+            if (call(0x275b90,id) != plan.driver) return R::Mismatch;
+            call(0x35e960,25408,UINT32_MAX);
+            const auto remaining = call(0x35e6d0,25408);
+            if (remaining != r.overdrives-1) {
+                // Only undo the native bond write if no Protocol was consumed.
+                if (remaining == r.overdrives && call(0x275b90,id) == plan.driver)
+                    call(0x275ad0,id,bond);
+                return R::Mismatch;
+            }
+        }
+        return R::Applied;
+    }
     if (plan.identity()) {
         for (auto rva : {0x64d3e0,0x659ca0,0x52c760,0x28f3e0,0x280f00,0x278020,0x280f70})
             if (!nxrt::fn_lookup(mb+rva)) return R::Refused;

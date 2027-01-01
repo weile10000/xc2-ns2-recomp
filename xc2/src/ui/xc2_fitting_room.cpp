@@ -1896,6 +1896,9 @@ struct StandaloneWardrobePanel {
     static const char *blade_block(formation::Block block) {
         using B = formation::Block;
         switch (block) {
+        case B::NoProtocol: return tr("没有超频道具", "No Overdrive Protocol");
+        case B::Equipped: return tr("请先卸下或归还，再超频", "Disengage or return before Overdrive");
+        case B::MasterDriver: return tr("觉醒后的莱克斯可借用，请选择其他目标", "Master Driver Rex can borrow instead");
         case B::LockedSlot: return tr("尚未解锁", "Slot locked");
         case B::Story: return tr("剧情保护，未确认可卸下", "Story release not verified");
         case B::Special: return tr("特殊形态或身份受保护", "Protected form or identity");
@@ -2030,6 +2033,8 @@ struct StandaloneWardrobePanel {
         const bool review_blades = edit.plan && edit.result == PartyResult::Review;
         const bool picking = edit.plan && !review_blades;
         auto action_name = [](const formation::Plan &p) {
+            if (p.change == Change::Recall) return tr("撤销派遣","Recall team");
+            if (p.change == Change::Overdrive) return tr("超频","Overdrive");
             if (p.change == Change::Aegis) return p.before.aegis_form ? tr("切换为焰","Switch to Pyra") : tr("切换为光","Switch to Mythra");
             if (p.change == Change::Linked) return tr("切换形态","Change form");
             if (p.change == Change::NiaBlade) return tr("转为异刃","Become Blade");
@@ -2100,8 +2105,26 @@ struct StandaloneWardrobePanel {
                           std::to_string(i+1)+"  "+blade_name(old.blades[i])+"  ·  "+blade_block(option.check()));
                 }
             } else {
-                label(0,119,w,kGold,driver_name(p.identity() ? 2 : did) + "  ·  " + action_name(p));
-                if (p.identity()) {
+                label(0,119,w,kGold,(p.direct() ? blade_name(p.incoming) : driver_name(p.identity() ? 2 : did)) +
+                      "  ·  " + action_name(p));
+                if (p.change == Change::Recall) {
+                    const auto team = party.squad(p.incoming);
+                    label(0,144,w,kWarn,std::string(tr("撤销整个佣兵团任务 #","Cancel Merc Mission #"))+
+                          std::to_string(party.missions[team]));
+                    for (unsigned i = 0; i < 6; ++i) {
+                        const auto id = party.mercs[6*team+i];
+                        if (id) label((i%2)*w/2,166+(i/2)*19,w/2,kWhite,blade_name(id));
+                    }
+                    label(0,231,w,kWarn,tr("全队归还，本次进度和奖励将丢失","All return. Progress and rewards lost"));
+                } else if (p.change == Change::Overdrive) {
+                    label(0,150,w,kWhite,driver_name(party.record(p.incoming)->bond)+"  →  "+driver_name(did));
+                    label(0,177,w,kGold,std::string(tr("超频道具  ","Overdrive Protocol  "))+
+                          std::to_string(party.overdrives)+"  →  "+std::to_string(party.overdrives-1));
+                    label(0,205,w,kWarn,tr("永久更改调谐者，消耗 1 个道具","Changes bond and consumes 1 Protocol"));
+                    const bool pair = p.incoming == 1113 || p.incoming == 1114;
+                    label(0,231,w,kWhite,pair ? tr("两个联动形态一同转移","Both forms transfer together") :
+                          tr("异刃保持闲置，可再选择绑定","Blade stays idle until engaged"));
+                } else if (p.identity()) {
                     const bool blade = p.change == Change::NiaBlade;
                     label(0,148,w,kWarn,blade ? tr("尼娅退出队伍，解除她的全部绑定", "Nia leaves the party and releases all Blades")
                                                : tr("异刃尼娅离开，御刃者尼娅归队", "Blade Nia leaves and Driver Nia returns"));
@@ -2241,7 +2264,12 @@ struct StandaloneWardrobePanel {
         const bool linked = slot < 3 && (page.selected == 1113 || page.selected == 1114);
         const bool nia = did == 2 || (did == 1 && page.selected == 1011 && !party.nia_present());
         const int regular = engage ? 2 : slot < 3 ? 3 : 0;
-        const int actions = regular + int(aegis || linked) + int(nia);
+        const auto *entry = count ? party.record(page.selected) : nullptr;
+        const bool recall = entry && party.dispatched(entry->id);
+        const bool overdrive = entry && !recall && entry->bond && entry->bond != did &&
+                               party.protocol_target(entry->id,did);
+        const int extra = regular + int(aegis || linked);
+        const int actions = extra + int(recall || overdrive) + int(nia);
         if (event && edit.result != PartyResult::Pending &&
             (event->up || event->down || event->action_x || event->mouse_wheel_y || event->mouse_click))
             edit.result = PartyResult::Idle;
@@ -2250,18 +2278,20 @@ struct StandaloneWardrobePanel {
         const char *reason = nullptr;
         for (int i = 0; i < actions; ++i) {
             const auto action = nia && i == actions-1 ? (did == 2 ? Change::NiaBlade : Change::NiaDriver) :
+                                i == extra ? (recall ? Change::Recall : Change::Overdrive) :
                                 i >= regular ? (aegis ? Change::Aegis : Change::Linked) :
                                 engage ? (i ? Change::EngageLead : Change::Engage) :
                                 i == 0 ? Change::LeadBlade : i == 1 ? Change::SwapBlades : Change::Remove;
             const bool pick = (engage && i < regular) || action == Change::SwapBlades;
+            const bool selected_input = (engage && i < regular) || action == Change::Recall || action == Change::Overdrive;
             formation::Plan plan{epoch,party,action == Change::LeadBlade ? party.normal_lead(did) : slot,
-                                 pick ? 0u : slot,action,did,uint16_t(engage && i < regular ? page.selected : 0),relaxed};
+                                 pick ? 0u : slot,action,did,uint16_t(selected_input ? page.selected : 0),relaxed};
             if (pick) while (plan.to < 2 && !plan.valid()) ++plan.to;
             const auto name = action_name(plan);
             const auto button = rect(i*(w+4)/actions,h-55,(w+4)/actions-4);
             const bool enabled = plan.valid() && edit.result != PartyResult::Pending;
             const bool focused = page.focus == i+4;
-            if (!enabled && (focused || (!reason && (engage || action == Change::Remove))))
+            if (!enabled && (focused || (!reason && (engage || plan.direct() || action == Change::Remove))))
                 reason = action == Change::LeadBlade && slot == party.normal_lead(did) ? tr("已是首发","Already leading") :
                          blade_block(plan.check());
             if (!enabled && click(button)) { page.focus = i+4; return; }

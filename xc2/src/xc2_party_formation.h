@@ -66,6 +66,16 @@ struct Roster {
                !a->blocked && !b->blocked && !dispatched(id) && !dispatched(b->id);
     }
     std::array<uint16_t, 18> mercs{};
+    std::array<uint32_t,3> teams{}, missions{};
+    uint32_t overdrives{};
+    bool protocol_target(unsigned id, unsigned driver) const {
+        if (id <= 1014 || id == 1197 || free_engage(id) || driver == 4) return false;
+        if (driver == 1 && scenario >= 7060 && scenario <= 10048) return false;
+        return !special(id) || id == 1050 || linked_active(id);
+    }
+    unsigned squad(unsigned id) const {
+        return unsigned(std::find(mercs.begin(),mercs.end(),id)-mercs.begin()) / 6;
+    }
     std::vector<Engagement> records;
     const Engagement *record(unsigned id) const {
         for (const auto &e : records) if (e.id == id) return &e;
@@ -96,8 +106,8 @@ struct Roster {
     }
 };
 
-enum class Change { Members, SwapBlades, LeadBlade, Engage, EngageLead, Remove, Aegis, Linked, NiaBlade, NiaDriver };
-enum class Block { None, Invalid, LockedSlot, Special, Story, Last, Bond, Unavailable, SourceLead, SourceLast, Awakening, DualNia, Dromarch, Leader };
+enum class Change { Members, SwapBlades, LeadBlade, Engage, EngageLead, Remove, Aegis, Linked, NiaBlade, NiaDriver, Recall, Overdrive };
+enum class Block { None, Invalid, LockedSlot, Special, Story, Last, Bond, Unavailable, SourceLead, SourceLast, Awakening, DualNia, Dromarch, Leader, NoProtocol, Equipped, MasterDriver };
 
 struct Plan {
     uint64_t epoch{};
@@ -256,6 +266,40 @@ struct Plan {
                 before.gear[driver].bonded[to] == e->bond);
     }
 
+    bool direct() const { return change == Change::Recall || change == Change::Overdrive; }
+    Block check_direct() const {
+        const auto *e = before.record(incoming);
+        if (!e || !e->canonical()) return Block::Unavailable;
+        if (change == Change::Recall) {
+            const auto i = before.squad(incoming);
+            if (i >= 3 || !before.teams[i] || !before.missions[i] ||
+                std::count(before.teams.begin(),before.teams.end(),before.teams[i]) != 1 ||
+                std::count(before.missions.begin(),before.missions.end(),before.missions[i]) != 1)
+                return Block::Unavailable;
+            for (unsigned j = 6*i; j < 6*i+6; ++j) {
+                const auto id = before.mercs[j];
+                if (!id) continue;
+                const auto *member = before.record(id);
+                if (!member || !member->canonical() || member->state != 2 || member->owner ||
+                    std::count(before.mercs.begin(),before.mercs.end(),id) != 1) return Block::Unavailable;
+            }
+            return Block::None;
+        }
+        auto present = [&](unsigned d) {
+            return (d == 1 || d == 2 || d == 3 || d == 6) &&
+                   std::find(before.members.begin(),before.members.end(),d) != before.members.end();
+        };
+        if (driver == 1 && before.scenario >= 7060 && before.scenario <= 10048) return Block::MasterDriver;
+        if (!before.protocol_target(incoming,driver) || protected_id(incoming)) return Block::Special;
+        if ((incoming == 1113 || incoming == 1114) && before.record(2227-incoming)->restore)
+            return Block::Unavailable;
+        if (!present(driver) || !present(e->bond) || driver == e->bond) return Block::Bond;
+        if (e->owner) return Block::Equipped;
+        if (e->state != 1 || e->blocked || e->restore || before.dispatched(incoming)) return Block::Unavailable;
+        for (const auto &g : before.gear)
+            if (std::find(g.blades.begin(),g.blades.end(),incoming) != g.blades.end()) return Block::Unavailable;
+        return before.overdrives ? Block::None : Block::NoProtocol;
+    }
     bool locked() const {
         if (change != Change::Members) return false;
         return (!from || !to) && before.scenario >= 1001 && before.scenario <= 1031;
@@ -267,6 +311,7 @@ struct Plan {
         if (change == Change::Members)
             return from != to && from < ids.size() && to < ids.size() && ids[from] && ids[to] &&
                    (from < 3 || to < 3) ? B::None : B::Invalid;
+        if (direct()) return check_direct();
         if (identity()) return check_identity();
         if (!driver || driver >= before.gear.size() || to >= 3 ||
             std::find(ids.begin(), ids.end(), driver) == ids.end()) return B::Invalid;
@@ -396,6 +441,28 @@ struct Plan {
             if (!valid()) return false;
             if (identity()) return identity_matches(after);
             auto expected = before;
+            if (change == Change::Overdrive) {
+                --expected.overdrives;
+                if (incoming == 1050) expected.mirror_bond = uint16_t(driver);
+                for (auto &e : expected.records)
+                    if (e.id == incoming || ((incoming == 1113 || incoming == 1114) && e.id == 2227-incoming))
+                        e.bond = uint16_t(driver);
+                return expected == after;
+            }
+            if (change == Change::Recall) {
+                const auto team = before.squad(incoming);
+                expected.missions[team] = 0;
+                std::fill_n(expected.mercs.begin()+6*team,6,0);
+                for (auto &e : expected.records) {
+                    const bool pair = (e.id == 1113 || e.id == 1114) && before.squad(2227-e.id) == team;
+                    const bool aegis = e.id >= 1001 && e.id <= 1003 &&
+                                       (before.squad(1001) == team || before.squad(1002) == team);
+                    if (before.squad(e.id) != team && !((pair || aegis) && e.state == 2)) continue;
+                    e.state = 1;
+                    e.blocked = 0;
+                }
+                return expected == after;
+            }
             expected.gear[driver] = blade_target();
             if (source()) expected.gear[source()] = source_target();
             auto &g = expected.gear[driver];
@@ -452,6 +519,7 @@ inline bool prepare(uint8_t *req, const Plan &p) {
         const auto &g = p.before.gear[id];
         if (slot != g.slot || std::memcmp(entry+8, g.blades.data(), id == 1 ? 10 : 6)) return false;
     }
+    if (p.direct()) return false;
     if (p.identity()) return true; // Task 53 owns its own request.
     if (p.change != Change::Members) {
         // Retail 0x64c488: mark one changed entry and resolve its lead to a physical slot.

@@ -848,6 +848,8 @@ void update(const Native &native, uint64_t visit, bool safe, bool supported, boo
             if (b.menu_open) b.lineup_result = R::MenuOpen;
             else b.lineup_result = ready ? party::enqueue_formation(native.ctx, native.mb, p, b.ticket,
                                                                      b.lineup_position) : R::Refused;
+            if (p.direct() && b.lineup_result == R::Applied && !p.matches(codex::read_party(native.base)))
+                b.lineup_result = R::Mismatch;
             if (b.lineup_result == R::Pending) {
                 b.tracking = true;
                 b.marker_checked = false;
