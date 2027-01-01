@@ -572,6 +572,68 @@ static void test_world() {
     assert(weapon_matches_owner(katana_chip, theory_owner));
 }
 
+static void test_formation() {
+    using namespace xc2::formation;
+    Roster r{};
+    r.members = {1,2,3,6,4};
+    r.leader_kind = r.secondary_kind = 3;
+    r.leader_id = r.control[0] = 1;
+    r.scenario = 4000;
+    r.gear[1] = {3, {1001,0,1011,1002,1003}};
+    r.gear[2] = {0, {1004}};
+    r.gear[3] = {2, {1105,0,1010}};
+    r.gear[6] = {2, {1014,0,1009}};
+    r.gear[4] = {2, {1006,1005,1007}};
+    assert(r.editable());
+    std::array<uint8_t, 0x240> req{};
+    for (unsigned i = 0; i < 5; ++i) {
+        auto *row = req.data()+20*i;
+        auto id = r.members[i];
+        row[0] = uint8_t(id);
+        row[4] = uint8_t(r.gear[id].slot);
+        std::memcpy(row+8, r.gear[id].blades.data(), 10);
+        row[18] = uint8_t(id);
+    }
+    req[0x134] = 1;
+    for (unsigned i = 0; i < 11; ++i) for (unsigned j = 0; j < 11; ++j) {
+        Plan p{7,r,i,j};
+        const bool eligible = i < 5 && j < 5 && i != j && (i < 3 || j < 3);
+        auto copy = req;
+        assert(p.valid() == eligible && prepare(copy.data(), p) == eligible);
+        if (!eligible) { assert(copy == req); continue; }
+        auto after = r;
+        std::swap(after.members[i], after.members[j]);
+        after.leader_id = after.members[0];
+        assert(p.matches(after) && !p.matches(r));
+        assert(copy[0x108] == after.leader_id && copy[0x134] == 1);
+        assert(!std::memcmp(copy.data()+i*20, req.data()+j*20, 20));
+        assert(!std::memcmp(copy.data()+j*20, req.data()+i*20, 20));
+        after.gear[1].bonded[4] = 2;
+        assert(!p.matches(after));
+        after.gear = r.gear;
+        after.gear[1].blades[4] = 0;
+        assert(!p.matches(after));
+    }
+    Plan p{7,r,0,2};
+    req[16] ^= 1;
+    assert(!prepare(req.data(), p));
+    for (auto scenario : {1000,1001,1031,1032}) {
+        p.before.scenario = uint16_t(scenario);
+        assert(p.valid() == (scenario == 1000 || scenario == 1032));
+    }
+    p.before.members[3] = 1;
+    assert(!p.valid());
+    p.before = r;
+    p.before.leader_kind = 4;
+    assert(!p.valid());
+    p.before = r;
+    p.before.members[1] = 0;
+    assert(!p.valid());
+    p.before = r;
+    p.before.control[0] = 3;
+    assert(!p.valid());
+}
+
 static void test_party_roster() {
     using namespace xc2::codex;
     Bytes base(kBaseOffNgPlus + 64, 0);
@@ -1400,6 +1462,7 @@ int main() {
     test_spawn_conditions();
     test_travel_evidence();
     test_world();
+    test_formation();
     test_party_roster();
     test_codex_progress();
     test_voice_curation();

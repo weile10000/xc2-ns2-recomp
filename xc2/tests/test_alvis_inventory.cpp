@@ -45,7 +45,7 @@ std::string xc2::nav::ArchiveTable::text(uint32_t, const char *) const {
 }
 static uint32_t mode[3]{};
 static uint64_t object = reinterpret_cast<uint64_t>(mode);
-static uint32_t data[extent / 4 + 1]{};
+static uint32_t data[xc2::codex::kBaseOffNgPlus / 4 + 1]{};
 static auto base = reinterpret_cast<uint8_t *>(data);
 static uint32_t mock_guest_stack[64]{};
 bool is_mock_stack(uint64_t p) {
@@ -63,8 +63,21 @@ static uint32_t &word(unsigned i) {
 static uint64_t mb = uint64_t(&object) - 0xf26a78ull;
 static unsigned chip_stock = 2, native_changes = 0;
 static bool compatible = true, debit = true;
+static bool waiting;
+static unsigned submitted;
+xc2::formation::Result xc2::party::enqueue_formation(Ctx *, uint64_t, const formation::Plan &p, uint32_t &ticket) {
+    assert(p.valid());
+    ++submitted;
+    ticket = 0; // Zero is a valid task serial.
+    return formation::Result::Pending;
+}
 void nxrt::dispatch_call(Ctx *c, uint64_t fn) {
     const uint64_t rva = fn - mb;
+    if (rva == 0x641640) {
+        assert(c->x[0] == 0);
+        c->x[0] = waiting;
+        return;
+    }
     const auto slot = xc2::codex::kBaseOffDrivers + 0x570;
     auto &weapon = data[(xc2::codex::kBaseOffBladeTable + 0x82c) / 4];
     const auto arts_off = xc2::arts::table(1, 1);
@@ -581,6 +594,77 @@ int main() {
     auto &pref = parsed.blade_status.at(1001).preferences;
     assert(pref.categories[0] == 12 && pref.categories[1] == 23);
     assert(pref.items[0] == 40022 && pref.items[1] == 40033);
+
+    // Formation is asynchronous. Guard against stale snapshots, reject re-entry,
+    // and keep tracking until retirement even with the drawer closed.
+    using F = xc2::formation::Result;
+    using namespace xc2::codex;
+    status_active(true);
+    tick();
+    const auto party_off = kBaseOffPartyVanguard;
+    auto put = [&](size_t off, uint16_t n) { std::memcpy(base+off, &n, 2); };
+    put(kBaseOffScenarioFlag, 4000);
+    std::memset(base+party_off, 0, 0x4c);
+    std::memset(base+kBaseOffBladeTable, 0, kBladeSlotCount*kBladeSlotStride);
+    for (int j = 0; j < 2; ++j) {
+        auto d = kBaseOffDrivers + j*kDriverStride;
+        put(d+12, 1);
+        put(d+14, j+1);
+        put(d+16, 0);
+        std::memset(base+d+18, 0, 10);
+        put(d+18, 1001+j*3);
+        auto record = kBaseOffBladeTable + j*kBladeSlotStride;
+        put(record, 1);
+        put(record+2, 1);
+        put(record+4, j+1);
+        put(record+6, 1001+j*3);
+        put(party_off+6*j, j+1);
+        put(party_off+6*j+2, 1+2*j);
+    }
+    put(party_off+60, 3);
+    put(party_off+64, 1);
+    const xc2::formation::Plan plan{status_epoch(), read_party(base), 0, 1};
+    assert(plan.valid() && plan.before.gear[2].bonded[0] == 1);
+    put(kBaseOffBladeTable+4, 2);
+    assert(!read_party(base).editable());
+    put(kBaseOffBladeTable+4, 1);
+    ok = false;
+    assert(submit_formation(plan) == F::NoBackup);
+    ok = true;
+    assert(submit_formation(plan) == F::Pending);
+    tick(false);
+    assert(formation_result() == F::Refused && !submitted);
+    tick();
+    assert(submit_formation(plan) == F::Pending);
+    put(kBaseOffDrivers+18, 1002);
+    tick();
+    assert(formation_result() == F::Refused && !submitted);
+    put(kBaseOffDrivers+18, 1001);
+    tick();
+    assert(submit_formation(plan) == F::Pending);
+    status_active(false);
+    assert(formation_result() == F::Refused && !submitted);
+    status_active(true);
+    tick();
+    assert(submit_formation(plan) == F::Pending);
+    tick();
+    assert(formation_result() == F::Pending && submitted == 1);
+    tick();
+    assert(formation_result() == F::Mismatch);
+    tick();
+    assert(submit_formation(plan) == F::Pending);
+    waiting = true;
+    tick();
+    assert(submit_formation(plan) == F::Refused);
+    status_active(false);
+    put(party_off, 2);
+    put(party_off+6, 1);
+    put(party_off+64, 2);
+    tick(false);
+    assert(formation_result() == F::Pending && bridge.tracking);
+    waiting = false;
+    tick(false);
+    assert(formation_result() == F::Applied && !bridge.tracking && submitted == 2);
 
     mode[2] = 1;
     tick();

@@ -9,6 +9,7 @@
 #include "ui/xc2_hub_language.h"
 #include "ui/xc2_sdf_widgets.h"
 #include "xc2_game_state.h"
+#include "xc2_party_switch.h"
 #include "xc2_nav_mesh.h"
 #include "ui/xc2_world_codex.h"
 #include <array>
@@ -739,6 +740,11 @@ struct Bridge {
     std::atomic<bool> open{false}, gear_open{false}, typing{false}, status_open{false};
     std::optional<std::variant<Replacement, arts::Plan>> replacement;
     ReplaceResult replace_result{};
+    std::optional<formation::Plan> lineup;
+    std::atomic<bool> tracking{false}; // Keep polling an accepted task even after F2 closes.
+    uint32_t ticket{};
+    formation::Result lineup_result{};
+    Clock::time_point lineup_until{};
     Clock::time_point replace_until{};
     std::shared_ptr<const Holdings> stock;
     std::shared_ptr<const std::vector<alvis::loadout::EquippedSlot>> equipped_slots;
@@ -763,10 +769,10 @@ struct Bridge {
 void update(const Native &native, uint64_t visit, bool safe, bool supported, bool logos_enabled) {
     auto &b = bridge;
     std::unique_lock lock(b.mu, std::try_to_lock);
-    if (!lock || (!b.open && !b.gear_open && !b.status_open))
+    if (!lock || (!b.open && !b.gear_open && !b.status_open && !b.tracking))
         return;
     auto now = Clock::now();
-    if (!b.request && !b.loadout_request && !b.sell_request && !b.replacement && now < b.next && visit == b.lastVisit &&
+    if (!b.lineup && !b.request && !b.loadout_request && !b.sell_request && !b.replacement && now < b.next && visit == b.lastVisit &&
         (!b.lastBase || uint64_t(native.base) == b.lastBase))
         return;
     b.next = now + std::chrono::milliseconds(250);
@@ -786,6 +792,37 @@ void update(const Native &native, uint64_t visit, bool safe, bool supported, boo
              : nxrt::cheats::loaded_count() ? Gate::Conflict
              : !native.ready()              ? Gate::Unsupported
                                             : Gate::Ready;
+    if (b.lineup) {
+        using R = formation::Result;
+        const auto &p = *b.lineup;
+        const bool same = live && p.epoch == b.epoch && native.ctx &&
+                          nxrt::mem::is_mapped(key, codex::kBaseOffNgPlus + 1);
+        if (b.tracking) {
+            // A missing ticket is meaningful only after successful admission on this visit.
+            if (!same) b.lineup_result = R::Mismatch;
+            else if (!(native.call(0x641640, b.ticket) & 1))
+                b.lineup_result = p.matches(codex::read_party(native.base)) ? R::Applied : R::Mismatch;
+            else if (now > b.lineup_until) b.lineup_result = R::Mismatch;
+        } else {
+            const bool ready = same && b.status_open && b.gate == Gate::Ready && now <= b.lineup_until &&
+                               !b.request && !b.sell_request && !b.loadout_request && !b.replacement &&
+                               codex::read_party(native.base) == p.before;
+            b.lineup_result = ready ? party::enqueue_formation(native.ctx, native.mb, p, b.ticket) : R::Refused;
+            if (b.lineup_result == R::Pending) {
+                b.tracking = true;
+                b.lineup_until = now + std::chrono::seconds(30);
+                NXLOG_I("party", "formation accepted ticket=%u swap=%u/%u", b.ticket, p.from, p.to);
+            }
+        }
+        b.gate = Gate::Busy;
+        if (b.lineup_result != R::Pending) {
+            NXLOG_I("party", "formation end ticket=%u result=%d", b.ticket, int(b.lineup_result));
+            b.tracking = false;
+            b.lineup.reset();
+            b.next = {};
+        }
+        return;
+    }
     b.limits.clear();
     if (b.replacement) {
         const auto p = *b.replacement;
@@ -2860,7 +2897,7 @@ std::mutex browser_mutex;
 } // namespace
 
 bool active() {
-    return bridge.open.load() || bridge.gear_open.load() || bridge.status_open.load();
+    return bridge.open.load() || bridge.gear_open.load() || bridge.status_open.load() || bridge.tracking.load();
 }
 void sample(Ctx *c, uint64_t mb, uint64_t visit, uint64_t base, bool safe, bool supported, bool logos_enabled) {
     update({c, mb, reinterpret_cast<uint8_t *>(base)}, visit, safe, supported, logos_enabled);
@@ -2947,6 +2984,10 @@ void status_active(bool open) {
     std::lock_guard lock(bridge.mu);
     if (bridge.status_open == open) return;
     bridge.status_open = open;
+    if (!open && bridge.lineup && !bridge.tracking) {
+        bridge.lineup.reset();
+        bridge.lineup_result = formation::Result::Refused;
+    }
     bridge.replacement.reset();
     bridge.replace_result = ReplaceResult::Idle;
     bridge.next = {};
@@ -2954,7 +2995,25 @@ void status_active(bool open) {
 }
 uint64_t status_epoch() {
     std::lock_guard lock(bridge.mu);
-    return bridge.status_open && bridge.gate == Gate::Ready ? bridge.epoch : 0;
+    return bridge.status_open && !bridge.lineup && bridge.gate == Gate::Ready ? bridge.epoch : 0;
+}
+formation::Result formation_result() {
+    std::lock_guard lock(bridge.mu);
+    return bridge.lineup_result;
+}
+formation::Result submit_formation(const formation::Plan &p) {
+    using R = formation::Result;
+    std::lock_guard lock(browser_mutex);
+    if (!p.valid() || status_epoch() != p.epoch) return R::Refused;
+    if (!browser.backup || !browser.backup()) return R::NoBackup;
+    std::lock_guard bl(bridge.mu);
+    if (!bridge.status_open || bridge.epoch != p.epoch || bridge.gate != Gate::Ready ||
+        bridge.request || bridge.sell_request || bridge.loadout_request || bridge.replacement || bridge.lineup)
+        return R::Refused;
+    bridge.lineup = p;
+    bridge.ticket = 0xffffffffu;
+    bridge.lineup_until = Clock::now() + std::chrono::seconds(2);
+    return bridge.lineup_result = R::Pending;
 }
 ReplaceResult replacement_result() {
     std::lock_guard lock(bridge.mu);
@@ -2967,7 +3026,7 @@ template <typename T> static ReplaceResult submit_status(const T &p) {
     if (!browser.backup || !browser.backup()) return ReplaceResult::NoBackup;
     std::lock_guard bl(bridge.mu);
     if (!bridge.status_open || bridge.epoch != p.epoch || bridge.gate != Gate::Ready ||
-        bridge.request || bridge.sell_request || bridge.loadout_request || bridge.replacement)
+        bridge.request || bridge.sell_request || bridge.loadout_request || bridge.replacement || bridge.lineup)
         return ReplaceResult::Refused;
     bridge.replacement = p;
     bridge.replace_until = Clock::now() + std::chrono::seconds(2);

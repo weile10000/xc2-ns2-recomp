@@ -5,8 +5,14 @@
 #include <cstdint>
 
 #include "xc2_party_logic.h"
+#include "xc2_party_formation.h"
+
+struct Ctx;
 
 namespace xc2::party {
+
+// Called only on the game thread after checking the live save and field gates.
+formation::Result enqueue_formation(::Ctx *ctx, uint64_t mb, const formation::Plan &plan, uint32_t &ticket);
 
 // Registers the 3.0.1 runtime hooks (GameApplet::update, TargetManager::onReset, Special HUD, Blade HUD binders).
 void arm_301(uint64_t main_base);

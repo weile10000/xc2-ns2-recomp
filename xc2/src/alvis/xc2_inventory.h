@@ -2,6 +2,7 @@
 #pragma once
 #include <cstdint>
 #include "xc2_driver_arts.h"
+#include "xc2_party_formation.h"
 #include <filesystem>
 #include <functional>
 #include "nxrt/abi.h"
@@ -27,6 +28,8 @@ uint64_t status_epoch();
 ReplaceResult submit_replacement(const Replacement &plan);
 ReplaceResult submit_arts(const arts::Plan &plan);
 ReplaceResult replacement_result();
+formation::Result submit_formation(const formation::Plan &plan);
+formation::Result formation_result();
 
 // Fitting Room full-height Gear & Loadouts drawer hooks (reuses Alvis catalog, snapshots & native equip).
 void open_gear_drawer();

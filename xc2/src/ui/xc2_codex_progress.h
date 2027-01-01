@@ -37,6 +37,7 @@
 
 #include "xc2_world_codex.h"
 #include "../xc2_driver_arts.h"
+#include "../xc2_party_formation.h"
 
 namespace xc2::codex {
 
@@ -165,12 +166,57 @@ struct DriverPouchSlot {
 };
 
 // Native positions are meaningful even when earlier positions are empty.
-struct PartyRoster {
-    std::array<uint16_t, 10> members{};
-    uint32_t leader_kind = 0; // 3 Driver, 4 Blade. Separate from battle control.
-    uint32_t leader_id = 0;
-    bool operator==(const PartyRoster&) const = default;
-};
+using PartyRoster = formation::Roster;
+
+// Requires the same mapped base span as parse_base_progress. Preserve malformed
+// slots as a read-only view and never turn them into writable empty positions.
+inline PartyRoster read_party(const uint8_t *base) {
+    PartyRoster out;
+    auto word = [](const uint8_t *p) {
+        uint16_t v;
+        std::memcpy(&v, p, 2);
+        return v;
+    };
+    out.scenario = word(base + kBaseOffScenarioFlag);
+    const auto *party = base + kBaseOffPartyVanguard;
+    for (size_t i = 0; i < out.members.size(); ++i) {
+        const auto *row = party + i*kPartySlotStride;
+        const auto id = word(row);
+        if (i < 3) out.control[i] = word(row+2);
+        if (!id) continue;
+        if (id <= kDriverCount) out.members[i] = id;
+        if (id >= out.gear.size()) { out.irregular = true; continue; }
+        const auto *d = base + kBaseOffDrivers + (id-1)*kDriverStride;
+        if (word(d+12) != 1 || word(d+14) != id) out.irregular = true;
+        out.gear[id].slot = word(d+16);
+        std::memcpy(out.gear[id].blades.data(), d+kDriverOffBlades, id == 1 ? 10 : 6);
+    }
+    // Verify both sides of each engagement, including Rex's two extra slots.
+    // The bonded Driver (+2) need not be the equipped Driver (+4).
+    std::array<const uint8_t *, kBladeSlotCount> records{};
+    for (size_t i = 0; i < kBladeSlotCount; ++i) {
+        const auto *b = base + kBaseOffBladeTable + i*kBladeSlotStride;
+        const auto id = word(b+6);
+        if (!word(b) || id < 1001 || id > 1422) continue;
+        if (records[id-1001]) out.irregular = true;
+        records[id-1001] = b;
+    }
+    for (size_t id = 1; id < out.gear.size(); ++id) {
+        auto &g = out.gear[id];
+        for (size_t i = 0; i < g.blades.size(); ++i) {
+            const auto bid = g.blades[i];
+            if (!bid) continue;
+            const auto *b = bid >= 1001 && bid <= 1422 ? records[bid-1001] : nullptr;
+            if (!b || word(b) != 1 || word(b+4) != id) out.irregular = true;
+            else g.bonded[i] = word(b+2);
+        }
+    }
+    std::memcpy(&out.leader_kind, party+0x3c, 4);
+    std::memcpy(&out.leader_id, party+0x40, 4);
+    std::memcpy(&out.secondary_kind, party+0x44, 4);
+    std::memcpy(&out.secondary_id, party+0x48, 4);
+    return out;
+}
 
 struct DriverLiveStatus {
     uint16_t level = 0;
@@ -627,16 +673,7 @@ inline bool parse_base_progress(const uint8_t* base, size_t base_sz, LiveProgres
         }
     }
 
-    if (!torna && kBaseOffPartyVanguard + 0x44 <= base_sz) {
-        const auto *party = base + kBaseOffPartyVanguard;
-        for (size_t i = 0; i < out.roster.members.size(); ++i) {
-            uint16_t did = 0;
-            std::memcpy(&did, party + i * kPartySlotStride, 2);
-            if (did && did <= kDriverCount) out.roster.members[i] = did;
-        }
-        std::memcpy(&out.roster.leader_kind, party + 0x3c, 4);
-        std::memcpy(&out.roster.leader_id, party + 0x40, 4);
-    }
+    if (!torna) out.roster = read_party(base);
 
     if (!torna && kBaseOffPartyVanguard + 3u * kPartySlotStride <= base_sz) {
         for (size_t s = 0; s < 3u; ++s) {

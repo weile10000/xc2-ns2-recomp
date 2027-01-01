@@ -11,6 +11,7 @@
 
 #include <atomic>
 #include <chrono>
+#include <cmath>
 #include <cstring>
 
 #include "nxrt/config.h"
@@ -1124,6 +1125,51 @@ void register_hook(uint64_t rva, nxrt::GuestFn wrapper, nxrt::GuestFn& orig_out,
 }
 
 }  // namespace
+
+formation::Result enqueue_formation(::Ctx *ctx, uint64_t mb, const formation::Plan &plan, uint32_t &ticket) {
+    using R = formation::Result;
+    if (!ctx || !mb || mb != g_main_base || !plan.valid()) return R::Refused;
+    for (auto rva : {0x2e77e0, 0x319500, 0x3007f0, 0x641520, 0x641640, 0x63ddb0, 0x31c420,
+                     0x305d30, 0x600ec0, 0x601160, 0x3e1300, 0x7891c0, 0x7892a0, 0x305bc0, 0x012fe0})
+        if (!nxrt::fn_lookup(mb + rva)) return R::Refused;
+    const auto req = request_buffer_below_sp(ctx);
+    if (!req) return R::Refused;
+    update_game_menu_state(ctx);
+    if (!is_cycle_state_ready(false) || g_restore_pending.load() || g_cycle_req.load()) return R::Busy;
+    // Run native probes on a copy. Reserve the entire request and actor handle above guest SP.
+    auto copy = *ctx;
+    auto *c = &copy;
+    c->x[31] = req;
+    const auto mode = game::query_game_mode(c);
+    if (mode.ira || mode.in_battle) return R::Busy;
+    c->x[0] = 0;
+    nxrt::dispatch_call(c, mb + 0x641520); // Both the party queue and outstanding outer tasks.
+    if (c->x[0] & 1) {
+        NXLOG_I("party", "formation blocked by pending native tasks");
+        return R::Busy;
+    }
+    if (!plan.from || !plan.to) {
+        c->x[0] = 0xa9d;
+        nxrt::dispatch_call(c, mb + 0x3007f0);
+        if (c->x[0] & 1) return R::Locked;
+    }
+    game::fill_party_request(c, req);
+    if (!formation::prepare(reinterpret_cast<uint8_t *>(req), plan)) {
+        NXLOG_W("party", "formation paused: native slots differ from the reviewed roster");
+        return R::Refused;
+    }
+    if (!capture_spawn_positions(c, req, req + 0x240)) return R::NoPosition;
+    for (auto offset : {288, 292, 296, 304}) {
+        float value;
+        if (!read_guest(req + offset, value) || !std::isfinite(value)) return R::NoPosition;
+    }
+    c->x[0] = req;
+    nxrt::dispatch_call(c, mb + 0x63ddb0);
+    ticket = static_cast<uint32_t>(c->x[0]);
+    if (ticket == 0xffffffffu) return R::Busy;
+    g_pre_battle.valid = false;
+    return R::Pending;
+}
 
 bool enabled() {
     return g_enabled.load(std::memory_order_relaxed);

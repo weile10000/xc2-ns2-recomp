@@ -1689,6 +1689,27 @@ struct StandaloneWardrobePanel {
         return {box.x + 12*s + tab*(w + 4*s), box.y + 8*s, w, 24*s};
     }
 
+    using PartyResult = formation::Result;
+    struct PartyEditor {
+        std::optional<formation::Plan> plan;
+        PartyResult result{};
+        std::chrono::steady_clock::time_point expires{};
+    } lineup;
+
+    const char *party_message() const {
+        switch (lineup.result) {
+        case PartyResult::Applied: return tr("已核对阵容、队长及异刃配置", "Party, leader and Blades verified");
+        case PartyResult::Pending: return tr("等待原生编成完成…", "Waiting for the game…");
+        case PartyResult::Mismatch: return tr("未能核实，请先检查原生菜单", "Unverified. Check native menu first");
+        case PartyResult::NoBackup: return tr("备份失败，未提交", "Backup failed. No changes");
+        case PartyResult::Refused: return tr("状态变化或请求失效，请重新选择", "State changed. Select again");
+        case PartyResult::Busy: return tr("场景或任务忙，请稍后再试", "Field or task busy. Try later");
+        case PartyResult::Locked: return tr("剧情限制，暂不能更换队长", "Leader locked by story");
+        case PartyResult::NoPosition: return tr("无法定位操控角色，未提交", "No field position. No changes");
+        default: return "";
+        }
+    }
+
     void party_page(const CodexStore &store, uint32_t owner, Rect box, float s,
                     const Canvas *canvas, const Event *event, float alpha) {
         const auto &live = store.live_prog;
@@ -1709,8 +1730,54 @@ struct StandaloneWardrobePanel {
         auto member_box = [&](int i) -> Rect {
             return {x + (i%3)*(cw + 4*s), box.y + (i < 3 ? 60 : 106 + (i/3-1)*26)*s, cw, 23*s};
         };
+        int last = 9;
+        while (last >= 3 && !ids[last]) --last;
+        const float y = 113.f + 26.f*std::max(1, last/3);
+        const Rect primary{x, box.y+(y+154)*s, (w-6*s)*.5f, 24*s};
+        const Rect secondary{x+primary.w+6*s, primary.y, primary.w, primary.h};
+        const auto epoch = live.in_game ? xc2::inventory::status_epoch() : 0;
+        const auto now = std::chrono::steady_clock::now();
+        const auto pos = owner ? unsigned(std::find(ids.begin(), ids.end(), owner)-ids.begin()) : 10u;
+        const bool selectable = pos < ids.size() && epoch && party.editable();
+        if (lineup.result == PartyResult::Pending) lineup.result = xc2::inventory::formation_result();
+        if (lineup.plan && (lineup.plan->before != party || lineup.plan->epoch != epoch ||
+                            now > lineup.expires || (lineup.result == PartyResult::Review && pos != lineup.plan->from))) {
+            lineup = {};
+            lineup.result = PartyResult::Refused;
+            if (event) return;
+        }
+        const bool staged = lineup.result == PartyResult::Review && lineup.plan;
+        const bool moving = lineup.plan && !staged;
+        const bool pair = moving && selectable && lineup.plan->from != pos && (lineup.plan->from < 3 || pos < 3);
+        const bool can_start = selectable && lineup.result != PartyResult::Pending && (!moving || pair);
         if (event) {
             const auto &e = *event;
+            if (lineup.result == PartyResult::Pending) return;
+            const bool main = e.confirm || hit_click(e, primary);
+            const bool alt = e.action_x || hit_click(e, secondary);
+            if (alt && lineup.plan) { lineup = {}; return; }
+            if (staged) {
+                if (main) {
+                    lineup.result = xc2::inventory::submit_formation(*lineup.plan);
+                    lineup.plan.reset();
+                }
+                return;
+            }
+            if ((main && can_start) || (alt && selectable && pos)) {
+                if (!moving && !alt) {
+                    lineup.plan = formation::Plan{epoch, party, pos, pos};
+                    lineup.result = PartyResult::Idle;
+                } else {
+                    const formation::Plan p{epoch, party, pos, alt ? 0u : lineup.plan->from};
+                    lineup = {};
+                    if (p.valid()) {
+                        lineup.plan = p;
+                        lineup.result = PartyResult::Review;
+                    } else lineup.result = p.locked() ? PartyResult::Locked : PartyResult::Refused;
+                }
+                lineup.expires = now + std::chrono::seconds(20);
+                return;
+            }
             auto preview = [&](uint16_t id) {
                 for (const auto &d : store.index.showcase.drivers)
                     if (d.id == id && store.driver_unlock(d).unlocked)
@@ -1741,16 +1808,42 @@ struct StandaloneWardrobePanel {
         label(40, kGold, std::string(tr("出战   ·   队长  ", "Active   ·   Leader  ")) + leader +
               (live.in_game ? "" : tr("   ·   存档", "   ·   Save")));
         label(87, kCyan, tr("待命", "Reserve"));
-        int last = 9;
-        while (last >= 3 && !ids[last]) --last;
         if (last < 3) label(108, kDim, tr("无待命成员", "No reserves"));
         for (int i = 0; i <= std::max(2, last); ++i) {
             const auto id = ids[i];
             ui::sdf::mini_pill(c, member_box(i), std::to_string(i+1) + "  " + name(id, true),
                                id && id == owner, alpha, id != 0);
         }
-        const float y = 113.f + 26.f*std::max(1, last/3);
-        label(y+133, kDim, tr("上下 / 点击切换预览  ·  仅查看", "Up/down or click to preview  ·  Read only"));
+        if (staged) {
+            const auto &p = *lineup.plan;
+            const auto next = p.target();
+            label(y, kGold, tr("确认编成变更", "Review formation"));
+            label(y+23, kWhite, name(ids[p.from], true) + "  ↔  " + name(ids[p.to], true));
+            label(y+47, kCyan, std::string(tr("队长  ", "Leader  ")) + name(next[0], true));
+            label(y+70, kMint, std::string(tr("出战  ", "Active  ")) + name(next[0], true) + " / " +
+                  name(next[1], true) + " / " + name(next[2], true));
+            label(y+100, kDim, tr("确认前自动备份磁盘存档", "Auto-backup of disk save before applying"));
+            label(y+120, kWarn, tr("不含未存档进度  ·  20 秒内确认", "Unsaved progress excluded  ·  20 s"));
+            ui::sdf::mini_pill(c, primary, tr("确认应用", "Apply"), true, alpha);
+            ui::sdf::mini_pill(c, secondary, tr("取消", "Cancel"), false, alpha);
+            return;
+        }
+        if (*party_message()) {
+            label(y+131, lineup.result == PartyResult::Applied ? kMint : kWarn, party_message());
+        } else if (moving) {
+            label(y+131, kGold, name(ids[lineup.plan->from], true) +
+                  tr("  ↔  请选择另一名成员", "  ↔  Select another member"));
+        } else if (!live.in_game || !epoch) {
+            label(y+131, kDim, tr("仅本篇自由探索时可编辑", "Edit in the base game field"));
+        } else if (!party.editable()) {
+            label(y+131, kWarn, party.leader_kind == 4
+                ? tr("请先切回御刃者领队", "Switch to a Driver leader first")
+                : tr("特殊队形或配置不一致，仅可查看", "Special or inconsistent party. Read only"));
+        } else label(y+131, kDim, tr("上下 / 点击选人  ·  确认键交换  ·  X 设队长", "Select ↑↓   Confirm: swap   X: lead"));
+        ui::sdf::mini_pill(c, primary, moving ? tr("预览交换", "Review swap") : tr("交换位置", "Swap"),
+                           can_start, alpha, can_start);
+        ui::sdf::mini_pill(c, secondary, moving ? tr("取消", "Cancel") : tr("设为队长", "Set leader"),
+                           false, alpha, moving || (selectable && pos != 0));
         auto it = live.driver_status.find(static_cast<uint16_t>(owner));
         if (!owner || it == live.driver_status.end() || std::find(ids.begin(), ids.end(), owner) == ids.end()) {
             label(y, kDim, tr("选择队伍中的御刃者查看属性", "Select a party Driver to inspect"));
@@ -1791,15 +1884,16 @@ struct StandaloneWardrobePanel {
 
     bool handle_status_input(const CodexStore &store, const Event &e, Rect box, float s) {
         s = status_scale(box, s);
-        if (status_tab == 3) s = std::min(s, box.h / 348.f);
+        if (status_tab == 3) s = std::min(s, box.h / (store.live_prog.roster.members[9] ? 380.f : 352.f));
         const bool in_box = e.mouse_in_safe && ui::sdf::rect_contains(e.mouse_x, e.mouse_y, box);
         const bool drawer_mouse = (e.mouse_click || e.mouse_wheel_y != 0) && in_box;
         const bool drawer_key = e.cancel || e.up || e.down || e.left || e.right || e.confirm ||
-                                (status_tab == 2 && e.action_x) ||
+                                ((status_tab == 2 || status_tab == 3) && e.action_x) ||
                                 (status_tab == 1 && session.target.is_driver() && (e.action_x || e.action_y));
         if (!drawer_mouse && !drawer_key) return false;
 
         if (e.cancel) {
+            if (status_tab == 3 && lineup.plan) { lineup = {}; return true; }
             if (art_page.review) { art_page.review.reset(); return true; }
             if (review) { review.reset(); return true; }
             if (status_tab == 2) { reset_picker(); status_tab = 0; return true; }
@@ -1959,7 +2053,7 @@ struct StandaloneWardrobePanel {
     void draw_status_drawer(const CodexStore &store, const Canvas &parent, Rect box, float s, float alpha) {
         Canvas c = parent;
         s = status_scale(box, s);
-        if (status_tab == 3) s = std::min(s, box.h / 348.f);
+        if (status_tab == 3) s = std::min(s, box.h / (store.live_prog.roster.members[9] ? 380.f : 352.f));
         if (status_tab == 1 && session.target.is_driver()) s = std::min(s, box.h / 378.f);
         c.scale = s;
         ui::sdf::flat_panel(c, box, alpha);
@@ -3238,6 +3332,7 @@ struct StandaloneWardrobePanel {
         auto &vp = ui::shared_studio_viewport();
         active = value;
         if (!value) {
+            if (lineup.result != PartyResult::Pending) lineup = {};
             xc2::inventory::status_active(false);
             reset_picker();
             if (gear_drawer_was_open) {
@@ -3268,7 +3363,8 @@ struct StandaloneWardrobePanel {
         if (!active) return;
 
         const bool editing_status = status_open() &&
-            (status_tab == 2 || (status_tab == 1 && session.target.is_driver()));
+            (status_tab == 2 || status_tab == 3 || (status_tab == 1 && session.target.is_driver()));
+        if ((!status_open() || status_tab != 3) && lineup.result != PartyResult::Pending) lineup = {};
         xc2::inventory::status_active(editing_status);
         if (!editing_status) {
             reset_picker();
