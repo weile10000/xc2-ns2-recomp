@@ -648,6 +648,89 @@ static void test_blade_roster() {
     assert(collect(idx,live,1).empty());
 }
 
+static void test_party_forms() {
+    using namespace xc2::formation;
+    Roster r{};
+    r.members = {1,2,3};
+    r.leader_kind = r.secondary_kind = 3;
+    r.leader_id = r.control[0] = 1;
+    r.scenario = 7042;
+    r.unlocked = 3;
+    r.gear[1] = {2,{1039,0,1001,1002,1003},{1,0,1,1,1}};
+    r.gear[2] = {0,{1004,1106},{2,2}};
+    r.gear[3] = {0,{1010},{3}};
+    r.records = {{1001,1,1,1,0},{1002,1,1,1,1},{1003,1,1,1,2},
+                 {1004,1,2,2,3},{1106,1,2,2,112},{1010,1,3,3,9},{1039,1,1,1,45}};
+    r.nia_driver_id = 2;
+    r.nia_driver_state = 1;
+    r.dormant_nia = {1011,0,1,0,10};
+    Plan form{1,r,2,2,Change::Aegis,1};
+    auto mythra = r;
+    mythra.aegis_form = 1;
+    mythra.gear[1].slot = 3;
+    assert(form.matches(mythra) && !form.matches(r));
+    form.before.scenario = 5000;
+    assert(form.check() == Block::Story);
+    form.native_relaxed = true;
+    assert(form.valid());
+    form.before = mythra;
+    assert(form.matches(r));
+    form.before.mercs[3] = 1002;
+    assert(!form.valid());
+    Plan lead{1,mythra,2,0,Change::LeadBlade,1};
+    assert(lead.valid() && lead.blade_target().slot == 0);
+    lead.before.gear[1].slot = 0;
+    lead.from = 0;
+    lead.to = 2;
+    assert(lead.matches(mythra));
+    Plan blade{1,r,0,0,Change::NiaBlade,2};
+    assert(blade.valid());
+    auto alt = r;
+    alt.members = {1,3};
+    alt.gear[2] = {};
+    alt.nia_driver_state = 0;
+    alt.dormant_nia = {};
+    alt.records[3].owner = alt.records[4].owner = alt.records[4].bond = 0;
+    alt.records.push_back({1011,1,1,0,10});
+    assert(blade.matches(alt));
+    blade.before.records.push_back(alt.records.back());
+    assert(blade.check() == Block::DualNia);
+    blade.before = r;
+    blade.before.mercs[0] = 1004;
+    assert(!blade.valid());
+    Plan equip{1,alt,3,1,Change::Engage,1,1011};
+    assert(equip.valid());
+    alt.gear[1] = equip.blade_target();
+    alt.records.back().owner = 1;
+    assert(equip.matches(alt));
+    Plan driver{1,alt,1,1,Change::NiaDriver,1};
+    auto restored = r;
+    restored.members = {1,3,2};
+    restored.gear[2] = {0,{1004},{2}};
+    restored.records[4].owner = restored.records[4].bond = 0;
+    assert(driver.matches(restored));
+    restored.records[3].owner = 0;
+    assert(!driver.matches(restored));
+    driver.before.gear[1].slot = 1;
+    assert(!driver.valid());
+    r.linked_form = 0;
+    r.gear[1].blades[1] = 1113;
+    r.gear[1].bonded[1] = 3;
+    r.records.push_back({1113,1,3,1,119,1});
+    r.records.push_back({1114,1,3,0,120});
+    Plan pair{1,r,1,1,Change::Linked,1};
+    auto changed = r;
+    changed.gear[1].blades[1] = 1114;
+    changed.linked_form = 1;
+    changed.records[7].owner = changed.records[7].restore = 0;
+    changed.records[8].owner = changed.records[8].restore = 1;
+    assert(pair.matches(changed));
+    pair.before = changed;
+    assert(pair.matches(r));
+    pair.before.records[7].bond = 2;
+    assert(!pair.valid());
+}
+
 static void test_formation() {
     using namespace xc2::formation;
     Roster r{};
@@ -1734,6 +1817,7 @@ int main() {
     test_world();
     test_blade_roster();
     test_formation();
+    test_party_forms();
     test_party_roster();
     test_codex_progress();
     test_voice_curation();

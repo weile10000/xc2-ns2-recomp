@@ -745,7 +745,7 @@ struct Bridge {
     bool relaxed{}, menu_open{}, marker_checked{};
     Clock::time_point position_until{};
     std::atomic<bool> tracking{false}; // Keep polling an accepted task even after F2 closes.
-    uint32_t ticket{};
+    uint64_t ticket{};
     formation::Result lineup_result{};
     Clock::time_point lineup_until{};
     Clock::time_point replace_until{};
@@ -804,11 +804,12 @@ void update(const Native &native, uint64_t visit, bool safe, bool supported, boo
         using R = formation::Result;
         const auto &p = *b.lineup;
         const bool same = live && p.epoch == b.epoch && native.ctx &&
-                          nxrt::mem::is_mapped(key, codex::kBaseOffNgPlus + 1);
+                          nxrt::mem::is_mapped(key, codex::kFormationExtent);
         if (b.tracking) {
             // A missing ticket is meaningful only after successful admission on this visit.
             if (!same) b.lineup_result = R::Mismatch;
-            else if (!(native.call(0x641640, b.ticket) & 1)) {
+            else if (!(p.identity() ? party::identity_pending(native.ctx,native.mb,b.ticket)
+                                    : bool(native.call(0x641640,uint32_t(b.ticket)) & 1))) {
                 // The slots may already be correct while field actors are still being recreated.
                 // Only poll for the actor. Never resubmit a completed party change.
                 auto after = codex::read_party(native.base);
@@ -852,14 +853,14 @@ void update(const Native &native, uint64_t visit, bool safe, bool supported, boo
                 b.marker_checked = false;
                 b.position_until = {};
                 b.lineup_until = now + std::chrono::seconds(30);
-                NXLOG_I("party", "formation accepted ticket=%u change=%d driver=%u slots=%u/%u",
-                        b.ticket, int(p.change), p.driver, p.from, p.to);
+                NXLOG_I("party", "formation accepted ticket=%llu change=%d driver=%u slots=%u/%u",
+                        static_cast<unsigned long long>(b.ticket), int(p.change), p.driver, p.from, p.to);
             }
         }
         b.gate = Gate::Busy;
         if (b.lineup_result != R::Pending) {
-            NXLOG_I("party", "formation end ticket=%u result=%d change=%d driver=%u target=%u incoming=%u",
-                    b.ticket, int(b.lineup_result), int(p.change), p.driver, p.to, unsigned(p.incoming));
+            NXLOG_I("party", "formation end ticket=%llu result=%d change=%d driver=%u target=%u incoming=%u",
+                    static_cast<unsigned long long>(b.ticket), int(b.lineup_result), int(p.change), p.driver, p.to, unsigned(p.incoming));
             b.tracking = false;
             b.lineup.reset();
             b.next = {};
@@ -3063,7 +3064,7 @@ formation::Result submit_formation(const formation::Plan &p) {
         bridge.request || bridge.sell_request || bridge.loadout_request || bridge.replacement || bridge.lineup)
         return R::Refused;
     bridge.lineup = p;
-    bridge.ticket = 0xffffffffu;
+    bridge.ticket = ~uint64_t{};
     bridge.lineup_until = Clock::now() + std::chrono::seconds(2);
     return bridge.lineup_result = R::Pending;
 }

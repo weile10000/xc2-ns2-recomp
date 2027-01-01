@@ -62,10 +62,12 @@ inline State classify(const LiveProgressSnapshot &live, uint16_t driver, uint16_
         return b.owner_driver == driver ? State::Equipped : State::Unknown;
     if (id == 1002 || id == 1003) return State::Linked;
     if (placeholder(id) ||
-        (id >= 1124 && id <= 1132) || id == 1113 || id == 1114) return State::Special;
+        (id >= 1124 && id <= 1132) || ((id == 1113 || id == 1114) && !live.roster.linked_active(id))) return State::Special;
     if (b.mercenary || b.state == 2) return State::Merc;
     if (b.state != 1 || b.restricted) return State::Away;
-    if (id == 1011) return State::Nia;
+    if (id == 1011 && (driver != 1 || live.roster.nia_present() || live.roster.nia_driver_state ||
+                       b.bonded_driver != 1)) return State::Nia;
+    if (id == 1022) return State::Special;
     if (poppi(id) != (driver == 4)) return State::Poppi;
     if (b.owner_driver && (!live.driver_joined(b.owner_driver) || b.owner_driver == driver))
         return State::Unknown;

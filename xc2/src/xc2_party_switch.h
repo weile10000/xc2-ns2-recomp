@@ -12,8 +12,9 @@ struct Ctx;
 namespace xc2::party {
 
 // Called only on the game thread after checking the live save and field gates.
-formation::Result enqueue_formation(::Ctx *ctx, uint64_t mb, const formation::Plan &plan, uint32_t &ticket,
+formation::Result enqueue_formation(::Ctx *ctx, uint64_t mb, const formation::Plan &plan, uint64_t &ticket,
                                     std::array<float,3> &position);
+bool identity_pending(::Ctx *ctx, uint64_t mb, uint64_t ticket);
 bool formation_menu_open(::Ctx *ctx, uint64_t mb);
 bool formation_position(::Ctx *ctx, uint64_t mb, std::array<float,3> &pos);
 

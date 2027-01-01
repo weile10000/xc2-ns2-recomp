@@ -185,7 +185,8 @@ inline std::array<uint16_t, 18> party_mercs(const uint8_t *base) {
     return mercs;
 }
 
-inline PartyRoster read_party(const uint8_t *base) {
+constexpr size_t kFormationExtent = 0x10ae84;
+inline PartyRoster read_party(const uint8_t *base, size_t size = kFormationExtent) {
     PartyRoster out;
     out.unlocked = party_slots(base);
     const auto mercs = party_mercs(base);
@@ -199,6 +200,11 @@ inline PartyRoster read_party(const uint8_t *base) {
         std::memcpy(&v, p, 2);
         return v;
     };
+    if (size >= kFormationExtent) out.linked_form = base[0x10ae83];
+    const auto *nia = base + kBaseOffDrivers + kDriverStride;
+    out.nia_driver_state = word(nia+12);
+    out.nia_driver_id = word(nia+14);
+    out.mirror_bond = word(base + 0x14c1e); // 1050 mirrors 1022's bond.
     out.scenario = word(base + kBaseOffScenarioFlag);
     const auto *party = base + kBaseOffPartyVanguard;
     for (size_t i = 0; i < out.members.size(); ++i) {
@@ -222,6 +228,7 @@ inline PartyRoster read_party(const uint8_t *base) {
         const auto *slots = base + kBaseOffDrivers + (id-1)*kDriverStride + kDriverOffBlades;
         for (unsigned i = 0; i < (id == 1 ? 5u : 3u); ++i) {
             auto blade = word(slots+2*i);
+            if (id == 2 && blade) out.nia_inactive_gear = true;
             if (blade >= 1001 && blade <= 1422) absent[blade-1001] = true;
         }
     }
@@ -229,6 +236,8 @@ inline PartyRoster read_party(const uint8_t *base) {
     for (size_t i = 0; i < kBladeSlotCount; ++i) {
         const auto *b = base + kBaseOffBladeTable + i*kBladeSlotStride;
         const auto id = word(b+6);
+        if (i == 10 && !word(b))
+            out.dormant_nia = {id,0,word(b+2),word(b+4),10,b[0x89e],b[0x8a0],b[0x821]};
         if (!word(b) || id < 1001 || id > 1422) continue;
         if (records[id-1001]) out.irregular = true;
         records[id-1001] = b;
@@ -734,7 +743,7 @@ inline bool parse_base_progress(const uint8_t* base, size_t base_sz, LiveProgres
         }
     }
 
-    if (!torna) out.roster = read_party(base);
+    if (!torna) out.roster = read_party(base,base_sz);
 
     if (!torna && kBaseOffPartyVanguard + 3u * kPartySlotStride <= base_sz) {
         for (size_t s = 0; s < 3u; ++s) {

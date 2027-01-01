@@ -1903,6 +1903,9 @@ struct StandaloneWardrobePanel {
         case B::Bond: return tr("调谐者或借用状态不符", "Bond or loan mismatch");
         case B::SourceLead: return tr("请先为原使用者更换首发", "Change the source Driver's lead first");
         case B::SourceLast: return tr("原使用者须保留一把异刃", "Source must keep one Blade");
+        case B::DualNia: return tr("双身份存档 · 保留当前配置", "Both Nia forms present · protected");
+        case B::Dromarch: return tr("请先归还白虎并确认可用", "Return Dromarch first");
+        case B::Leader: return tr("请先让其他御刃者领队", "Choose another party leader first");
         case B::Awakening: return tr("莱克斯尚未解锁借用", "Rex cannot borrow yet");
         case B::Unavailable: return tr("派遣、恢复标记或记录异常", "Dispatch, restore or data conflict");
         case B::Invalid: return tr("不可选", "Unavailable");
@@ -1988,7 +1991,9 @@ struct StandaloneWardrobePanel {
         }
         const auto &ds = live.driver_status.at(did);
         if (page.driver != did || (!drv && page.source != owner)) {
+            const bool pending = page.edit.result == PartyResult::Pending;
             page = {};
+            if (pending) page.edit.result = PartyResult::Pending;
             page.driver = did;
             page.source = owner;
             page.selected = !drv ? uint16_t(owner) : ds.lead_blade;
@@ -2025,6 +2030,10 @@ struct StandaloneWardrobePanel {
         const bool review_blades = edit.plan && edit.result == PartyResult::Review;
         const bool picking = edit.plan && !review_blades;
         auto action_name = [](const formation::Plan &p) {
+            if (p.change == Change::Aegis) return p.before.aegis_form ? tr("切换为焰","Switch to Pyra") : tr("切换为光","Switch to Mythra");
+            if (p.change == Change::Linked) return tr("切换形态","Change form");
+            if (p.change == Change::NiaBlade) return tr("转为异刃","Become Blade");
+            if (p.change == Change::NiaDriver) return tr("转为御刃者","Become Driver");
             const bool first = p.change == Change::EngageLead;
             if (p.borrowing()) return first ? tr("借用并首发","Borrow as lead") : tr("借用","Borrow");
             if (p.source() && !formation::free_engage(p.incoming))
@@ -2064,10 +2073,11 @@ struct StandaloneWardrobePanel {
                 page.focus = 0;
                 return;
             }
-            const auto title = id ? blade_name(id) : std::string(i < live.unlocked_slots ?
+            const auto visible_id = did == 1 && id == 1001 && party.aegis_form ? uint16_t(1002) : id;
+            const auto title = id ? blade_name(visible_id) : std::string(i < live.unlocked_slots ?
                                 tr("空", "Empty") : tr("未解锁", "Locked"));
             if (canvas) ui::sdf::mini_pill(*canvas, r, std::to_string(i+1)+"  "+title,
-                                           picking ? target && page.cursor == unsigned(i) : id && id == ds.lead_blade,
+                                           picking ? target && page.cursor == unsigned(i) : id && visible_id == ds.lead_blade,
                                            alpha, picking ? target : id != 0);
         }
         std::string lead = std::string(tr("首发  ", "Lead  ")) + blade_name(ds.lead_blade);
@@ -2090,35 +2100,52 @@ struct StandaloneWardrobePanel {
                           std::to_string(i+1)+"  "+blade_name(old.blades[i])+"  ·  "+blade_block(option.check()));
                 }
             } else {
-                const auto g = p.blade_target();
-                label(0,119,w,kGold,driver_name(did) + "  ·  " + action_name(p));
-                for (unsigned i = 0; i < 3; ++i)
-                    label(0,140+i*18,w,g.blades[i] == old.blades[i] ? kWhite : kGold,
-                          std::to_string(i+1)+"   "+blade_name(old.blades[i])+"  →  "+blade_name(g.blades[i]));
-                if (p.source()) {
-                    const auto src = p.source();
-                    const auto changed = p.source_target();
-                    codex::DriverLiveStatus from{};
-                    std::copy_n(changed.blades.begin(),3,from.blades.begin());
-                    const auto *job_after = blades::driver_class(idx,live,from);
-                    label(0,196,w,kMint,driver_name(uint16_t(src))+" #"+std::to_string(p.source_slot()+1)+
-                          tr(" 留空 · 职业变为 ", " emptied · ")+(job_after ? job_after->get(en) : "—"));
-                } else if (p.replacing() && p.returning(p.to)) {
-                    label(0,196,w,kMint,blade_name(old.blades[p.to])+tr(" 归还至闲置 · ", " returned · ")+
-                          driver_name(old.bonded[p.to]));
-                } else if (p.borrowing()) {
-                    label(0,196,w,kMint,tr("保留调谐者 · ", "Bond retained · ")+driver_name(p.input()->bond));
-                } else if ((p.replacing() && (formation::free_engage(p.incoming) || formation::free_engage(old.blades[p.to]))) ||
-                    (p.change == Change::SwapBlades &&
-                     (formation::free_engage(old.blades[p.from]) || formation::free_engage(old.blades[p.to]))))
-                    label(0,198,w,kMint,tr("自由异刃随绑定更新调谐者", "Free Blade bonds follow engagement"));
-                label(0,217,w,kCyan,std::string(tr("首发  ", "Lead  "))+blade_name(ds.lead_blade)+
-                      "  →  "+blade_name(g.blades[g.slot]));
-                codex::DriverLiveStatus preview{};
-                std::copy_n(g.blades.begin(), 3, preview.blades.begin());
-                const auto *next_job = blades::driver_class(idx, live, preview);
-                label(0,236,w,kGold,std::string(tr("职业  ","Class  "))+(job ? job->get(en) : "—")+
-                      "  →  "+(next_job ? next_job->get(en) : "—"));
+                label(0,119,w,kGold,driver_name(p.identity() ? 2 : did) + "  ·  " + action_name(p));
+                if (p.identity()) {
+                    const bool blade = p.change == Change::NiaBlade;
+                    label(0,148,w,kWarn,blade ? tr("尼娅退出队伍，解除她的全部绑定", "Nia leaves the party and releases all Blades")
+                                               : tr("异刃尼娅离开，御刃者尼娅归队", "Blade Nia leaves and Driver Nia returns"));
+                    if (blade) {
+                        for (unsigned i = 0; i < 3; ++i)
+                            label(0,171+i*18,w,kWhite,std::to_string(i+1)+"   "+blade_name(old.blades[i])+"  →  —");
+                    } else {
+                        label(0,174,w,kWhite,tr("白虎将由尼娅重新绑定", "Dromarch will rejoin Nia"));
+                        label(0,196,w,kWhite,tr("旧配置不会自动恢复", "Previous slots are not restored"));
+                    }
+                    label(0,232,w,kWarn,tr("原生身份切换可能调整队伍顺序", "The game may reorder the party"));
+                } else {
+                    const auto g = p.blade_target();
+                    for (unsigned i = 0; i < 3; ++i)
+                        label(0,140+i*18,w,g.blades[i] == old.blades[i] ? kWhite : kGold,
+                              std::to_string(i+1)+"   "+blade_name(old.blades[i])+"  →  "+blade_name(g.blades[i]));
+                    if (p.change == Change::Aegis)
+                        label(0,196,w,kMint,blade_name(p.before.aegis_form ? 1002 : 1001)+"  →  "+
+                              blade_name(p.before.aegis_form ? 1001 : 1002));
+                    else if (p.source()) {
+                        const auto src = p.source();
+                        const auto changed = p.source_target();
+                        codex::DriverLiveStatus from{};
+                        std::copy_n(changed.blades.begin(),3,from.blades.begin());
+                        const auto *job_after = blades::driver_class(idx,live,from);
+                        label(0,196,w,kMint,driver_name(uint16_t(src))+" #"+std::to_string(p.source_slot()+1)+
+                              tr(" 留空 · 职业变为 ", " emptied · ")+(job_after ? job_after->get(en) : "—"));
+                    } else if (p.replacing() && p.returning(p.to)) {
+                        label(0,196,w,kMint,blade_name(old.blades[p.to])+tr(" 归还至闲置 · ", " returned · ")+
+                              driver_name(old.bonded[p.to]));
+                    } else if (p.borrowing()) {
+                        label(0,196,w,kMint,tr("保留调谐者 · ", "Bond retained · ")+driver_name(p.input()->bond));
+                    } else if ((p.replacing() && (formation::free_engage(p.incoming) || formation::free_engage(old.blades[p.to]))) ||
+                        (p.change == Change::SwapBlades &&
+                         (formation::free_engage(old.blades[p.from]) || formation::free_engage(old.blades[p.to]))))
+                        label(0,198,w,kMint,tr("自由异刃随绑定更新调谐者", "Free Blade bonds follow engagement"));
+                    label(0,217,w,kCyan,std::string(tr("首发  ", "Lead  "))+blade_name(ds.lead_blade)+
+                          "  →  "+blade_name(g.blades[g.slot]));
+                    codex::DriverLiveStatus preview{};
+                    std::copy_n(g.blades.begin(), 3, preview.blades.begin());
+                    const auto *next_job = blades::driver_class(idx, live, preview);
+                    label(0,236,w,kGold,std::string(tr("职业  ","Class  "))+(job ? job->get(en) : "—")+
+                          "  →  "+(next_job ? next_job->get(en) : "—"));
+                }
                 label(0,255,w,kWarn,tr("备份仅含磁盘存档，未保存进度不在内", "Disk backup excludes unsaved progress"));
                 const auto apply = rect(0,275,w);
                 if (canvas) ui::sdf::mini_pill(*canvas,apply,tr("确认应用", "Apply changes"),true,alpha);
@@ -2208,7 +2235,13 @@ struct StandaloneWardrobePanel {
         for (unsigned i = 0; i < 3; ++i)
             if (count && g.blades[i] == page.selected) slot = i;
         const bool engage = count && rows[sel].candidate();
-        const int actions = engage ? 2 : slot < 3 ? 3 : 0;
+        const bool aegis = did == 1 && count && (page.selected == 1001 || page.selected == 1002) &&
+                           party.pyra_slot() < 3;
+        if (aegis) slot = party.pyra_slot();
+        const bool linked = slot < 3 && (page.selected == 1113 || page.selected == 1114);
+        const bool nia = did == 2 || (did == 1 && page.selected == 1011 && !party.nia_present());
+        const int regular = engage ? 2 : slot < 3 ? 3 : 0;
+        const int actions = regular + int(aegis || linked) + int(nia);
         if (event && edit.result != PartyResult::Pending &&
             (event->up || event->down || event->action_x || event->mouse_wheel_y || event->mouse_click))
             edit.result = PartyResult::Idle;
@@ -2216,18 +2249,20 @@ struct StandaloneWardrobePanel {
         if (page.focus >= 4+actions) page.focus = 0;
         const char *reason = nullptr;
         for (int i = 0; i < actions; ++i) {
-            const auto action = engage ? (i ? Change::EngageLead : Change::Engage) :
+            const auto action = nia && i == actions-1 ? (did == 2 ? Change::NiaBlade : Change::NiaDriver) :
+                                i >= regular ? (aegis ? Change::Aegis : Change::Linked) :
+                                engage ? (i ? Change::EngageLead : Change::Engage) :
                                 i == 0 ? Change::LeadBlade : i == 1 ? Change::SwapBlades : Change::Remove;
-            const bool pick = engage || action == Change::SwapBlades;
-            formation::Plan plan{epoch,party,action == Change::LeadBlade ? g.slot : slot,
-                                 pick ? 0u : slot,action,did,uint16_t(engage ? page.selected : 0),relaxed};
+            const bool pick = (engage && i < regular) || action == Change::SwapBlades;
+            formation::Plan plan{epoch,party,action == Change::LeadBlade ? party.normal_lead(did) : slot,
+                                 pick ? 0u : slot,action,did,uint16_t(engage && i < regular ? page.selected : 0),relaxed};
             if (pick) while (plan.to < 2 && !plan.valid()) ++plan.to;
             const auto name = action_name(plan);
             const auto button = rect(i*(w+4)/actions,h-55,(w+4)/actions-4);
             const bool enabled = plan.valid() && edit.result != PartyResult::Pending;
             const bool focused = page.focus == i+4;
             if (!enabled && (focused || (!reason && (engage || action == Change::Remove))))
-                reason = action == Change::LeadBlade && slot == g.slot ? tr("已是首发","Already leading") :
+                reason = action == Change::LeadBlade && slot == party.normal_lead(did) ? tr("已是首发","Already leading") :
                          blade_block(plan.check());
             if (!enabled && click(button)) { page.focus = i+4; return; }
             if (canvas) ui::sdf::mini_pill(*canvas,button,name,focused,alpha,enabled);

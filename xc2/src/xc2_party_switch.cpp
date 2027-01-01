@@ -1127,6 +1127,21 @@ void register_hook(uint64_t rva, nxrt::GuestFn wrapper, nxrt::GuestFn& orig_out,
 
 }  // namespace
 
+// Task 53 has a 64-bit outer ticket. It discards the inner party serial.
+bool identity_pending(::Ctx *ctx, uint64_t mb, uint64_t ticket) {
+    uint64_t singleton{}, manager{};
+    if (!ctx || mb != g_main_base || !read_guest(mb+0xe693e0, singleton) || !singleton ||
+        !read_guest(singleton, manager) || !manager) return true;
+    auto copy = *ctx;
+    copy.x[0] = manager;
+    copy.x[1] = ticket;
+    nxrt::dispatch_call(&copy, mb+0x659ca0);
+    if (copy.x[0] & 1) return true;
+    copy.x[0] = 0;
+    nxrt::dispatch_call(&copy, mb+0x641520);
+    return (copy.x[0] & 1) != 0;
+}
+
 bool formation_menu_open(::Ctx *ctx, uint64_t mb) {
     // Menu polling in the leader hotkey hook may be disabled.
     if (ctx && mb && mb == g_main_base && nxrt::fn_lookup(mb+0x3e1300) &&
@@ -1147,7 +1162,7 @@ bool formation_position(::Ctx *ctx, uint64_t mb, std::array<float,3> &pos) {
     return true;
 }
 
-formation::Result enqueue_formation(::Ctx *ctx, uint64_t mb, const formation::Plan &plan, uint32_t &ticket,
+formation::Result enqueue_formation(::Ctx *ctx, uint64_t mb, const formation::Plan &plan, uint64_t &ticket,
                                     std::array<float,3> &position) {
     using R = formation::Result;
     if (!ctx || !mb || mb != g_main_base || !plan.valid()) return R::Refused;
@@ -1175,6 +1190,39 @@ formation::Result enqueue_formation(::Ctx *ctx, uint64_t mb, const formation::Pl
         c->x[0] = 0xa9d;
         nxrt::dispatch_call(c, mb + 0x3007f0);
         if (c->x[0] & 1) return R::Locked;
+    }
+    using Change = formation::Change;
+    if (plan.identity()) {
+        for (auto rva : {0x64d3e0,0x659ca0,0x52c760,0x28f3e0,0x280f00,0x278020,0x280f70})
+            if (!nxrt::fn_lookup(mb+rva)) return R::Refused;
+        auto check = [&](unsigned rva, unsigned arg) {
+            c->x[0] = arg;
+            c->x[1] = 0;
+            nxrt::dispatch_call(c, mb+rva);
+            return uint32_t(c->x[0]);
+        };
+        const bool to_driver = plan.change == Change::NiaDriver;
+        if ((check(0x278020,0) & 0xffff) != plan.before.scenario ||
+            bool(check(0x28f3e0,2) & 1) != to_driver ||
+            bool(check(0x280f00,1011) & 1) == to_driver ||
+            (check(0x280f70,1004) & 1) || (check(0x280f70,1011) & 1) ||
+            (to_driver && (check(0x52c760,1011) & 1))) return R::Refused;
+    }
+    if (plan.change == Change::Aegis) {
+        for (auto rva : {0x345570,0x27cb70,0x308480})
+            if (!nxrt::fn_lookup(mb+rva)) return R::Refused;
+        nxrt::dispatch_call(c,mb+0x27cb70);
+        if ((c->x[0] & 1) != plan.before.aegis_form) return R::Refused;
+        if (plan.before.scenario <= 5000) {
+            nxrt::dispatch_call(c,mb+0x308480);
+            if (!(c->x[0] & 1)) return R::Locked;
+        }
+    }
+    if (plan.change == Change::Linked) {
+        for (auto rva : {0x27da90,0x27dac0,0x27cc00})
+            if (!nxrt::fn_lookup(mb+rva)) return R::Refused;
+        nxrt::dispatch_call(c,mb+0x27da90);
+        if ((c->x[0] & 1) != plan.before.linked_form) return R::Refused;
     }
     if (plan.replacing()) {
         for (auto rva : {0x2831f0, 0x3454a0, 0x52ca20, 0x308480, 0x308b00, 0x52bbd0})
@@ -1219,10 +1267,28 @@ formation::Result enqueue_formation(::Ctx *ctx, uint64_t mb, const formation::Pl
         if (!read_guest(req + offset, value) || !std::isfinite(value)) return R::NoPosition;
         if (offset < 300) position[(offset-288)/4] = value;
     }
-    c->x[0] = req;
-    nxrt::dispatch_call(c, mb + 0x63ddb0);
-    ticket = static_cast<uint32_t>(c->x[0]);
-    if (ticket == 0xffffffffu) return R::Busy;
+    if (plan.identity()) {
+        c->x[0] = plan.change == Change::NiaBlade ? 1 : 0;
+        nxrt::dispatch_call(c,mb+0x64d3e0);
+        ticket = c->x[0];
+        if (ticket == ~uint64_t{}) return R::Busy;
+    } else {
+        c->x[0] = req;
+        nxrt::dispatch_call(c, mb + 0x63ddb0);
+        ticket = static_cast<uint32_t>(c->x[0]);
+        if (ticket == 0xffffffffu) return R::Busy;
+        // Apply native form notifications only after admission, before the queued callback.
+        if (plan.change == Change::Aegis) {
+            c->x[0] = !plan.before.aegis_form;
+            nxrt::dispatch_call(c,mb+0x345570);
+        } else if (plan.change == Change::Linked) {
+            c->x[0] = !plan.before.linked_form;
+            nxrt::dispatch_call(c,mb+0x27dac0);
+            c->x[0] = plan.before.linked_form ? 1113 : 1114;
+            c->x[1] = plan.before.record(1113+plan.before.linked_form)->restore;
+            nxrt::dispatch_call(c,mb+0x27cc00);
+        }
+    }
     g_pre_battle.valid = false;
     return R::Pending;
 }

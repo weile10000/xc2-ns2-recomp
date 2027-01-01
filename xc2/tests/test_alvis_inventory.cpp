@@ -68,17 +68,21 @@ static unsigned submitted;
 static float drift;
 static bool menu, missing_actor;
 static unsigned loan_writes;
+bool xc2::party::identity_pending(Ctx *, uint64_t, uint64_t ticket) {
+    assert(ticket == 0x100000001ull);
+    return waiting;
+}
 bool xc2::party::formation_menu_open(Ctx *, uint64_t) { return menu; }
 bool xc2::party::formation_position(Ctx *, uint64_t, std::array<float,3> &pos) {
     if (missing_actor) return false;
     pos = {drift,0,0};
     return true;
 }
-xc2::formation::Result xc2::party::enqueue_formation(Ctx *, uint64_t, const formation::Plan &p, uint32_t &ticket, std::array<float,3> &position) {
+xc2::formation::Result xc2::party::enqueue_formation(Ctx *, uint64_t, const formation::Plan &p, uint64_t &ticket, std::array<float,3> &position) {
     position = {};
     assert(p.valid());
     ++submitted;
-    ticket = 0; // Zero is a valid task serial.
+    ticket = p.identity() ? 0x100000001ull : 0; // Zero is a valid task serial.
     return formation::Result::Pending;
 }
 void nxrt::dispatch_call(Ctx *c, uint64_t fn) {
@@ -831,6 +835,30 @@ int main() {
     put(dromarch+0x89e, 0);
     tick();
     assert(formation_result() == F::Applied && submitted == 12 && loan_writes == 1);
+    tick();
+    const auto nia = kBaseOffBladeTable + 10*kBladeSlotStride;
+    put(nia+6,1011);
+    put(nia+2,1);
+    put(party_off,1);
+    put(party_off+6,2);
+    put(party_off+64,1);
+    const xc2::formation::Plan identity{status_epoch(),read_party(base),0,0,Change::NiaBlade,2};
+    assert(submit_formation(identity) == F::Pending);
+    tick();
+    waiting = true;
+    tick();
+    assert(formation_result() == F::Pending && submitted == 13);
+    put(party_off+6,0);
+    put(second+12,0);
+    put(second+18,0);
+    put(second+22,0);
+    put(dromarch+4,0);
+    put(extra+4,0);
+    put(extra+2,0);
+    put(nia,1);
+    waiting = false;
+    tick();
+    assert(formation_result() == F::Applied && submitted == 13);
     status_active(false);
 
     mode[2] = 1;
