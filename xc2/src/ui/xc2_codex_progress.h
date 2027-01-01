@@ -142,7 +142,7 @@ inline AffinityChart read_affinity_chart(const uint8_t *blade, uint16_t id) {
 struct LiveCommonBlade {
     uint16_t id = 0;           // GfDataBlade blade_id (1197..1422)
     uint8_t wpn_type = 0;      // +0x821 BTL_WpnType
-    uint8_t element = 0;       // +0x822 attribute
+    uint8_t element = 0;       // +0x823 attribute
     uint16_t owner_driver = 0; // +0x004 owner driver_id
     std::string model;         // +0x70c e.g. "bl/bl200101"
     std::string motion;        // +0x734 e.g. "bl/bl200101"
@@ -231,6 +231,9 @@ struct DriverLiveStatus {
 };
 
 struct BladeLiveStatus {
+    uint16_t state{}, bonded_driver{}, hana_role{}, hana_element{};
+    uint8_t element{};
+    bool mercenary{}, restricted{}, duplicate{};
     uint16_t owner_driver = 0; // +0x004 owner driver_id
     uint16_t wpn_id = 0;       // +0x82c ITM_PcWpn ID (verified retail 3.0.1 c_0036.cpp)
     uint8_t weapon_type = 0;  // Retail chip selector, independent of weapon appearance.
@@ -296,6 +299,7 @@ struct LiveProgressSnapshot {
     std::vector<LiveCommonBlade> live_common_blades;
     std::unordered_map<uint16_t, DriverLiveStatus> driver_status;
     std::unordered_map<uint16_t, BladeLiveStatus> blade_status;
+    uint8_t unlocked_slots = 1;
     // Keep exact slot assignments separate from gallery aliases (e.g. the Aegis).
     std::array<std::array<uint16_t, 3>, 20> party_slots{};
     bool paired(uint32_t driver, uint32_t blade) const {
@@ -462,7 +466,7 @@ struct LiveProgressSnapshot {
                active_party_blades == o.active_party_blades &&
                live_common_blades == o.live_common_blades &&
                driver_status == o.driver_status &&
-               blade_status == o.blade_status &&
+               blade_status == o.blade_status && unlocked_slots == o.unlocked_slots &&
                native_book_kills == o.native_book_kills &&
                native_book_seen == o.native_book_seen &&
                landmark_flags == o.landmark_flags && talk_flags == o.talk_flags &&
@@ -498,6 +502,16 @@ inline bool parse_base_progress(const uint8_t* base, size_t base_sz, LiveProgres
     out.chapter = chapter_from_scenario(sc);
     out.ng_plus = (base[kBaseOffNgPlus] != 0u);
     out.is_torna = torna;
+    // Retail 0x52bbd0 reads two bits from the one-bit flag bank.
+    std::array<uint16_t, 18> mercs{};
+    if (!torna) {
+        auto flag = [&](unsigned id) { return base[kBaseOffBookSeenBits + id/8] & (1u << (id%8)); };
+        out.unlocked_slots = flag(0x8a00) ? 3 : flag(0x89ff) ? 2 : 1;
+        uint32_t teams = 0;
+        std::memcpy(&teams, base+0x109940, 4);
+        for (uint32_t i = 0; i < teams && i < 3; ++i)
+            std::memcpy(mercs.data()+6*i, base+0x1098c8+i*0x28, 12);
+    }
     auto flag4 = [&](uint32_t id) -> uint8_t {
         const size_t off = kBaseOffFlags4Bit + static_cast<size_t>(id >> 3u) * 4u;
         if (off + 4u > base_sz) return 0u;
@@ -629,6 +643,16 @@ inline bool parse_base_progress(const uint8_t* base, size_t base_sz, LiveProgres
             out.owned_blades.insert(bid);
             if (!torna && off + kBladeSlotStride <= base_sz) {
                 BladeLiveStatus bs{};
+                bs.state = acq;
+                bs.duplicate = out.blade_status.contains(bid);
+                bs.mercenary = std::find(mercs.begin(), mercs.end(), bid) != mercs.end();
+                bs.restricted = base[off+0x8a0] != 0;
+                bs.element = base[off+0x823];
+                std::memcpy(&bs.bonded_driver, base+off+2, 2);
+                if (bid >= 1005 && bid <= 1007) {
+                    std::memcpy(&bs.hana_role, base+off+0x68c, 2);
+                    std::memcpy(&bs.hana_element, base+off+0x68e, 2);
+                }
                 std::memcpy(&bs.owner_driver, base + off + 4u, 2);
                 std::memcpy(&bs.wpn_id, base + off + 0x82cu, 2);
                 bs.weapon_type = base[off + 0x821u];
@@ -654,7 +678,7 @@ inline bool parse_base_progress(const uint8_t* base, size_t base_sz, LiveProgres
                     lcb.id = bid;
                     std::memcpy(&lcb.owner_driver, base + off + 4u, 2);
                     lcb.wpn_type = base[off + 0x821u];
-                    lcb.element = base[off + 0x822u];
+                    lcb.element = base[off + 0x823u];
                     lcb.model = std::move(m);
                     lcb.motion = read_cstr(base + off + 0x734u, 32u);
                     lcb.name = read_cstr(base + off + 0x858u, 64u);

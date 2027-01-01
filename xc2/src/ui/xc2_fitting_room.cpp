@@ -4,6 +4,7 @@
 // 8-slot Team Presets, natural-only wardrobe_unlocks, unified apply via GameActions)
 // shared by World Codex Quick Fitting drawer and the peer Standalone Fitting Room module ("wardrobe", order 30).
 #include "ui/xc2_fitting_room.h"
+#include "ui/xc2_blade_roster.h"
 #include "alvis/xc2_inventory.h"
 #include "ui/xc2_guide.h"
 #include "ui/xc2_hub_language.h"
@@ -1004,7 +1005,7 @@ struct StandaloneWardrobePanel {
     bool gear_drawer_was_open = false;
 
     // [Status] drawer state (Drawer::FittingStatus)
-    int status_tab = 0;               // 0=Overview, 1=Driver Arts / Blade Affinity, 2=Replacement, 3=Party
+    int status_tab = 0;               // 0=Overview, 1=Driver Arts / Blade Affinity, 2=Replacement, 3=Party, 4=Blades
     bool status_incomplete_only = true;
     int status_scroll = 0;
     int status_affinity_sel = 0;
@@ -1685,7 +1686,7 @@ struct StandaloneWardrobePanel {
 
     // Share geometry between hit testing and painting, including compact viewports.
     static Rect status_button(Rect box, float s, int tab) {
-        const float w = (box.w - 64.f*s) / 4.f;
+        const float w = (box.w - 68.f*s) / 5.f;
         return {box.x + 12*s + tab*(w + 4*s), box.y + 8*s, w, 24*s};
     }
 
@@ -1877,6 +1878,186 @@ struct StandaloneWardrobePanel {
         }
     }
 
+    struct BladePage {
+        uint16_t driver{}, selected{};
+        uint32_t source{};
+        int focus{};
+        blades::Filter filter{};
+    } blade_page;
+
+    static const char *blade_reason(blades::State state) {
+        using S = blades::State;
+        switch (state) {
+        case S::Equipped: return tr("当前御刃者已配置", "Engaged by this Driver");
+        case S::Linked: return tr("圣杯特殊形态 · 非独立常规槽", "Aegis form · not a separate normal slot");
+        case S::Candidate: return tr("初筛候选 · 换入前仍需原生校验", "Candidate · native swap checks still required");
+        case S::Cross: return tr("跨绑定候选 · 仍需原生校验", "Cross-bond candidate · native checks required");
+        case S::Busy: return tr("其他御刃者已配置 · 需检查换出限制", "Engaged elsewhere · release checks required");
+        case S::Merc: return tr("在佣兵团名单中 · 需核对派遣状态", "Merc group member · check dispatch status");
+        case S::Away: return tr("特殊状态 · 暂不列入候选", "Special status · excluded from candidates");
+        case S::Poppi: return tr("虎与花有专属配置限制", "Tora and Poppi have exclusive slots");
+        case S::Unbound: return tr("尚无绑定 · 需检查专属条件", "No bond · special checks required");
+        case S::Bond: return tr("绑定限制 · 非该御刃者的异刃", "Bonded to a different Driver");
+        case S::RexStory: return tr("当前剧情未满足跨绑定条件", "Cross-bond story condition not met");
+        case S::Nia: return tr("尼娅身份切换 · 需单独处理", "Nia form change handled separately");
+        case S::Special: return tr("剧情或联动配置 · 需单独处理", "Story or linked configuration");
+        default: return tr("归属或配置待核对", "Check bond and engagement");
+        }
+    }
+
+    void blade_roster_page(const CodexStore &store, uint32_t owner, bool drv, Rect box, float s,
+                           const Canvas *canvas, const Event *event, float alpha) {
+        const auto &live = store.live_prog;
+        const auto &idx = store.index;
+        const bool en = ui::hub_english();
+        auto &page = blade_page;
+        const float w = box.w/s-24, h = box.h/s;
+        auto rect = [&](float x, float y, float width, float height = 22.f) -> Rect {
+            return {box.x+(12+x)*s, box.y+y*s, width*s, height*s};
+        };
+        auto label = [&](float x, float y, float width, uint32_t color, const std::string &text) {
+            const auto r = rect(x,y,width);
+            if (canvas) ui::sdf::label(*canvas, r.x, r.y, 11.5f, color, text, r.w);
+        };
+        auto click = [&](Rect r) { return event && hit_click(*event, r); };
+        auto driver_name = [&](uint16_t id) {
+            return id ? lookup_person_name(store, id, true, en) : std::string("—");
+        };
+        auto blade_name = [&](uint16_t id) {
+            if (!id) return std::string("—");
+            if (id >= 1197) {
+                for (const auto &b : live.live_common_blades)
+                    if (id == b.id && !b.name.empty()) return b.name;
+            } else {
+                for (const auto &b : idx.showcase.blades)
+                    if (b.id == id && b.group != world::BladeGroup::Common) return b.name.get(en);
+                const auto it = idx.blade_names.find(id);
+                if (it != idx.blade_names.end() && !it->second.get(en).empty()) return it->second.get(en);
+            }
+            return "#" + std::to_string(id);
+        };
+        auto weapon = [&](uint8_t id) {
+            auto it = idx.wpn_type_names.find(id);
+            return it != idx.wpn_type_names.end() && !it->second.get(en).empty() ?
+                it->second.get(en) : id ? "#" + std::to_string(id) : std::string("—");
+        };
+        const auto &ids = live.roster.members;
+        auto present = [&](uint16_t id) {
+            return id && live.driver_status.contains(id) && std::find(ids.begin(), ids.end(), id) != ids.end();
+        };
+        uint16_t did = drv ? uint16_t(owner) : 0;
+        if (!drv) {
+            const auto it = live.blade_status.find(uint16_t(owner));
+            if (it != live.blade_status.end())
+                did = present(it->second.owner_driver) ? it->second.owner_driver : it->second.bonded_driver;
+        }
+        if (!present(did)) {
+            const auto first = std::find_if(ids.begin(), ids.end(), present);
+            did = first == ids.end() ? 0 : *first;
+        }
+        if (!live.valid || live.is_torna || !did) {
+            label(0, 48, w, kDim, tr("暂无本篇队伍数据", "Base game party unavailable"));
+            return;
+        }
+        const auto &ds = live.driver_status.at(did);
+        if (page.driver != did || (!drv && page.source != owner)) {
+            page = {};
+            page.driver = did;
+            page.source = owner;
+            page.selected = !drv ? uint16_t(owner) : ds.lead_blade;
+        }
+        const Rect next = rect(0, 39, w*.38f);
+        if (click(next) || (event && event->action_y)) {
+            const auto at = std::find(ids.begin(), ids.end(), did)-ids.begin();
+            for (size_t n = 1; n <= ids.size(); ++n) {
+                const auto id = ids[(at+n)%ids.size()];
+                if (!present(id)) continue;
+                for (const auto &d : idx.showcase.drivers)
+                    if (d.id == id && store.driver_unlock(d).unlocked && select_character_by_id(id, true)) return;
+            }
+            return;
+        }
+        if (canvas) ui::sdf::mini_pill(*canvas, next, driver_name(did)+"  ›", true, alpha);
+        const auto *job = blades::driver_class(idx, live, ds);
+        label(w*.4f, 43, w*.6f, kGold, std::string(tr("职业  ", "Class  ")) + (job ? job->get(en) : "—"));
+        const float sw = (w-8)/3;
+        for (int i = 0; i < 3; ++i) {
+            const auto id = ds.blades[i];
+            const Rect r = rect(i*(sw+4), 66, sw);
+            if (id && click(r)) { page.filter = {}; page.selected = id; return; }
+            const auto title = id ? blade_name(id) : std::string(i < live.unlocked_slots ?
+                                tr("空", "Empty") : tr("未解锁", "Locked"));
+            if (canvas) ui::sdf::mini_pill(*canvas, r, std::to_string(i+1)+"  "+title,
+                                           id && id == ds.lead_blade, alpha, id != 0);
+        }
+        std::string lead = std::string(tr("首发  ", "Lead  ")) + blade_name(ds.lead_blade);
+        if (did == 1) {
+            const auto &extra = live.roster.gear[1].blades;
+            lead += std::string(tr("    特殊槽  ", "    Extra  ")) + blade_name(extra[3]) + " / " + blade_name(extra[4]);
+        }
+        label(0, 93, w, kCyan, lead);
+
+        auto rows = blades::collect(idx, live, did);
+        auto &f = page.filter;
+        const char *scopes[] = {tr("全部", "All"), tr("初筛候选", "Candidates"),
+                                tr("已配置", "Engaged"), tr("未配置", "Idle")};
+        const std::string filters[] = {scopes[f.scope], f.role ? role_name(f.role,en) : tr("定位", "Role"),
+            f.element ? element_name(f.element,en) : tr("属性", "Element"),
+            f.weapon ? weapon(f.weapon) : tr("武器", "Weapon")};
+        const float edges[] = {0, .26f, .45f, .66f, 1};
+        if (event && event->action_x) page.focus = (page.focus+1)%4;
+        for (int i = 0; i < 4; ++i) {
+            const Rect r = rect(w*edges[i], 112, w*(edges[i+1]-edges[i])-3);
+            if (click(r) || (event && event->confirm && i == page.focus)) {
+                page.focus = i;
+                if (!i) f.scope = (f.scope+1)%4;
+                if (i == 1) f.role = (f.role+1)%4;
+                if (i == 2) f.element = (f.element+1)%9;
+                if (i == 3) {
+                    uint8_t next_type = 0;
+                    for (const auto &row : rows)
+                        if (row.weapon > f.weapon && (!next_type || row.weapon < next_type)) next_type = row.weapon;
+                    f.weapon = next_type;
+                }
+                page.selected = 0;
+                return;
+            }
+            if (canvas) ui::sdf::mini_pill(*canvas, r, filters[i], i == page.focus, alpha);
+        }
+        std::erase_if(rows, [&](const auto &row) { return !f.accepts(row); });
+        const int count = int(rows.size());
+        const int visible = std::max(1, int((h-234)/22));
+        const auto found = std::find_if(rows.begin(), rows.end(), [&](const auto &r){return r.id == page.selected;});
+        int sel = found == rows.end() ? 0 : int(found-rows.begin());
+        if (event && count) {
+            const int step = (event->down || event->mouse_wheel_y < 0) - (event->up || event->mouse_wheel_y > 0);
+            sel = (sel+step+count)%count;
+        }
+        const int start = std::clamp(sel-visible/2, 0, std::max(0,count-visible));
+        for (int i = start; i < std::min(count,start+visible); ++i) {
+            const auto &b = rows[i];
+            const float y = 140.f + 22*(i-start);
+            const Rect r = rect(0,y,w,21);
+            if (click(r)) { page.selected = b.id; return; }
+            if (canvas && i == sel) ui::sdf::pill(*canvas,r,true,alpha);
+            label(6,y+3,w*.31f-7,i == sel ? kGold : kWhite,blade_name(b.id));
+            label(w*.31f,y+3,w*.18f,element_color(b.element),element_name(b.element,en));
+            label(w*.49f,y+3,w*.13f,role_color(b.role),role_name(b.role,en));
+            label(w*.62f,y+3,w*.37f,b.candidate() ? kMint : kDim,
+                  b.equipped ? driver_name(b.equipped) : b.candidate() ? tr("候选", "Candidate") : tr("受限", "Check"));
+        }
+        if (count) {
+            const auto &b = rows[sel];
+            page.selected = b.id;
+            label(0,h-91,w,kGold,"#"+std::to_string(b.id)+"  "+blade_name(b.id)+"  ·  "+weapon(b.weapon));
+            label(0,h-72,w,kWhite,std::string(tr("绑定  ", "Bond  "))+driver_name(b.bonded)+
+                  tr("    当前配置  ", "    Engaged  ")+driver_name(b.equipped));
+            label(0,h-53,w,b.candidate() ? kMint : kCyan,blade_reason(b.state));
+        } else label(0,151,w,kDim,tr("无匹配异刃，返回键清除筛选", "No matches. Back resets filters"));
+        label(0,h-28,w,kDim,std::to_string(count ? sel+1 : 0)+"/"+std::to_string(count)+
+              tr("   X 切筛选项 · 确认切值 · Y 换人 · 只读", "   X filter · OK cycle · Y Driver · View only"));
+    }
+
     static float status_scale(Rect box, float scale) {
         // Keep room for tabs, pouch slots, at least one item and the full comparison footer.
         return std::min({scale, box.h / 286.f, box.w / 290.f});
@@ -1884,15 +2065,22 @@ struct StandaloneWardrobePanel {
 
     bool handle_status_input(const CodexStore &store, const Event &e, Rect box, float s) {
         s = status_scale(box, s);
+        if (status_tab == 4) s = std::min({s, box.h / 370.f, box.w / 350.f});
         if (status_tab == 3) s = std::min(s, box.h / (store.live_prog.roster.members[9] ? 380.f : 352.f));
         const bool in_box = e.mouse_in_safe && ui::sdf::rect_contains(e.mouse_x, e.mouse_y, box);
         const bool drawer_mouse = (e.mouse_click || e.mouse_wheel_y != 0) && in_box;
         const bool drawer_key = e.cancel || e.up || e.down || e.left || e.right || e.confirm ||
+                                (status_tab == 4 && (e.action_x || e.action_y)) ||
                                 ((status_tab == 2 || status_tab == 3) && e.action_x) ||
                                 (status_tab == 1 && session.target.is_driver() && (e.action_x || e.action_y));
         if (!drawer_mouse && !drawer_key) return false;
 
         if (e.cancel) {
+            const auto &f = blade_page.filter;
+            if (status_tab == 4 && (f.scope || f.role || f.element || f.weapon)) {
+                blade_page.filter = {};
+                return true;
+            }
             if (status_tab == 3 && lineup.plan) { lineup = {}; return true; }
             if (art_page.review) { art_page.review.reset(); return true; }
             if (review) { review.reset(); return true; }
@@ -1926,6 +2114,8 @@ struct StandaloneWardrobePanel {
         }
         const auto tab2 = status_button(box, s, 2);
         const auto tab3 = status_button(box, s, 3);
+        const auto tab4 = status_button(box, s, 4);
+        if (hit_click(e, tab4)) { reset_picker(); status_tab = 4; return true; }
         if (hit_click(e, tab3)) { reset_picker(); status_tab = 3; return true; }
         if (hit_click(e, tab2)) { reset_picker(); status_tab = 2; return true; }
         if (hit_click(e, tab0)) { reset_picker(); status_tab = 0; status_scroll = 0; return true; }
@@ -1938,11 +2128,15 @@ struct StandaloneWardrobePanel {
                 return true;
             }
             reset_picker();
-            status_tab = (status_tab + (e.right ? 1 : 3)) % 4;
+            status_tab = (status_tab + (e.right ? 1 : 4)) % 5;
             status_scroll = 0;
             return true;
         }
 
+        if (status_tab == 4) {
+            blade_roster_page(store, oid, drv, box, s, nullptr, &e, 1.f);
+            return true;
+        }
         if (status_tab == 3) {
             party_page(store, drv ? oid : 0, box, s, nullptr, &e, 1.f);
             return true;
@@ -2053,6 +2247,7 @@ struct StandaloneWardrobePanel {
     void draw_status_drawer(const CodexStore &store, const Canvas &parent, Rect box, float s, float alpha) {
         Canvas c = parent;
         s = status_scale(box, s);
+        if (status_tab == 4) s = std::min({s, box.h / 370.f, box.w / 350.f});
         if (status_tab == 3) s = std::min(s, box.h / (store.live_prog.roster.members[9] ? 380.f : 352.f));
         if (status_tab == 1 && session.target.is_driver()) s = std::min(s, box.h / 378.f);
         c.scale = s;
@@ -2071,12 +2266,18 @@ struct StandaloneWardrobePanel {
         const Rect close_b{box.x + box.w - pad - 24.f * s, box.y + 8.f * s, 24.f * s, 24.f * s};
         const auto tab2 = status_button(box, s, 2);
         const auto tab3 = status_button(box, s, 3);
+        const auto tab4 = status_button(box, s, 4);
+        ui::sdf::mini_pill(c, tab4, tr("异刃", "Blades"), status_tab == 4, alpha);
         ui::sdf::mini_pill(c, tab3, tr("队伍", "Party"), status_tab == 3, alpha);
-        ui::sdf::mini_pill(c, tab2, drv ? tr("换收纳包", "Pouch") : tr("换晶片", "Chip"), status_tab == 2, alpha);
-        ui::sdf::mini_pill(c, tab0, tr("状态概览", "Overview"), status_tab == 0, alpha);
-        ui::sdf::mini_pill(c, tab1, drv ? tr("武技管理", "Arts") : tr("牵绊圆环", "Affinity"), status_tab == 1, alpha);
+        ui::sdf::mini_pill(c, tab2, drv ? tr("收纳包", "Pouch") : tr("晶片", "Chip"), status_tab == 2, alpha);
+        ui::sdf::mini_pill(c, tab0, tr("概览", "Info"), status_tab == 0, alpha);
+        ui::sdf::mini_pill(c, tab1, drv ? tr("武技", "Arts") : tr("牵绊", "Bonds"), status_tab == 1, alpha);
         ui::sdf::mini_pill(c, close_b, "×", false, alpha);
 
+        if (status_tab == 4) {
+            blade_roster_page(store, oid, drv, box, s, &c, nullptr, alpha);
+            return;
+        }
         if (status_tab == 3) {
             party_page(store, drv ? oid : 0, box, s, &c, nullptr, alpha);
             return;
@@ -3362,6 +3563,7 @@ struct StandaloneWardrobePanel {
         auto &vp = ui::shared_studio_viewport();
         if (!active) return;
 
+        if (!status_open() || status_tab != 4) blade_page = {};
         const bool editing_status = status_open() &&
             (status_tab == 2 || status_tab == 3 || (status_tab == 1 && session.target.is_driver()));
         if ((!status_open() || status_tab != 3) && lineup.result != PartyResult::Pending) lineup = {};

@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Synthetic host tests, no game archive required.
 #include "../src/ui/xc2_codex_progress.h"
+#include "../src/ui/xc2_blade_roster.h"
 #include "../src/saves/xc2_travel_sequence.h"
 #include "../src/ui/xc2_fitting.h"
 #include "../src/ui/xc2_world_codex.h"
@@ -572,6 +573,69 @@ static void test_world() {
     assert(weapon_matches_owner(katana_chip, theory_owner));
 }
 
+static void test_blade_roster() {
+    using namespace blades;
+    world::Index idx;
+    idx.weapon_roles[1] = 2;
+    idx.weapon_roles[16] = 3;
+    idx.hana_roles[56031] = 1;
+    idx.hana_elements[57006] = 6;
+    idx.driver_classes[{0,2,3}] = {"", "Hybrid"};
+    LiveProgressSnapshot live;
+    live.valid = true;
+    live.joined_drivers = {1,2,4};
+    live.scenario_flag = 7060;
+    auto &rex = live.driver_status[1];
+    rex.blades = {1001,0,1197};
+    live.driver_status[2] = {};
+    live.driver_status[4].blades = {1005,0,0};
+    auto add = [&](uint16_t id, uint16_t bond, uint16_t owner, uint8_t wt) -> BladeLiveStatus& {
+        auto &b = live.blade_status[id];
+        b.state = 1;
+        b.bonded_driver = bond;
+        b.owner_driver = owner;
+        b.weapon_type = wt;
+        return b;
+    };
+    add(1001,1,1,1);
+    add(1002,1,1,1);
+    add(1197,2,1,16);
+    auto &poppi = add(1005,4,4,4);
+    poppi.hana_role = 56031;
+    poppi.hana_element = 57006;
+    auto &b = add(1198,2,0,16);
+    assert(driver_class(idx,live,rex)->en == "Hybrid");
+    std::swap(rex.blades[0],rex.blades[2]);
+    assert(driver_class(idx,live,rex)->en == "Hybrid");
+    assert(classify(live,1,1198,b) == State::Cross);
+    assert(classify(live,2,1198,b) == State::Candidate);
+    assert(classify(live,4,1198,b) == State::Poppi);
+    assert(classify(live,1,1002,live.blade_status.at(1002)) == State::Linked);
+    assert(classify(live,2,1197,live.blade_status.at(1197)) == State::Busy);
+    live.roster.members = {1,2,4};
+    add(1012,1,0,17);
+    auto rows = collect(idx,live,4);
+    assert(rows.size() == 5);
+    live.driver_status[2].blades[0] = 1012;
+    assert(collect(idx,live,4).size() == 6);
+    assert(rows.front().id == 1005 && rows.front().element == 6 && rows.front().role == 1);
+    Filter filter{2,1,6,4};
+    assert(filter.accepts(rows.front()));
+    filter.scope = 1;
+    assert(!filter.accepts(rows.front()));
+    live.scenario_flag = 7059;
+    assert(classify(live,1,1198,b) == State::RexStory);
+    b.mercenary = true;
+    assert(classify(live,2,1198,b) == State::Merc);
+    b.mercenary = false;
+    b.state = 2;
+    assert(classify(live,2,1198,b) == State::Away);
+    live.blade_status.erase(1197);
+    assert(!driver_class(idx,live,rex));
+    live.is_torna = true;
+    assert(collect(idx,live,1).empty());
+}
+
 static void test_formation() {
     using namespace xc2::formation;
     Roster r{};
@@ -1061,6 +1125,11 @@ static void test_p3_team_draft_and_active_party() {
         std::memcpy(cb + 6u, &bid, 2);
         cb[0x821u] = 16u;  // Knuckle Claws
         cb[0x822u] = 3u;
+        cb[0x823u] = 7u;
+        cb[2] = 1;
+        base[0x109940] = 1;
+        std::memcpy(base+0x1098c8, &bid, 2);
+        base[kBaseOffBookSeenBits+0x89ff/8] |= 0x80;
         std::memcpy(cb + 0x70cu, "bl/bl200101", 12);
         std::memcpy(cb + 0x734u, "bl/bl200101", 12);
         std::memcpy(cb + 0x858u, "TestCommon", 11);
@@ -1070,6 +1139,9 @@ static void test_p3_team_draft_and_active_party() {
     assert(parse_bf2_save_codex_progress(sav.data(), sav.size(), snap));
     assert(snap.in_active_party_blade(1206u));
     assert(snap.live_common_blades.size() == 1u);
+    assert(snap.live_common_blades[0].element == 7 && snap.unlocked_slots == 2);
+    const auto &common = snap.blade_status.at(1206);
+    assert(common.element == 7 && common.owner_driver == 6 && common.bonded_driver == 1 && common.mercenary);
     assert(snap.live_common_blades[0].id == 1206u && snap.live_common_blades[0].wpn_type == 16u &&
            snap.live_common_blades[0].model == "bl/bl200101" && snap.live_common_blades[0].name == "TestCommon");
     static_assert(1206u - xc2::weapon_transmog::kBladeIdMin < xc2::weapon_transmog::kBladeSlotCount);
@@ -1462,6 +1534,7 @@ int main() {
     test_spawn_conditions();
     test_travel_evidence();
     test_world();
+    test_blade_roster();
     test_formation();
     test_party_roster();
     test_codex_progress();

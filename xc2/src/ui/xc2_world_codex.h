@@ -4,6 +4,7 @@
 #include "../env/xc2_world_env_debug.h"
 #include "../xc2_wardrobe_logic.h"
 #include "../xc2_weapon_transmog_logic.h"
+#include <algorithm>
 #include <array>
 #include <cstdio>
 #include <optional>
@@ -817,6 +818,9 @@ struct Index {
     std::unordered_map<uint32_t, WeaponStatInfo> weapon_stats;
     std::map<uint32_t, std::array<uint32_t, 38>> chip_weapons;
     std::unordered_map<uint32_t, Text> wpn_type_names;
+    std::unordered_map<uint32_t, uint8_t> weapon_roles, hana_roles, hana_elements;
+    std::map<std::array<uint8_t, 3>, Text> driver_classes;
+    std::unordered_map<uint32_t, Text> blade_names;
 };
 
 inline std::string make_vanguard_motion_stem(const std::string &base_mot) {
@@ -2937,7 +2941,26 @@ inline Index load_index() {
             m_wt_en.load(ms_gb, "itm_pcwpntype_ms");
             for (uint32_t i = 0; i < t_wt.count; ++i) {
                 const uint32_t mid = t_wt.number(i, "Name");
+                index.weapon_roles[t_wt.first + i] = uint8_t(t_wt.number(i, "Role"));
                 if (mid) index.wpn_type_names[t_wt.first + i] = pair_msg(m_wt_cn, m_wt_en, mid);
+            }
+        }
+        Table roles, elements, classes, class_cn, class_en;
+        if (roles.load(common, "ITM_HanaRole"))
+            for (uint32_t i = 0; i < roles.count; ++i)
+                index.hana_roles[roles.first+i] = uint8_t(roles.number(i, "Role"));
+        if (elements.load(common, "ITM_HanaAtr"))
+            for (uint32_t i = 0; i < elements.count; ++i)
+                index.hana_elements[elements.first+i] = uint8_t(elements.number(i, "Atr"));
+        if (classes.load(common, "BTL_Class")) {
+            class_cn.load(ms_cn, "btl_class_ms");
+            class_en.load(ms_gb, "btl_class_ms");
+            for (uint32_t i = 0; i < classes.count; ++i) {
+                std::array<uint8_t, 3> key{uint8_t(classes.number(i, "Role1")),
+                                           uint8_t(classes.number(i, "Role2")),
+                                           uint8_t(classes.number(i, "Role3"))};
+                std::sort(key.begin(), key.end());
+                index.driver_classes.emplace(key, pair_msg(class_cn, class_en, classes.number(i, "Name")));
             }
         }
         Table drivers;
@@ -3002,6 +3025,11 @@ inline Index load_index() {
             }
         }
         if (t_bl.load(common, "CHR_Bl")) {
+            Table names_cn, names_en;
+            names_cn.load(ms_cn, "chr_bl_ms");
+            names_en.load(ms_gb, "chr_bl_ms");
+            for (uint32_t i = 0; i < t_bl.count; ++i)
+                index.blade_names[t_bl.first+i] = pair_msg(names_cn, names_en, t_bl.number(i, "Name"));
             t_bl_arts.load(common, "BTL_Arts_Bl");
             t_bl_sp.load(common, "BTL_Arts_BlSp");
             t_bl_skill.load(common, "BTL_Skill_Bl");
