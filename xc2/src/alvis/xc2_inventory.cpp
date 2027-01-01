@@ -346,46 +346,7 @@ Snapshot inspect(const uint8_t *bytes) {
         return v;
     };
     std::unordered_map<uint32_t, uint32_t> owners;
-    // Verified retail 3.0.1 Driver accessory slots (c_0036.cpp):
-    // Slot 0: handle +0x560, item_id +0x564; Slot 1: handle +0x568, item_id +0x56c;
-    // Slot 2 (NG+): handle +0x2d8, item_id +0x2d4; unlocked count u8 at +0x55f.
-    constexpr std::pair<size_t, size_t> kDriverAccSlots[3] = {{0x560, 0x564}, {0x568, 0x56c}, {0x2d8, 0x2d4}};
-    for (unsigned i = 0; i < 16; i++) {
-        const auto off = codex::kBaseOffDrivers + codex::kDriverStride * i;
-        uint32_t did = get(off + 12) >> 16;
-        if (did && did <= 16 && (get(off + 12) & 65535)) {
-            const uint32_t unlocked = (std::min<uint32_t>)(3u, bytes[off + 0x55f]);
-            for (uint8_t s = 0; s < 3; ++s) {
-                const uint32_t handle = get(off + kDriverAccSlots[s].first);
-                const uint32_t item_id = get16(off + kDriverAccSlots[s].second);
-                if (handle)
-                    owners[handle] = did;
-                if (s < unlocked || handle) {
-                    out.equipped_slots.push_back({did, alvis::loadout::SlotKind::Accessory, s,
-                                                  handle ? item_id : 0u, handle ? (handle >> 6) : 0u});
-                }
-            }
-        }
-    }
-    // Verified retail 3.0.1 Blade aux core slots (c_0036.cpp / c_0033.cpp):
-    // Handles u32 at +0x680 + s*4, item_ids u16 at +0x678 + s*2, unlocked count u8 at +0x822.
-    for (unsigned i = 0; i < codex::kBladeSlotCount; i++) {
-        auto off = codex::kBaseOffBladeTable + codex::kBladeSlotStride * i;
-        if (get(off) & 65535) {
-            const uint32_t bid = get(off + 4) >> 16;
-            const uint32_t unlocked = (std::min<uint32_t>)(3u, bytes[off + 0x822]);
-            for (uint8_t s = 0; s < 3; ++s) {
-                const uint32_t handle = get(off + 0x680 + s * 4u);
-                const uint32_t item_id = get16(off + 0x678 + s * 2u);
-                if (handle)
-                    owners[handle] = bid;
-                if (bid && (s < unlocked || handle)) {
-                    out.equipped_slots.push_back({bid, alvis::loadout::SlotKind::AuxCore, s,
-                                                  handle ? item_id : 0u, handle ? (handle >> 6) : 0u});
-                }
-            }
-        }
-    }
+    codex::read_equipment(bytes, out.equipped_slots, &owners);
     for (size_t i = 0; i < slots; i++) {
         auto off = codex::kBaseOffItemBox + i * sizeof(Slot);
         auto word = get(off), cat = (word >> 13) & 63, lid = word & 8191, count = (word >> 19) & 1023;

@@ -2,6 +2,8 @@
 // Synthetic host tests, no game archive required.
 #include "../src/ui/xc2_codex_progress.h"
 #include "../src/ui/xc2_party_comparison.h"
+#include "../src/ui/xc2_party_presets.h"
+#include <chrono>
 #include "../src/saves/xc2_travel_sequence.h"
 #include "../src/ui/xc2_fitting.h"
 #include "../src/ui/xc2_world_codex.h"
@@ -1992,7 +1994,61 @@ static void test_fitting_status() {
     assert(w.preview(sc) == &sc.weapons[0]);
 }
 
+static void test_party_presets() {
+    using namespace xc2::party_presets;
+    namespace fs = std::filesystem;
+    xc2::codex::LiveProgressSnapshot live;
+    live.valid = true;
+    live.roster.members = {1,0,0,2};
+    live.roster.gear[1].blades = {1200,0,0,1002};
+    live.roster.gear[1].slot = 3;
+    live.roster.aegis_form = 1;
+    live.driver_status[1].arts[3] = {7,9,8};
+    live.driver_status[2].pouch[0] = {40001,true,60};
+    live.blade_status[1200].wpn_id = 501;
+    live.live_common_blades.push_back({1200,3,4,1,"model","motion","common"});
+    using K = alvis::loadout::SlotKind;
+    live.equipment = {{1,K::Accessory,0,123,4},{1200,K::AuxCore,1,234,5},{3,K::Accessory,0,456,6}};
+    assert(!capture(live, {}, "disk"));
+    live.in_game = true;
+    const auto p = capture(live, {{"name","old"},{"outfit","a\"b\\c"}}, "test");
+    assert(p && p->equipment.size()==2 && p->look.size()==1 && p->drivers[1].pouch[0]==40001);
+    assert(p->drivers[0].lead==3 && p->drivers[0].sets[0].slots[1]==9 && p->blades[0].weapon==501);
+    assert(identifiable(live,p->blades[0]) && !identifiable(live,p->blades[1]));
+    live.live_common_blades[0].model = "other";
+    assert(!identifiable(live,p->blades[0]));
+    live.driver_status[1].level = 98;
+    live.driver_status[1].wp[3] = 999;
+    live.live_common_blades[0].model = "model";
+    assert(capture(live,p->look,p->name)==p);
+    live.is_torna = true;
+    assert(!capture(live,{},"torna"));
+    auto root = fs::temp_directory_path() / ("xc2-party-" +
+        std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+    auto file = xc2::codex::codex_root_for(root) / "alvis_party_presets.json";
+    Library a, b;
+    a.open(file);
+    assert(a.ready && a.book.empty() && a.save(xc2::party_presets::Book(12,*p)));
+    b.open(file);
+    assert(b.ready && b.book == a.book && b.book.size()==12);
+    auto next = a.book;
+    next.erase(next.begin());
+    next.front().name = "renamed";
+    assert(a.save(next) && !b.save({}));
+    b.open(file);
+    assert(b.book == next && !decode(b.original+"?",next));
+    assert(!decode(b.original.substr(0,b.original.size()/2),next));
+    assert(xc2::codex::write_json_atomic(file,R"({"xc2Party":2,"presets":[]})"));
+    a.open(file);
+    assert(!a.ready && !a.save({}));
+    a.open(xc2::codex::codex_root_for(root.string()+"-other") / file.filename());
+    assert(a.ready && a.book.empty());
+    assert(fs::remove(file));
+    assert(fs::remove(file.parent_path()));
+}
+
 int main() {
+    test_party_presets();
     test_fitting_status();
     test_gathering_rank();
     test_shop_economy_progress();

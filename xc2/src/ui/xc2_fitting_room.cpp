@@ -11,6 +11,8 @@
 #include "ui/xc2_sdf_widgets.h"
 #include "xc2_game_actions.h"
 #include "nxrt/config.h"
+#include "nxrt/services.h"
+#include "ui/xc2_party_presets.h"
 
 #include <algorithm>
 #include <array>
@@ -1005,7 +1007,7 @@ struct StandaloneWardrobePanel {
     bool gear_drawer_was_open = false;
 
     // [Status] drawer state (Drawer::FittingStatus)
-    int status_tab = 0;               // 0=Overview, 1=Driver Arts / Blade Affinity, 2=Replacement, 3=Party, 4=Blades, 5=Synergy, 6=Field skills
+    int status_tab = 0;               // 0=Overview, 1=Driver Arts / Blade Affinity, 2=Replacement, 3=Party, 4=Blades, 5=Synergy, 6=Field skills, 7=Party presets
     bool status_incomplete_only = true;
     int status_scroll = 0;
     int status_affinity_sel = 0;
@@ -1686,7 +1688,7 @@ struct StandaloneWardrobePanel {
 
     // Share geometry between hit testing and painting, including compact viewports.
     static Rect status_button(Rect box, float s, int tab) {
-        const float w = (box.w - 76.f*s) / 7.f;
+        const float w = (box.w - 80.f*s) / 8.f;
         return {box.x + 12*s + tab*(w + 4*s), box.y + 8*s, w, 24*s};
     }
 
@@ -2720,6 +2722,220 @@ struct StandaloneWardrobePanel {
         footer(tr("上下滚动 · B 返回 · 仅比较等级，不含剧情及可达性", "Scroll · B back · Levels only, ignores story/access"));
     }
 
+    struct PartyLibrary {
+        party_presets::Library files;
+        enum Mode { List, Actions, Preview, Overwrite, DeleteEntry } mode{};
+        int index{}, action{}, scroll{};
+        bool renaming{};
+        std::string message;
+
+        bool sync() {
+            auto root = nxrt::services::save_dir();
+            if (root.empty()) root = nxrt::config_get_str("fs", "save_dir", "work/save");
+            const auto path = root.empty() ? std::filesystem::path{} :
+                codex::codex_root_for(codex::u8_to_path(root)) / "alvis_party_presets.json";
+            if (path == files.path) return false;
+            *this = {};
+            files.open(path);
+            return true;
+        }
+        void commit(party_presets::Book next, int selection) {
+            if (files.save(std::move(next))) {
+                index = std::clamp(selection,0,int(files.book.size()));
+                message = tr("预设库已更新", "Library updated");
+            } else message = tr("未写入，请检查预设文件", "Save failed. Check the preset file");
+            mode = List;
+            scroll = action = 0;
+        }
+        void rename(const std::string &name) {
+            if (sync() || !renaming) return;
+            renaming = false;
+            if (name.find_first_not_of(' ') == std::string::npos) {
+                message = tr("名称不能为空", "Name required");
+                return;
+            }
+            auto next = files.book;
+            next.at(index-1).name = name;
+            commit(std::move(next),index);
+        }
+        void back() {
+            mode = mode == Actions ? List : Actions;
+            scroll = action = 0;
+            message.clear();
+        }
+    } library;
+
+    void party_library(const CodexStore &store, Rect box, float s, const Canvas *c, const Event *e, float alpha) {
+        using L = PartyLibrary;
+        auto &page = library;
+        const bool switched = page.sync();
+        if (switched && e) return;
+        const auto &book = page.files.book;
+        const auto &live = store.live_prog;
+        const bool en = ui::hub_english();
+        auto label = [&](float y, const std::string &str, uint32_t color) {
+            if (c) ui::sdf::label(*c, box.x+12*s, box.y+y*s, 12, color, str, box.w-26*s);
+        };
+        if (!page.files.ready) {
+            label(48,tr("预设库不可用或已变化，请检查后重新进入", "Library unavailable or changed. Check file and reopen"),kWarn);
+            return;
+        }
+        const int vis = std::max(1,int((box.h/s-100)/24));
+        const int move = e ? int(e->down)-int(e->up)+(e->mouse_wheel_y<0)-(e->mouse_wheel_y>0) : 0;
+        auto n = [](unsigned id) { return std::to_string(id); };
+        auto person = [&](unsigned id) { return id ? lookup_person_name(store,id,id<1001,en) : std::string("-"); };
+        auto save_current = [&](bool replace) {
+            auto name = replace ? book[page.index-1].name : "Party " + n(unsigned(book.size()+1));
+            auto p = party_presets::capture(live,fitting::active_look(session.capture_team(store)),name);
+            if (!p) {
+                page.message = tr("需要完整的本篇游戏现场", "A live base-game party is required");
+                page.mode = L::List;
+                return;
+            }
+            auto next = book;
+            if (replace) next[page.index-1] = std::move(*p);
+            else next.push_back(std::move(*p));
+            page.commit(std::move(next),replace ? page.index : int(book.size()+1));
+        };
+        auto button = [&](int row, const std::string &str, bool focus) {
+            Rect rect{box.x+12*s,box.y+(65+row*24)*s,box.w-24*s,22*s};
+            if (c) ui::sdf::mini_pill(*c,rect,str,focus,alpha);
+            return e && ((focus && e->confirm) || hit_click(*e,rect));
+        };
+        const float foot = box.h/s-23;
+        if (page.mode == L::List) {
+            label(42,tr("队伍预设  ·  ", "Party presets  ·  ")+n(unsigned(book.size())),kGold);
+            page.index = std::clamp(page.index+move,0,int(book.size()));
+            const int start = std::max(0,page.index-vis+1);
+            for (int i=start; i<=int(book.size()) && i<start+vis; ++i) {
+                std::string title = tr("+ 保存当前队伍", "+ Save current party");
+                if (i) {
+                    const auto &p = book[i-1];
+                    title = n(i)+"   "+p.name+"   /   "+person(p.members[0]);
+                }
+                if (!button(i-start,title,i==page.index)) continue;
+                page.index = i;
+                page.message.clear();
+                if (!i) save_current(false);
+                else { page.mode = L::Actions; page.action = 0; }
+                return;
+            }
+            label(foot,page.message.empty() ? tr("上下选择 · A 管理 · 只记录已生效外观", "Up/down · A manage · Active looks only") : page.message,kDim);
+            return;
+        }
+        const auto &p = book.at(page.index-1);
+        label(42,n(page.index)+"   "+p.name,kGold);
+        if (page.mode == L::Actions) {
+            const char *actions[] = {tr("只读预览","Preview"),tr("更名","Rename"),tr("复制","Duplicate"),
+                                     tr("用当前队伍覆盖","Overwrite with current party"),tr("删除","Delete"),tr("返回","Back")};
+            page.action = std::clamp(page.action+move,0,5);
+            for (int i=0;i<6;++i) {
+                if (!button(i,actions[i],i==page.action)) continue;
+                page.message.clear();
+                page.action = i;
+                if (i==0) { page.mode=L::Preview; page.scroll=0; }
+                if (i==1) {
+                    page.renaming = true;
+                    session.edit_name = p.name;
+                    session.letter = 0;
+                }
+                if (i==2) {
+                    auto next = book;
+                    next.push_back(p);
+                    next.back().name = "Copy " + n(unsigned(next.size()));
+                    page.commit(std::move(next),int(book.size()+1));
+                }
+                if (i==3 || i==4) { page.mode = i==3 ? L::Overwrite : L::DeleteEntry; page.action=0; }
+                if (i==5) page.back();
+                return;
+            }
+            label(foot,page.message.empty() ? tr("预览不会改变游戏配置", "Preview leaves the game unchanged") : page.message,kDim);
+            return;
+        }
+        if (page.mode != L::Preview) {
+            page.action = std::clamp(page.action+move,0,1);
+            if (button(0,tr("取消","Cancel"),!page.action)) { page.back(); return; }
+            const bool erase = page.mode == L::DeleteEntry;
+            if (button(1,erase ? tr("确认删除","Confirm delete") : tr("确认覆盖","Confirm overwrite"),page.action)) {
+                if (!erase) save_current(true);
+                else {
+                    auto next = book;
+                    next.erase(next.begin()+page.index-1);
+                    page.commit(std::move(next),page.index);
+                }
+            }
+            return;
+        }
+        std::vector<std::pair<std::string,uint32_t>> lines;
+        auto add = [&](std::string line, uint32_t tint=kWhite) { lines.emplace_back(std::move(line),tint); };
+        for (size_t i=0;i<p.members.size();++i) {
+            auto id = p.members[i];
+            if (!id) continue;
+            auto it = std::find_if(p.drivers.begin(),p.drivers.end(),[&](auto &d){return d.id==id;});
+            if (it==p.drivers.end()) continue;
+            const auto &d = *it;
+            const bool found = live.valid && live.in_game && !live.is_torna && live.driver_status.contains(id);
+            add(n(unsigned(i+1))+(i==0 ? tr(" 队长 "," Leader ") : i<3 ? tr(" 出战 "," Active ") : tr(" 待命 "," Reserve "))+
+                person(id)+(found ? "" : tr(" · 未确认"," · Unverified")),found ? kCyan : kWarn);
+            std::string row;
+            for (size_t j=0;j<d.blades.size();++j) {
+                auto bid = d.blades[j];
+                if (j>=3 && !bid) continue;
+                auto b = std::find_if(p.blades.begin(),p.blades.end(),[&](auto &x){return x.id==bid;});
+                const bool unknown = bid && (b==p.blades.end() || !party_presets::identifiable(live,*b));
+                row += j==d.lead ? "  *" : "   ";
+                row += unknown ? "#"+n(bid)+"?" : person(bid);
+            }
+            add(row);
+        }
+        add(tr("焰光 / 联动形态 / 尼娅状态   ","Aegis / Linked / Nia state   ")+n(p.aegis)+" / "+n(p.linked)+" / "+n(p.nia_state),kGold);
+        const auto &db = store.index;
+        auto text_for = [&](const auto &table, uint32_t id) {
+            if (!id) return std::string("-");
+            auto it = table.find(id);
+            return it == table.end() ? "#" + n(id) : it->second.get(en);
+        };
+        for (auto &d : p.drivers) {
+            add(person(d.id)+tr("  ·  收纳包 / 武技","  ·  Pouch / Arts"),kCyan);
+            for (size_t i=0; i<d.pouch.size(); ++i) {
+                auto id = d.pouch[i];
+                if (!id) continue;
+                auto item = db.shops.pouch_items.find(id);
+                add(n(unsigned(i+1))+"   "+(item == db.shops.pouch_items.end() ? "#"+n(id) : item->second.name.get(en)));
+            }
+            for (auto &set : d.sets) {
+                auto art = [&](int i){ return text_for(db.driver_arts,set.slots[i]); };
+                add(text_for(db.wpn_type_names,set.weapon)+"   "+art(0)+" / "+art(1)+" / "+art(2));
+            }
+        }
+        add(tr("晶片目标武器 / 调谐者","Chip target weapon / Bond"),kGold);
+        for (auto &b : p.blades) {
+            bool ok = party_presets::identifiable(live,b);
+            auto it = db.weapon_stats.find(b.weapon);
+            auto target = it == db.weapon_stats.end() ? "#"+n(b.weapon) : it->second.name.get(en);
+            add((ok ? person(b.id) : "#"+n(b.id)+"?")+"   "+target+" / "+person(b.bond),ok ? kWhite : kWarn);
+        }
+        add(tr("饰品与辅助核心 · 槽位 / 物品","Accessories and Aux Cores · Slot / Item"),kGold);
+        for (auto &slot : p.equipment) {
+            auto owner = slot.owner_id < 1197 ? person(slot.owner_id) : "#"+n(slot.owner_id);
+            add(owner+"   "+n(slot.slot_index+1)+" / "+(slot.item_id ? "#"+n(slot.item_id) : "-"));
+        }
+        auto summary = fitting::summarize_team_look(p.look);
+        add(tr("外观  ·  服装 ","Look  ·  Outfits ")+n(unsigned(summary.outfit_count))+
+            tr("  武器 ","  Weapons ")+n(unsigned(summary.weapon_count)),kGold);
+        for (auto &[key,v] : p.look)
+            if (fitting::is_outfit_key(key) && v != wardrobe::kValueGame) add(key+"   "+v);
+        const int count = int(lines.size());
+        page.scroll = std::clamp(page.scroll+move,0,std::max(0,count-vis));
+        for (int i=0;i<vis && page.scroll+i<count;++i) {
+            auto &[str,color] = lines[page.scroll+i];
+            label(66.f+24*i,str,color);
+        }
+        label(foot,n(page.scroll+1)+"/"+n(count)+tr("  * 首发  ? 未确认  ·  B 返回","  * Lead  ? Unverified  ·  B back"),kDim);
+        if (e && e->confirm) page.back();
+    }
+
+
     static float status_scale(Rect box, float scale) {
         // Keep room for tabs, pouch slots, at least one item and the full comparison footer.
         return std::min({scale, box.h / 286.f, box.w / 390.f});
@@ -2740,6 +2956,7 @@ struct StandaloneWardrobePanel {
         if (!drawer_mouse && !drawer_key) return false;
 
         if (e.cancel) {
+            if (status_tab == 7 && library.mode != PartyLibrary::List) { library.back(); return true; }
             if (status_tab == 3 && lineup.comparing) { lineup.comparing = false; return true; }
             if (status_tab == 4 && blade_page.edit.comparing) { blade_page.edit.comparing = false; return true; }
             if (status_tab == 6 && field_page.links) { field_page.links = false; return true; }
@@ -2784,6 +3001,7 @@ struct StandaloneWardrobePanel {
         const auto tab2 = status_button(box, s, 2);
         const auto tab3 = status_button(box, s, 3);
         const auto tab4 = status_button(box, s, 4);
+        if (hit_click(e, status_button(box, s, 7))) { reset_picker(); status_tab = 7; library = {}; return true; }
         if (hit_click(e, status_button(box, s, 6))) { reset_picker(); status_tab = 6; return true; }
         if (hit_click(e, status_button(box, s, 5))) { reset_picker(); status_tab = 5; status_scroll = 0; return true; }
         if (hit_click(e, tab4)) { reset_picker(); status_tab = 4; return true; }
@@ -2799,11 +3017,12 @@ struct StandaloneWardrobePanel {
                 return true;
             }
             reset_picker();
-            status_tab = (status_tab + (e.right ? 1 : 6)) % 7;
+            status_tab = (status_tab + (e.right ? 1 : 7)) % 8;
             status_scroll = 0;
             return true;
         }
 
+        if (status_tab == 7) { party_library(store,box,s,nullptr,&e,1.f); return true; }
         if (status_tab == 6) {
             field_skills(store, box, s, nullptr, &e, 1.f);
             return true;
@@ -2947,6 +3166,7 @@ struct StandaloneWardrobePanel {
         const auto tab2 = status_button(box, s, 2);
         const auto tab3 = status_button(box, s, 3);
         const auto tab4 = status_button(box, s, 4);
+        ui::sdf::mini_pill(c, status_button(box, s, 7), tr("预设", "Sets"), status_tab == 7, alpha);
         ui::sdf::mini_pill(c, status_button(box, s, 6), tr("场技", "Field"), status_tab == 6, alpha);
         ui::sdf::mini_pill(c, status_button(box, s, 5), tr("协同", "Team"), status_tab == 5, alpha);
         ui::sdf::mini_pill(c, tab4, tr("异刃", "Blades"), status_tab == 4, alpha);
@@ -2956,6 +3176,7 @@ struct StandaloneWardrobePanel {
         ui::sdf::mini_pill(c, tab1, drv ? tr("武技", "Arts") : tr("牵绊", "Bonds"), status_tab == 1, alpha);
         ui::sdf::mini_pill(c, close_b, "×", false, alpha);
 
+        if (status_tab == 7) { party_library(store,box,s,&c,nullptr,alpha); return; }
         if (status_tab == 6) {
             field_skills(store, box, s, &c, nullptr, alpha);
             return;
@@ -4223,6 +4444,7 @@ struct StandaloneWardrobePanel {
         auto &vp = ui::shared_studio_viewport();
         active = value;
         if (!value) {
+            library = {};
             blade_page = {};
             if (lineup.result != PartyResult::Pending) lineup = {};
             xc2::inventory::status_active(false);
@@ -4254,6 +4476,7 @@ struct StandaloneWardrobePanel {
         auto &vp = ui::shared_studio_viewport();
         if (!active) return;
 
+        if ((!status_open() || status_tab != 7) && !library.files.path.empty()) library = {};
         if (!status_open() || status_tab != 4) blade_page = {};
         const bool editing_status = status_open() &&
             (status_tab == 2 || status_tab == 3 || status_tab == 4 || (status_tab == 1 && session.target.is_driver()));
@@ -4341,9 +4564,9 @@ struct StandaloneWardrobePanel {
         auto &vp = ui::shared_studio_viewport();
         WardrobeLayout w(r, s);
 
-        if (session.editing_name) {
+        if (library.renaming || session.editing_name) {
             if (e.cancel) {
-                session.editing_name = false;
+                library.renaming = session.editing_name = false;
                 return true;
             }
             session.letter = (session.letter + 42 + e.right - e.left + 6 * (e.down - e.up)) % 42;
@@ -4355,6 +4578,7 @@ struct StandaloneWardrobePanel {
                 else if (i == 36) { if (!session.edit_name.empty()) session.edit_name.pop_back(); }
                 else if (i == 37) session.edit_name.clear();
                 else if (i < 41) { if (session.edit_name.size() < 16) session.edit_name += " -_"[i - 38]; }
+                else if (library.renaming) library.rename(session.edit_name);
                 else {
                     auto book = store.sidecar_prog.wardrobe_presets;
                     book[static_cast<size_t>(session.slot)]["name"] = session.edit_name;
@@ -4887,7 +5111,7 @@ struct StandaloneWardrobePanel {
         ui::sdf::label(c, w.status_line.x, w.status_line.y + 1.f * s, 11.f, status_col, status_txt, w.status_line.w);
 
         // Inline rename modal overlay
-        if (session.editing_name) {
+        if (library.renaming || session.editing_name) {
             const Rect &rb = w.rename_box;
             nxrt::gfx::SdfDrawParams bg{};
             bg.mode = nxrt::gfx::SdfMode::ChamferBox;
@@ -4899,7 +5123,8 @@ struct StandaloneWardrobePanel {
                 const auto a = drawer_cell(rb, s, row_i);
                 ui::sdf::label(c, a.x + 6.f * s, a.y + (a.h - 14.f * s) * 0.5f, 12.5f, col, txt, a.w - 12.f * s);
             };
-            rline(0, std::string(tr("重命名套装方案 ", "Rename Preset ")) + std::to_string(session.slot + 1) + "/8", kGold);
+            if (library.renaming) rline(0,tr("重命名队伍预设","Rename party preset"),kGold);
+            else rline(0, std::string(tr("重命名套装方案 ", "Rename Preset ")) + std::to_string(session.slot + 1) + "/8", kGold);
             rline(1, session.edit_name + "_", kWhite);
             const char *symbols[] = {"‹", "CLR", "␣", "-", "_", "OK"};
             for (int i = 0; i < 42; ++i) {

@@ -37,6 +37,7 @@
 
 #include "xc2_world_codex.h"
 #include "../xc2_driver_arts.h"
+#include "../alvis/loadout.h"
 #include "../xc2_party_formation.h"
 
 namespace xc2::codex {
@@ -317,7 +318,55 @@ struct BladeLiveStatus {
     bool operator==(const BladeLiveStatus&) const = default;
 };
 
+// Both readers check the table extent before collecting equipment.
+inline void read_equipment(const uint8_t *bytes, std::vector<alvis::loadout::EquippedSlot> &slots_out,
+                           std::unordered_map<uint32_t, uint32_t> *owners = nullptr) {
+    auto get = [&](size_t off) { uint32_t v; std::memcpy(&v, bytes + off, 4); return v; };
+    auto get16 = [&](size_t off) { uint16_t v; std::memcpy(&v, bytes + off, 2); return v; };
+    // Verified retail 3.0.1 Driver accessory slots (c_0036.cpp):
+    // Slot 0: handle +0x560, item_id +0x564; Slot 1: handle +0x568, item_id +0x56c;
+    // Slot 2 (NG+): handle +0x2d8, item_id +0x2d4; unlocked count u8 at +0x55f.
+    constexpr std::pair<size_t, size_t> kDriverAccSlots[3] = {{0x560, 0x564}, {0x568, 0x56c}, {0x2d8, 0x2d4}};
+    for (unsigned i = 0; i < 16; i++) {
+        const auto off = kBaseOffDrivers + kDriverStride * i;
+        uint32_t did = get(off + 12) >> 16;
+        if (did && did <= 16 && (get(off + 12) & 65535)) {
+            const uint32_t unlocked = (std::min<uint32_t>)(3u, bytes[off + 0x55f]);
+            for (uint8_t s = 0; s < 3; ++s) {
+                const uint32_t handle = get(off + kDriverAccSlots[s].first);
+                const uint32_t item_id = get16(off + kDriverAccSlots[s].second);
+                if (handle && owners)
+                    (*owners)[handle] = did;
+                if (s < unlocked || handle) {
+                    slots_out.push_back({did, alvis::loadout::SlotKind::Accessory, s,
+                                         handle ? item_id : 0u, handle ? (handle >> 6) : 0u});
+                }
+            }
+        }
+    }
+    // Verified retail 3.0.1 Blade aux core slots (c_0036.cpp / c_0033.cpp):
+    // Handles u32 at +0x680 + s*4, item_ids u16 at +0x678 + s*2, unlocked count u8 at +0x822.
+    for (unsigned i = 0; i < kBladeSlotCount; i++) {
+        auto off = kBaseOffBladeTable + kBladeSlotStride * i;
+        if (get(off) & 65535) {
+            const uint32_t bid = get(off + 4) >> 16;
+            const uint32_t unlocked = (std::min<uint32_t>)(3u, bytes[off + 0x822]);
+            for (uint8_t s = 0; s < 3; ++s) {
+                const uint32_t handle = get(off + 0x680 + s * 4u);
+                const uint32_t item_id = get16(off + 0x678 + s * 2u);
+                if (handle && owners)
+                    (*owners)[handle] = bid;
+                if (bid && (s < unlocked || handle)) {
+                    slots_out.push_back({bid, alvis::loadout::SlotKind::AuxCore, s,
+                                         handle ? item_id : 0u, handle ? (handle >> 6) : 0u});
+                }
+            }
+        }
+    }
+}
+
 struct LiveProgressSnapshot {
+    std::vector<alvis::loadout::EquippedSlot> equipment;
     bool valid = false;
     bool in_game = false;
     bool is_torna = false;
@@ -538,7 +587,7 @@ struct LiveProgressSnapshot {
                joined_drivers == o.joined_drivers &&
                owned_blades == o.owned_blades && charts == o.charts &&
                active_party_drivers == o.active_party_drivers &&
-               roster == o.roster && party_slots == o.party_slots &&
+               equipment == o.equipment && roster == o.roster && party_slots == o.party_slots &&
                active_party_blades == o.active_party_blades &&
                live_common_blades == o.live_common_blades &&
                driver_status == o.driver_status &&
@@ -770,6 +819,8 @@ inline bool parse_base_progress(const uint8_t* base, size_t base_sz, LiveProgres
         }
     }
 
+    if (!torna && base_sz >= kBaseOffBladeTable + kBladeSlotCount * kBladeSlotStride)
+        read_equipment(base, out.equipment);
     if (!torna) out.roster = read_party(base,base_sz);
 
     if (!torna && kBaseOffPartyVanguard + 3u * kPartySlotStride <= base_sz) {
@@ -1201,19 +1252,18 @@ inline bool load_sidecar_file(const stdfs::path& path, SidecarProgress& out) {
     return parse_sidecar_json(ss.str(), out);
 }
 
-inline bool save_sidecar_atomic(const stdfs::path& path, const SidecarProgress& p) {
+inline bool write_json_atomic(const stdfs::path& path, const std::string& body) {
     std::error_code ec;
     if (path.has_parent_path()) {
         stdfs::create_directories(path.parent_path(), ec);
         if (ec) return false;
     }
     const stdfs::path tmp = u8_to_path(path_to_u8(path) + ".tmp");
-    const std::string body = serialize_sidecar_json(p);
     {
         std::ofstream out(tmp, std::ios::binary | std::ios::trunc);
         if (!out) return false;
         out.write(body.data(), static_cast<std::streamsize>(body.size()));
-        out.flush();
+        out.close();
         if (!out) return false;
     }
 #ifdef _WIN32
@@ -1230,6 +1280,10 @@ inline bool save_sidecar_atomic(const stdfs::path& path, const SidecarProgress& 
     }
     return true;
 #endif
+}
+
+inline bool save_sidecar_atomic(const stdfs::path& path, const SidecarProgress& p) {
+    return write_json_atomic(path, serialize_sidecar_json(p));
 }
 
 // ---- Spoiler-Protection Evaluation Rules (§1182) ----
