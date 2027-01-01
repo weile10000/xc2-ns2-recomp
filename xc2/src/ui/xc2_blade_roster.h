@@ -8,13 +8,16 @@ using codex::BladeLiveStatus;
 
 // A preliminary roster screen, not authorization to submit a native engagement.
 // 0x3454a0 checks ownership. 0x427950 also checks both ends of a specific swap.
-enum class State { Equipped, Linked, Candidate, Cross, Busy, Merc, Away, Poppi, Bond,
+enum class State { Equipped, Linked, Candidate, Cross, Transfer, Reclaim, Busy, Merc, Away, Poppi, Bond,
                    RexStory, Nia, Special, Unbound, Unknown };
 struct Row {
     uint16_t id{}, bonded{}, equipped{};
     uint8_t weapon{}, element{}, role{};
     State state{};
-    bool candidate() const { return state == State::Candidate; }
+    bool candidate() const {
+        return state == State::Candidate || state == State::Cross ||
+               state == State::Transfer || state == State::Reclaim;
+    }
 };
 
 inline uint8_t value(const std::unordered_map<uint32_t, uint8_t> &table, uint32_t id) {
@@ -68,15 +71,21 @@ inline State classify(const LiveProgressSnapshot &live, uint16_t driver, uint16_
         return State::Unknown;
     if (id == 1008 && b.owner_driver == 5) return State::Special;
     if (id == 1042 || id == 1001 || (id > 1189 && id < 1197)) return State::Special;
+    if (b.owner_driver) {
+        const auto *e = live.roster.record(id);
+        if (!e || e->owner != b.owner_driver || e->blocked) return State::Busy;
+        if (formation::free_engage(id)) return State::Transfer;
+        if (e->owner == 1 && e->restore == 1 && driver == e->bond) return State::Reclaim;
+        if (driver != 1 || e->owner != e->bond) return State::Busy;
+    }
     if (formation::free_engage(id) && (driver == 1 || driver == 2 || driver == 3 || driver == 6))
-        return b.owner_driver ? State::Busy : State::Candidate;
+        return State::Candidate;
     if (!b.bonded_driver) return State::Unbound;
     if (b.bonded_driver != driver && !poppi(id)) {
         if (driver != 1 && driver != 11) return State::Bond;
         if (b.bonded_driver && (live.scenario_flag < 7060 || live.scenario_flag > 10048))
             return State::RexStory;
     }
-    if (b.owner_driver) return State::Busy;
     return b.bonded_driver && b.bonded_driver != driver ? State::Cross : State::Candidate;
 }
 

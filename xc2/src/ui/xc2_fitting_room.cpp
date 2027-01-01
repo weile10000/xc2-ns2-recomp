@@ -1900,7 +1900,10 @@ struct StandaloneWardrobePanel {
         case B::Story: return tr("剧情保护，未确认可卸下", "Story release not verified");
         case B::Special: return tr("特殊形态或身份受保护", "Protected form or identity");
         case B::Last: return tr("须保留一把有效异刃", "Must keep one Blade");
-        case B::Bond: return tr("暂不支持借用或归还", "Loans not supported");
+        case B::Bond: return tr("调谐者或借用状态不符", "Bond or loan mismatch");
+        case B::SourceLead: return tr("请先为原使用者更换首发", "Change the source Driver's lead first");
+        case B::SourceLast: return tr("原使用者须保留一把异刃", "Source must keep one Blade");
+        case B::Awakening: return tr("莱克斯尚未解锁借用", "Rex cannot borrow yet");
         case B::Unavailable: return tr("派遣、恢复标记或记录异常", "Dispatch, restore or data conflict");
         case B::Invalid: return tr("不可选", "Unavailable");
         default: return tr("可选", "Available");
@@ -1913,7 +1916,9 @@ struct StandaloneWardrobePanel {
         case S::Equipped: return tr("当前御刃者已配置", "Engaged by this Driver");
         case S::Linked: return tr("圣杯特殊形态 · 非独立常规槽", "Aegis form · not a separate normal slot");
         case S::Candidate: return tr("初筛候选 · 换入前仍需原生校验", "Candidate · native swap checks still required");
-        case S::Cross: return tr("跨调谐借用暂未开放", "Borrowing unavailable");
+        case S::Cross: return tr("莱克斯借用 · 保留原调谐者", "Rex loan · original bond retained");
+        case S::Transfer: return tr("转移后原槽留空", "Transfer leaves the source slot empty");
+        case S::Reclaim: return tr("从莱克斯收回并绑定", "Reclaim from Rex");
         case S::Busy: return tr("其他御刃者已绑定 · 暂不支持转移", "Engaged elsewhere · no transfer");
         case S::Merc: return tr("在佣兵团名单中 · 需核对派遣状态", "Merc group member · check dispatch status");
         case S::Away: return tr("特殊状态 · 暂不列入候选", "Special status · excluded from candidates");
@@ -2019,6 +2024,18 @@ struct StandaloneWardrobePanel {
         using Change = formation::Change;
         const bool review_blades = edit.plan && edit.result == PartyResult::Review;
         const bool picking = edit.plan && !review_blades;
+        auto action_name = [](const formation::Plan &p) {
+            const bool first = p.change == Change::EngageLead;
+            if (p.borrowing()) return first ? tr("借用并首发","Borrow as lead") : tr("借用","Borrow");
+            if (p.source() && !formation::free_engage(p.incoming))
+                return first ? tr("收回并首发","Reclaim as lead") : tr("收回","Reclaim");
+            if (p.source()) return first ? tr("转移并首发","Transfer as lead") : tr("转移绑定","Transfer");
+            if (p.binding()) return first ? tr("绑定并首发","Engage as lead") : tr("绑定","Engage");
+            if (p.change == Change::Remove)
+                return p.returning(p.to) ? tr("归还至闲置","Return to idle") : tr("卸下","Disengage");
+            if (p.change == Change::SwapBlades) return tr("交换（保留首发）","Swap (keep lead)");
+            return tr("设为首发","Set lead");
+        };
         auto slot_target = [&](unsigned i) {
             auto p = *edit.plan;
             p.to = i;
@@ -2074,15 +2091,24 @@ struct StandaloneWardrobePanel {
                 }
             } else {
                 const auto g = p.blade_target();
-                const auto action = p.change == Change::SwapBlades ? tr("交换槽位，首发不变", "Swap slots, keep lead") :
-                                    p.change == Change::Remove ? tr("卸下", "Disengage") :
-                                    p.change == Change::EngageLead ? tr("绑定并首发", "Engage as lead") :
-                                    p.binding() ? tr("绑定", "Engage") : tr("更改首发", "Change lead");
-                label(0,119,w,kGold,driver_name(did) + "  ·  " + action);
+                label(0,119,w,kGold,driver_name(did) + "  ·  " + action_name(p));
                 for (unsigned i = 0; i < 3; ++i)
                     label(0,140+i*18,w,g.blades[i] == old.blades[i] ? kWhite : kGold,
                           std::to_string(i+1)+"   "+blade_name(old.blades[i])+"  →  "+blade_name(g.blades[i]));
-                if ((p.replacing() && (formation::free_engage(p.incoming) || formation::free_engage(old.blades[p.to]))) ||
+                if (p.source()) {
+                    const auto src = p.source();
+                    const auto changed = p.source_target();
+                    codex::DriverLiveStatus from{};
+                    std::copy_n(changed.blades.begin(),3,from.blades.begin());
+                    const auto *job_after = blades::driver_class(idx,live,from);
+                    label(0,196,w,kMint,driver_name(uint16_t(src))+" #"+std::to_string(p.source_slot()+1)+
+                          tr(" 留空 · 职业变为 ", " emptied · ")+(job_after ? job_after->get(en) : "—"));
+                } else if (p.replacing() && p.returning(p.to)) {
+                    label(0,196,w,kMint,blade_name(old.blades[p.to])+tr(" 归还至闲置 · ", " returned · ")+
+                          driver_name(old.bonded[p.to]));
+                } else if (p.borrowing()) {
+                    label(0,196,w,kMint,tr("保留调谐者 · ", "Bond retained · ")+driver_name(p.input()->bond));
+                } else if ((p.replacing() && (formation::free_engage(p.incoming) || formation::free_engage(old.blades[p.to]))) ||
                     (p.change == Change::SwapBlades &&
                      (formation::free_engage(old.blades[p.from]) || formation::free_engage(old.blades[p.to]))))
                     label(0,198,w,kMint,tr("自由异刃随绑定更新调谐者", "Free Blade bonds follow engagement"));
@@ -2172,15 +2198,17 @@ struct StandaloneWardrobePanel {
             const bool first = equipped != live.driver_status.end() && equipped->second.lead_blade == b.id;
             std::string reason = first ? tr("首发 · ", "Lead · ") : "";
             if (formation::free_engage(b.id)) reason += tr("自由绑定 · ", "Free · ");
-            reason += blade_reason(b.state);
+            if (did == 1 && b.equipped == 1 && b.bonded != 1 && !formation::free_engage(b.id))
+                reason += tr("借用中 · 原调谐者可收回", "On loan · reclaim on original Driver");
+            else reason += blade_reason(b.state);
             label(0,h-80,w,b.candidate() ? kMint : kCyan,reason);
         } else label(0,151,w,kDim,tr("无匹配异刃，返回键清除筛选", "No matches. Back resets filters"));
         const auto &g = party.gear[did];
         unsigned slot = 3;
         for (unsigned i = 0; i < 3; ++i)
             if (count && g.blades[i] == page.selected) slot = i;
-        const bool idle = count && rows[sel].candidate();
-        const int actions = idle ? 2 : slot < 3 ? 3 : 0;
+        const bool engage = count && rows[sel].candidate();
+        const int actions = engage ? 2 : slot < 3 ? 3 : 0;
         if (event && edit.result != PartyResult::Pending &&
             (event->up || event->down || event->action_x || event->mouse_wheel_y || event->mouse_click))
             edit.result = PartyResult::Idle;
@@ -2188,19 +2216,17 @@ struct StandaloneWardrobePanel {
         if (page.focus >= 4+actions) page.focus = 0;
         const char *reason = nullptr;
         for (int i = 0; i < actions; ++i) {
-            const auto action = idle ? (i ? Change::EngageLead : Change::Engage) :
+            const auto action = engage ? (i ? Change::EngageLead : Change::Engage) :
                                 i == 0 ? Change::LeadBlade : i == 1 ? Change::SwapBlades : Change::Remove;
-            const char *name = idle ? (i ? tr("绑定并首发","Engage as lead") : tr("绑定","Engage")) :
-                               i == 0 ? tr("设为首发","Set lead") : i == 1 ? tr("交换（保留首发）","Swap (keep lead)") :
-                               tr("卸下","Disengage");
-            const bool pick = idle || action == Change::SwapBlades;
+            const bool pick = engage || action == Change::SwapBlades;
             formation::Plan plan{epoch,party,action == Change::LeadBlade ? g.slot : slot,
-                                 pick ? 0u : slot,action,did,uint16_t(idle ? page.selected : 0),relaxed};
+                                 pick ? 0u : slot,action,did,uint16_t(engage ? page.selected : 0),relaxed};
             if (pick) while (plan.to < 2 && !plan.valid()) ++plan.to;
+            const auto name = action_name(plan);
             const auto button = rect(i*(w+4)/actions,h-55,(w+4)/actions-4);
             const bool enabled = plan.valid() && edit.result != PartyResult::Pending;
             const bool focused = page.focus == i+4;
-            if (!enabled && (focused || (!reason && (idle || action == Change::Remove))))
+            if (!enabled && (focused || (!reason && (engage || action == Change::Remove))))
                 reason = action == Change::LeadBlade && slot == g.slot ? tr("已是首发","Already leading") :
                          blade_block(plan.check());
             if (!enabled && click(button)) { page.focus = i+4; return; }

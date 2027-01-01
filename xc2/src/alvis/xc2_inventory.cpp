@@ -742,7 +742,7 @@ struct Bridge {
     ReplaceResult replace_result{};
     std::optional<formation::Plan> lineup;
     std::array<float,3> lineup_position{};
-    bool relaxed{}, menu_open{};
+    bool relaxed{}, menu_open{}, marker_checked{};
     Clock::time_point position_until{};
     std::atomic<bool> tracking{false}; // Keep polling an accepted task even after F2 closes.
     uint32_t ticket{};
@@ -811,7 +811,17 @@ void update(const Native &native, uint64_t visit, bool safe, bool supported, boo
             else if (!(native.call(0x641640, b.ticket) & 1)) {
                 // The slots may already be correct while field actors are still being recreated.
                 // Only poll for the actor. Never resubmit a completed party change.
-                if (!p.matches(codex::read_party(native.base))) b.lineup_result = R::Mismatch;
+                auto after = codex::read_party(native.base);
+                // The retail menu marks ordinary Rex loans outside the party request.
+                // Wait for both endpoints to match, so a rejected task cannot leave a marker.
+                if (p.borrowing() && !b.marker_checked && p.matches(after, true)) {
+                    b.marker_checked = true;
+                    native.call(0x27cc00, p.incoming, 1);
+                    after = codex::read_party(native.base);
+                    NXLOG_I("party", "Rex loan id=%u bond=%u marker=%u", unsigned(p.incoming),
+                            unsigned(p.input()->bond), native.call(0x27cba0,p.incoming) & 1);
+                }
+                if (!p.matches(after)) b.lineup_result = R::Mismatch;
                 else if (p.change == formation::Change::Members) b.lineup_result = R::Applied;
                 else {
                     std::array<float,3> pos{};
@@ -839,6 +849,7 @@ void update(const Native &native, uint64_t visit, bool safe, bool supported, boo
                                                                      b.lineup_position) : R::Refused;
             if (b.lineup_result == R::Pending) {
                 b.tracking = true;
+                b.marker_checked = false;
                 b.position_until = {};
                 b.lineup_until = now + std::chrono::seconds(30);
                 NXLOG_I("party", "formation accepted ticket=%u change=%d driver=%u slots=%u/%u",

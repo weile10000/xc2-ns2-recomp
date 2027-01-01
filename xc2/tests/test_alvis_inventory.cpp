@@ -67,6 +67,7 @@ static bool waiting;
 static unsigned submitted;
 static float drift;
 static bool menu, missing_actor;
+static unsigned loan_writes;
 bool xc2::party::formation_menu_open(Ctx *, uint64_t) { return menu; }
 bool xc2::party::formation_position(Ctx *, uint64_t, std::array<float,3> &pos) {
     if (missing_actor) return false;
@@ -82,6 +83,17 @@ xc2::formation::Result xc2::party::enqueue_formation(Ctx *, uint64_t, const form
 }
 void nxrt::dispatch_call(Ctx *c, uint64_t fn) {
     const uint64_t rva = fn - mb;
+    if (rva == 0x27cc00 || rva == 0x27cba0) {
+        assert(c->x[0] == 1004);
+        auto &flag = base[xc2::codex::kBaseOffBladeTable + 3*xc2::codex::kBladeSlotStride + 0x89e];
+        if (rva == 0x27cc00) {
+            assert(c->x[1] == 1 && !flag);
+            ++loan_writes;
+            flag = 1;
+        }
+        c->x[0] = flag;
+        return;
+    }
     if (rva == 0x308480) { c->x[0] = 0; return; }
     if (rva == 0x641640) {
         assert(c->x[0] == 0);
@@ -784,6 +796,41 @@ int main() {
     put(elma+4, 0);
     tick();
     assert(formation_result() == F::Applied && submitted == 9);
+    tick();
+    const auto dromarch = kBaseOffBladeTable + 3*kBladeSlotStride;
+    put(dromarch+2, 2);
+    put(kBaseOffScenarioFlag, 7060);
+    const xc2::formation::Plan guarded{status_epoch(),read_party(base),3,1,Change::Engage,1,1004};
+    assert(guarded.check() == xc2::formation::Block::SourceLead);
+    assert(submit_formation(guarded) == F::Refused && submitted == 9);
+    put(second+16, 0);
+    const xc2::formation::Plan loan{status_epoch(),read_party(base),3,1,Change::Engage,1,1004};
+    assert(submit_formation(loan) == F::Pending);
+    tick();
+    tick();
+    assert(formation_result() == F::Mismatch && !loan_writes);
+    tick();
+    assert(submit_formation(loan) == F::Pending);
+    tick();
+    put(second+22, 0);
+    put(kBaseOffDrivers+20, 1004);
+    put(dromarch+4, 1);
+    missing_actor = true;
+    tick();
+    assert(formation_result() == F::Pending && loan_writes == 1);
+    missing_actor = false;
+    tick();
+    assert(formation_result() == F::Applied && loan_writes == 1);
+    tick();
+    const xc2::formation::Plan reclaim{status_epoch(),read_party(base),3,2,Change::Engage,2,1004};
+    assert(submit_formation(reclaim) == F::Pending);
+    tick();
+    put(second+22, 1004);
+    put(kBaseOffDrivers+20, 0);
+    put(dromarch+4, 2);
+    put(dromarch+0x89e, 0);
+    tick();
+    assert(formation_result() == F::Applied && submitted == 12 && loan_writes == 1);
     status_active(false);
 
     mode[2] = 1;

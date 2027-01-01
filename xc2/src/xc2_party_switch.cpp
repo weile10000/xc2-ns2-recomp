@@ -1191,8 +1191,15 @@ formation::Result enqueue_formation(::Ctx *ctx, uint64_t mb, const formation::Pl
         const auto out = plan.before.gear[plan.driver].blades[plan.to];
         for (auto id : {in, out})
             if (id && bool(probe(0x2831f0,id) & 1) != formation::free_engage(id)) return R::Refused;
-        if (in && ((!formation::free_engage(in) && !(probe(0x3454a0,plan.driver,in) & 1)) ||
-                   probe(0x52ca20,in,plan.driver))) return R::Refused;
+        if (in) {
+            if (plan.borrowing() && (!(probe(0x308b00) & 1) || !nxrt::fn_lookup(mb+0x27cc00) ||
+                                     !nxrt::fn_lookup(mb+0x27cba0))) return R::Refused;
+            if (!formation::free_engage(in) && !(probe(0x3454a0,plan.driver,in) & 1)) return R::Refused;
+            const auto code = probe(0x52ca20,in,plan.driver);
+            NXLOG_I("party", "Blade engage id=%u source=%u target=%u loan=%d restriction=%u",
+                    unsigned(in), plan.source(), plan.driver, int(plan.borrowing()), code);
+            if (code) return R::Refused; // No last-Blade exception on the source side.
+        }
         if (out) {
             const auto code = probe(0x52ca20,out);
             NXLOG_I("party", "Blade release driver=%u slot=%u out=%u in=%u restriction=%u",
