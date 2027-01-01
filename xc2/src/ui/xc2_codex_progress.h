@@ -164,7 +164,18 @@ struct DriverPouchSlot {
     }
 };
 
+// Native positions are meaningful even when earlier positions are empty.
+struct PartyRoster {
+    std::array<uint16_t, 10> members{};
+    uint32_t leader_kind = 0; // 3 Driver, 4 Blade. Separate from battle control.
+    uint32_t leader_id = 0;
+    bool operator==(const PartyRoster&) const = default;
+};
+
 struct DriverLiveStatus {
+    uint16_t level = 0;
+    std::array<uint16_t, 6> base_stats{}; // HP, Strength, Ether, Dexterity, Agility, Luck
+    uint16_t lead_blade = 0;
     std::array<uint16_t, 3> blades{};                // +0x12 engaged blade IDs
     std::array<DriverPouchSlot, 3> pouch{};          // +0x570..+0x587 (stride 8: f32 sec, u16 id, u8 unlocked, padding)
     std::map<uint8_t, xc2::arts::Slots> arts;
@@ -233,6 +244,7 @@ struct LiveProgressSnapshot {
         return total;
     }
 
+    PartyRoster roster;
     std::vector<uint16_t> active_party_drivers;  // ordered active party drivers (Base 1..16, Torna 17..19)
     std::vector<uint16_t> active_party_blades;   // ordered engaged blades (Base CHR_Bl + Common 1197..1422, Torna 1127..1132)
     std::vector<LiveCommonBlade> live_common_blades;
@@ -400,7 +412,7 @@ struct LiveProgressSnapshot {
                joined_drivers == o.joined_drivers &&
                owned_blades == o.owned_blades && charts == o.charts &&
                active_party_drivers == o.active_party_drivers &&
-               party_slots == o.party_slots &&
+               roster == o.roster && party_slots == o.party_slots &&
                active_party_blades == o.active_party_blades &&
                live_common_blades == o.live_common_blades &&
                driver_status == o.driver_status &&
@@ -531,6 +543,16 @@ inline bool parse_base_progress(const uint8_t* base, size_t base_sz, LiveProgres
                     }
                 }
                 if (did == d + 1) {
+                    // CHR_Dr growth values, before equipment and combat modifiers.
+                    uint16_t level = 0, slot = 0;
+                    std::memcpy(&level, base + off + 0x80, 2);
+                    if (level && level <= 99) {
+                        ds.level = level;
+                        std::memcpy(ds.base_stats.data(), base + off + 0x82, 12);
+                    }
+                    std::memcpy(&slot, base + off + 0x10, 2);
+                    if (slot < (did == 1 ? 5 : 3))
+                        std::memcpy(&ds.lead_blade, base + off + kDriverOffBlades + 2 * slot, 2);
                     for (uint8_t wt = 1; wt <= 37; ++wt) {
                         const auto pos = arts::table(did, wt);
                         if (!pos || pos + 20 > base_sz) continue;
@@ -603,6 +625,17 @@ inline bool parse_base_progress(const uint8_t* base, size_t base_sz, LiveProgres
                 }
             }
         }
+    }
+
+    if (!torna && kBaseOffPartyVanguard + 0x44 <= base_sz) {
+        const auto *party = base + kBaseOffPartyVanguard;
+        for (size_t i = 0; i < out.roster.members.size(); ++i) {
+            uint16_t did = 0;
+            std::memcpy(&did, party + i * kPartySlotStride, 2);
+            if (did && did <= kDriverCount) out.roster.members[i] = did;
+        }
+        std::memcpy(&out.roster.leader_kind, party + 0x3c, 4);
+        std::memcpy(&out.roster.leader_id, party + 0x40, 4);
     }
 
     if (!torna && kBaseOffPartyVanguard + 3u * kPartySlotStride <= base_sz) {

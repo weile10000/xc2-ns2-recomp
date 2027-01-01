@@ -572,6 +572,53 @@ static void test_world() {
     assert(weapon_matches_owner(katana_chip, theory_owner));
 }
 
+static void test_party_roster() {
+    using namespace xc2::codex;
+    Bytes base(kBaseOffNgPlus + 64, 0);
+    auto put = [&](size_t off, uint16_t v) { std::memcpy(base.data() + off, &v, 2); };
+    const auto p = kBaseOffPartyVanguard;
+    put(p, 1);
+    put(p + 2*kPartySlotStride, 2);
+    put(p + 9*kPartySlotStride, 6);
+    put(p + 0x3c, 4);
+    put(p + 0x40, 1002);
+    put(p + 0x44, 3);
+    put(p + 0x48, 2);
+    const auto d = kBaseOffDrivers;
+    put(d + 12, 1);
+    put(d + 14, 1);
+    put(d + 16, 3);
+    put(d + 18, 1001);
+    put(d + 22, 1004);
+    put(d + 24, 1002);
+    put(d + 0x80, 42);
+    for (int i = 0; i < 6; ++i) put(d + 0x82 + 2*i, 200+i);
+    LiveProgressSnapshot live;
+    assert(parse_base_progress(base.data(), base.size(), live, ProgressSource::Live));
+    assert(live.roster.members[1] == 0 && live.roster.members[2] == 2 && live.roster.members[9] == 6);
+    assert(live.active_party_drivers == std::vector<uint16_t>({1, 2}));
+    assert(live.roster.leader_kind == 4 && live.roster.leader_id == 1002);
+    const auto &ds = live.driver_status.at(1);
+    assert(ds.level == 42 && ds.lead_blade == 1002 && ds.blades[1] == 0 && ds.blades[2] == 1004);
+    for (int i = 0; i < 6; ++i) assert(ds.base_stats[i] == 200+i);
+    auto other = live;
+    other.roster.members[9] = 4;
+    assert(other != live);
+    other = live;
+    other.roster.leader_id = 1001;
+    assert(other != live);
+    put(p + 0x3c, 3);
+    put(p + 0x40, 2);
+    put(p + 9*kPartySlotStride, 17);
+    put(d + 16, 0xffff);
+    put(d + 0x80, 100);
+    assert(parse_base_progress(base.data(), base.size(), other, ProgressSource::TitleSave));
+    assert(other.roster.leader_id == 2 && other.roster.members[9] == 0);
+    assert(!other.driver_status.at(1).level && !other.driver_status.at(1).lead_blade);
+    assert(parse_base_progress(base.data(), base.size(), other, ProgressSource::Live, true));
+    assert(other.roster == PartyRoster{} && other.driver_status.empty());
+}
+
 static void test_codex_progress() {
     using namespace xc2::codex;
     using BG = xc2::guide::world::BladeGroup;
@@ -1353,6 +1400,7 @@ int main() {
     test_spawn_conditions();
     test_travel_evidence();
     test_world();
+    test_party_roster();
     test_codex_progress();
     test_voice_curation();
     test_p3_team_draft_and_active_party();

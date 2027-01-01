@@ -1004,7 +1004,7 @@ struct StandaloneWardrobePanel {
     bool gear_drawer_was_open = false;
 
     // [Status] drawer state (Drawer::FittingStatus)
-    int status_tab = 0;               // 0=Overview, 1=Driver Arts / Blade Affinity, 2=Replacement
+    int status_tab = 0;               // 0=Overview, 1=Driver Arts / Blade Affinity, 2=Replacement, 3=Party
     bool status_incomplete_only = true;
     int status_scroll = 0;
     int status_affinity_sel = 0;
@@ -1683,6 +1683,107 @@ struct StandaloneWardrobePanel {
         label(bottom-20*s, msg, result == Result::Applied ? kMint : kGold);
     }
 
+    // Share geometry between hit testing and painting, including compact viewports.
+    static Rect status_button(Rect box, float s, int tab) {
+        const float w = (box.w - 64.f*s) / 4.f;
+        return {box.x + 12*s + tab*(w + 4*s), box.y + 8*s, w, 24*s};
+    }
+
+    void party_page(const CodexStore &store, uint32_t owner, Rect box, float s,
+                    const Canvas *canvas, const Event *event, float alpha) {
+        const auto &live = store.live_prog;
+        const auto &party = live.roster;
+        const auto &ids = party.members;
+        const bool en = ui::hub_english();
+        const float x = box.x + 12*s, w = box.w - 24*s, cw = (w - 8*s)/3;
+        auto label = [&](float y, uint32_t color, const std::string &str) {
+            if (canvas) ui::sdf::label(*canvas, x, box.y + y*s, 12.f, color, str, w);
+        };
+        if (!live.valid || live.is_torna || std::none_of(ids.begin(), ids.end(), [](auto id){ return id != 0; })) {
+            label(48, kDim, tr("暂无本篇队伍数据", "Base game party unavailable"));
+            return;
+        }
+        auto name = [&](uint32_t id, bool driver) {
+            return id ? lookup_person_name(store, id, driver, en) : std::string("—");
+        };
+        auto member_box = [&](int i) -> Rect {
+            return {x + (i%3)*(cw + 4*s), box.y + (i < 3 ? 60 : 106 + (i/3-1)*26)*s, cw, 23*s};
+        };
+        if (event) {
+            const auto &e = *event;
+            auto preview = [&](uint16_t id) {
+                for (const auto &d : store.index.showcase.drivers)
+                    if (d.id == id && store.driver_unlock(d).unlocked)
+                        return select_character_by_id(id, true);
+                return false;
+            };
+            const int count = static_cast<int>(ids.size());
+            for (int i = 0; i < count; ++i) {
+                if (ids[i] && hit_click(e, member_box(i))) {
+                    preview(ids[i]);
+                    return;
+                }
+            }
+            const int step = (e.down || e.mouse_wheel_y < 0) - (e.up || e.mouse_wheel_y > 0);
+            if (step) {
+                int i = static_cast<int>(std::find(ids.begin(), ids.end(), owner) - ids.begin());
+                if (i == count) i = step > 0 ? -1 : 0;
+                for (int n = 0; n < count; ++n) {
+                    i = (i + step + count) % count;
+                    if (ids[i] && preview(ids[i])) break;
+                }
+            }
+            return;
+        }
+        const auto &c = *canvas;
+        const bool driver = party.leader_kind == 3;
+        const auto leader = driver || party.leader_kind == 4 ? name(party.leader_id, driver) : "—";
+        label(40, kGold, std::string(tr("出战   ·   队长  ", "Active   ·   Leader  ")) + leader +
+              (live.in_game ? "" : tr("   ·   存档", "   ·   Save")));
+        label(87, kCyan, tr("待命", "Reserve"));
+        int last = 9;
+        while (last >= 3 && !ids[last]) --last;
+        if (last < 3) label(108, kDim, tr("无待命成员", "No reserves"));
+        for (int i = 0; i <= std::max(2, last); ++i) {
+            const auto id = ids[i];
+            ui::sdf::mini_pill(c, member_box(i), std::to_string(i+1) + "  " + name(id, true),
+                               id && id == owner, alpha, id != 0);
+        }
+        const float y = 113.f + 26.f*std::max(1, last/3);
+        label(y+133, kDim, tr("上下 / 点击切换预览  ·  仅查看", "Up/down or click to preview  ·  Read only"));
+        auto it = live.driver_status.find(static_cast<uint16_t>(owner));
+        if (!owner || it == live.driver_status.end() || std::find(ids.begin(), ids.end(), owner) == ids.end()) {
+            label(y, kDim, tr("选择队伍中的御刃者查看属性", "Select a party Driver to inspect"));
+            return;
+        }
+        const auto &ds = it->second;
+        label(y, kGold, name(owner, true) + "   Lv." + (ds.level ? std::to_string(ds.level) : "—") +
+              tr("   ·   基础属性", "   ·   Base stats"));
+        // Fixed reference scales across Drivers, not caps on the displayed values.
+        struct Stat { const char *cn, *en; float scale; uint32_t color; };
+        static constexpr Stat stats[] = {
+            {"HP", "HP", 10000, 0x61DAB4FFu}, {"力量", "Str", 500, 0xFF8A65FFu},
+            {"以太力", "Ether", 500, 0x81C8FFFFu}, {"灵巧", "Dex", 500, 0x8CE88CFFu},
+            {"敏捷", "Agi", 500, 0xFFE066FFu}, {"运气", "Luck", 500, 0xD59BFFFFu}
+        };
+        const float col = (w - 12*s)/2;
+        for (int i = 0; i < 6; ++i) {
+            const float bx = x + (i%2)*(col+12*s), by = box.y + (y+22+19*(i/2))*s;
+            const auto &st = stats[i];
+            const auto value = ds.base_stats[i];
+            ui::sdf::label(c, bx, by, 11.5f, kDim, en ? st.en : st.cn, 39*s);
+            ui::sdf::stat_bar(c, bx+40*s, by+4*s, col-81*s, 7*s, value/st.scale, st.color, alpha);
+            ui::sdf::label(c, bx+col-37*s, by, 11.5f, kWhite, ds.level ? std::to_string(value) : "—", 37*s);
+        }
+        label(y+82, kCyan, std::string(tr("出战异刃   ·   首发  ", "Blades   ·   Lead  ")) + name(ds.lead_blade, false));
+        for (int i = 0; i < 3; ++i) {
+            const auto id = ds.blades[i];
+            ui::sdf::label(c, x+i*(cw+4*s), box.y+(y+104)*s, 12.f,
+                           !id ? kDim : id == ds.lead_blade ? kGold : kWhite,
+                           std::to_string(i+1) + "  " + name(id, false), cw);
+        }
+    }
+
     static float status_scale(Rect box, float scale) {
         // Keep room for tabs, pouch slots, at least one item and the full comparison footer.
         return std::min({scale, box.h / 286.f, box.w / 290.f});
@@ -1690,6 +1791,7 @@ struct StandaloneWardrobePanel {
 
     bool handle_status_input(const CodexStore &store, const Event &e, Rect box, float s) {
         s = status_scale(box, s);
+        if (status_tab == 3) s = std::min(s, box.h / 348.f);
         const bool in_box = e.mouse_in_safe && ui::sdf::rect_contains(e.mouse_x, e.mouse_y, box);
         const bool drawer_mouse = (e.mouse_click || e.mouse_wheel_y != 0) && in_box;
         const bool drawer_key = e.cancel || e.up || e.down || e.left || e.right || e.confirm ||
@@ -1721,14 +1823,16 @@ struct StandaloneWardrobePanel {
         const float pad = 12.f * s;
         const float iw = box.w - pad * 2.f;
 
-        const Rect tab0{box.x + pad, box.y + 8.f * s, (iw - 38.f * s) / 3.f, 24.f * s};
-        const Rect tab1{tab0.x + tab0.w + 4.f * s, box.y + 8.f * s, tab0.w, 24.f * s};
+        const auto tab0 = status_button(box, s, 0);
+        const auto tab1 = status_button(box, s, 1);
         const Rect close_b{box.x + box.w - pad - 24.f * s, box.y + 8.f * s, 24.f * s, 24.f * s};
         if (hit_click(e, close_b)) {
             ui::shared_studio_viewport().close_drawers();
             return true;
         }
-        const Rect tab2{tab1.x + tab1.w + 4*s, tab1.y, tab1.w, tab1.h};
+        const auto tab2 = status_button(box, s, 2);
+        const auto tab3 = status_button(box, s, 3);
+        if (hit_click(e, tab3)) { reset_picker(); status_tab = 3; return true; }
         if (hit_click(e, tab2)) { reset_picker(); status_tab = 2; return true; }
         if (hit_click(e, tab0)) { reset_picker(); status_tab = 0; status_scroll = 0; return true; }
         if (hit_click(e, tab1)) { reset_picker(); status_tab = 1; status_scroll = 0; status_affinity_sel = 0; return true; }
@@ -1740,11 +1844,15 @@ struct StandaloneWardrobePanel {
                 return true;
             }
             reset_picker();
-            status_tab = (status_tab + (e.right ? 1 : 2)) % 3;
+            status_tab = (status_tab + (e.right ? 1 : 3)) % 4;
             status_scroll = 0;
             return true;
         }
 
+        if (status_tab == 3) {
+            party_page(store, drv ? oid : 0, box, s, nullptr, &e, 1.f);
+            return true;
+        }
         if (status_tab == 1 && drv) {
             driver_arts(store, oid, box, s, nullptr, &e, 1.f);
             return true;
@@ -1851,6 +1959,7 @@ struct StandaloneWardrobePanel {
     void draw_status_drawer(const CodexStore &store, const Canvas &parent, Rect box, float s, float alpha) {
         Canvas c = parent;
         s = status_scale(box, s);
+        if (status_tab == 3) s = std::min(s, box.h / 348.f);
         if (status_tab == 1 && session.target.is_driver()) s = std::min(s, box.h / 378.f);
         c.scale = s;
         ui::sdf::flat_panel(c, box, alpha);
@@ -1863,15 +1972,21 @@ struct StandaloneWardrobePanel {
         std::string oname;
         current_gear_owner(store, oid, drv, oname);
 
-        const Rect tab0{box.x + pad, box.y + 8.f * s, (iw - 38.f * s) / 3.f, 24.f * s};
-        const Rect tab1{tab0.x + tab0.w + 4.f * s, box.y + 8.f * s, tab0.w, 24.f * s};
+        const auto tab0 = status_button(box, s, 0);
+        const auto tab1 = status_button(box, s, 1);
         const Rect close_b{box.x + box.w - pad - 24.f * s, box.y + 8.f * s, 24.f * s, 24.f * s};
-        const Rect tab2{tab1.x + tab1.w + 4*s, tab1.y, tab1.w, tab1.h};
+        const auto tab2 = status_button(box, s, 2);
+        const auto tab3 = status_button(box, s, 3);
+        ui::sdf::mini_pill(c, tab3, tr("队伍", "Party"), status_tab == 3, alpha);
         ui::sdf::mini_pill(c, tab2, drv ? tr("换收纳包", "Pouch") : tr("换晶片", "Chip"), status_tab == 2, alpha);
         ui::sdf::mini_pill(c, tab0, tr("状态概览", "Overview"), status_tab == 0, alpha);
         ui::sdf::mini_pill(c, tab1, drv ? tr("武技管理", "Arts") : tr("牵绊圆环", "Affinity"), status_tab == 1, alpha);
         ui::sdf::mini_pill(c, close_b, "×", false, alpha);
 
+        if (status_tab == 3) {
+            party_page(store, drv ? oid : 0, box, s, &c, nullptr, alpha);
+            return;
+        }
         if (status_tab == 1 && drv) {
             driver_arts(store, oid, box, s, &c, nullptr, alpha);
             return;
