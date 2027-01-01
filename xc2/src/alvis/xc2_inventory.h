@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #pragma once
 #include <cstdint>
+#include "xc2_replacement.h"
 #include "xc2_driver_arts.h"
 #include "xc2_party_formation.h"
 #include <filesystem>
@@ -17,19 +18,13 @@ void sample(Ctx *ctx, uint64_t mb, uint64_t visit, uint64_t base, bool safe, boo
             bool logos_enabled = false);
 void poll_search(ui::RawHubPoll &hp);
 
-// Immutable preview. The game thread verifies every field again before consuming one item.
-struct Replacement {
-    uint64_t epoch{};
-    uint32_t owner{}, slot{}, item{}, count{}, before{}, after{}, weapon_type{};
-    bool operator==(const Replacement &) const = default;
-};
 enum class ReplaceResult { Idle, Pending, Refused, NoBackup, Applied, Mismatch };
 void status_active(bool open, bool presets = false);
 struct RestoreProgress {
     formation::Result result{};
     size_t completed{};
 };
-RestoreProgress submit_restore(const party_presets::Restore &plan);
+RestoreProgress submit_restore(const party_presets::Restore &plan, bool allow_consumption = false);
 RestoreProgress restore_progress();
 void cancel_restore();
 uint64_t status_epoch();

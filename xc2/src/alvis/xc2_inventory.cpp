@@ -801,6 +801,28 @@ void update(const Native &native, uint64_t visit, bool safe, bool supported, boo
             return;
         }
         if (index == work.size()) { b.stop_restore(R::Applied); return; }
+        if (!work.gear.empty() && !native.equip_ready()) { b.stop_restore(R::Refused); return; }
+        if (!work.uses.empty()) {
+            const auto result=native.replace(work.uses[index]);
+            b.finish_step(result==ReplaceResult::Applied ? R::Applied :
+                          result==ReplaceResult::Mismatch ? R::Mismatch : R::Refused);
+            return;
+        }
+        if (index==work.gear_index()) {
+            const auto batch=work.loadout();
+            if (!batch.valid(alvis::Title::XC2,b.epoch) || !native.apply_loadout(batch)) {
+                b.stop_restore(R::Mismatch);
+                return;
+            }
+            std::vector<party_presets::Slot> slots;
+            codex::read_equipment(native.base,slots);
+            for (auto &[from,to] : work.gear) {
+                auto *actual=party_presets::slot_at(slots,to);
+                if (!actual || actual->item_id!=to.item_id) { b.stop_restore(R::Mismatch); return; }
+            }
+            b.finish_step(R::Applied);
+            return;
+        }
         if (index < work.edits.size()) {
             b.lineup = work.edits[index];
             b.ticket = ~uint64_t{};
@@ -3081,12 +3103,16 @@ void cancel_restore() {
     std::lock_guard lock(bridge.mu);
     if (bridge.restore) bridge.stop_restore(formation::Result::Refused);
 }
-RestoreProgress submit_restore(const party_presets::Restore &plan) {
+RestoreProgress submit_restore(const party_presets::Restore &plan, bool allow_consumption) {
     using R = formation::Result;
     std::lock_guard lock(browser_mutex);
     if (!plan.ready() || status_epoch()!=plan.epoch || formation_menu_open()) return {R::Refused};
+    if (!plan.uses.empty()) {
+        if (!allow_consumption || plan.size()!=plan.uses.size()) return {R::Refused};
+        for (const auto &use : plan.uses) if (use.epoch!=plan.epoch || !use.count) return {R::Refused};
+    }
     for (const auto &edit : plan.edits)
-        if (edit.epoch!=plan.epoch || edit.identity() || edit.form() || edit.direct() || !edit.valid())
+        if (edit.epoch!=plan.epoch || edit.identity() || edit.direct() || !edit.valid())
             return {R::Refused};
     for (const auto &a : plan.assignments)
         if (a.epoch!=plan.epoch || a.upgrade() || !a.valid()) return {R::Refused};

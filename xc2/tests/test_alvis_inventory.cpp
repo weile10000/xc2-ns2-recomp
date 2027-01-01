@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Host test of the actual panel, backed by a synthetic item box and mock native calls.
 #include "alvis/xc2_inventory.cpp"
+#include "ui/xc2_party_restore_scope.h"
 #include <cassert>
 #include <thread>
 
@@ -722,6 +723,40 @@ int main() {
             put(party_off+6,2);
             put(party_off+64,1);
         }
+        // A stale spare must not strip the current accessory. Consumption has a distinct gate.
+        tick();
+        base[kBaseOffDrivers+0x55f]=3;
+        word(12)=87u | (2u<<13) | (1u<<19);
+        assert(parse_base_progress(base,sizeof(data),live,ProgressSource::Live));
+        auto gear_target=capture(live,{},"gear").value();
+        gear_target.equipment={{1,alvis::loadout::SlotKind::Accessory,0,87,0}};
+        auto gear_batch=scoped_restore(gear_target,live,db,status_epoch(),false,{false,true});
+        assert(gear_batch.ready() && gear_batch.gear.size()==1);
+        assert(submit_restore(gear_batch).result==F::Pending);
+        word(12)=0;
+        tick();
+        assert(restore_progress().result==F::Mismatch);
+        assert(read_party(base)==live.roster);
+        word(12)=87u | (2u<<13) | (1u<<19);
+        assert(submit_restore(gear_batch).result==F::Pending);
+        tick(); tick();
+        assert(restore_progress().result==F::Applied && restore_progress().completed==1);
+        put(slot+4,0);
+        base[slot+6]=1;
+        word(1)=stack(2,3);
+        assert(parse_base_progress(base,sizeof(data),live,ProgressSource::Live));
+        auto supplies=capture(live,{},"food").value();
+        supplies.drivers[0].pouch[0]=40002;
+        db.shops.pouch_items[40002]={};
+        auto spend=consumables(supplies,live,db,status_epoch(),true,false);
+        assert(spend.uses.size()==1);
+        assert(submit_restore(spend).result==F::Refused && word(1)==stack(2,3));
+        assert(submit_restore(spend,true).result==F::Pending);
+        tick(); tick();
+        assert(restore_progress().result==F::Applied && word(1)==stack(2,2));
+        assert(submit_restore(spend,true).result==F::Pending);
+        tick();
+        assert(restore_progress().result==F::Mismatch && word(1)==stack(2,2));
         submitted=0;
         status_active(true);
         tick();

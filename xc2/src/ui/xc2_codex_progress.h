@@ -445,6 +445,7 @@ struct LiveProgressSnapshot {
     std::unordered_set<uint32_t> owned_precious;
     std::unordered_map<uint32_t, uint16_t> owned_pouch;
     std::unordered_map<uint32_t, uint16_t> owned_chips;
+    std::map<uint32_t, unsigned> spare_gear; // Only unassigned physical copies.
 
     int town_dev_level(uint32_t town) const {
         if (!valid || is_torna || town < 1u || town > 7u) return -1;
@@ -599,7 +600,7 @@ struct LiveProgressSnapshot {
                dev_levels == o.dev_levels && merc_rank == o.merc_rank &&
                shop_purchase_masks == o.shop_purchase_masks &&
                owned_precious == o.owned_precious && owned_pouch == o.owned_pouch &&
-               owned_chips == o.owned_chips &&
+               owned_chips == o.owned_chips && spare_gear == o.spare_gear &&
                merc_flag_words == o.merc_flag_words && quest_flag_words == o.quest_flag_words &&
                hitonowa_words == o.hitonowa_words && npc_meet_words == o.npc_meet_words &&
                community_level == o.community_level;
@@ -680,7 +681,9 @@ inline bool parse_base_progress(const uint8_t* base, size_t base_sz, LiveProgres
                 const uint32_t cat = (w >> 13u) & 0x3Fu;
                 const uint32_t cnt = (w >> 19u) & 0x3FFu;
                 if (!lid || !cnt) continue;
-                if (cat == 1u && lid <= 100u) {
+                if ((cat == 2 || cat == 3) && !(w & (1u << 30))) {
+                    ++out.spare_gear[(cat == 3 ? 17000 : 0) + lid];
+                } else if (cat == 1u && lid <= 100u) {
                     const uint32_t id = 10000u + lid;
                     out.owned_chips[id] = static_cast<uint16_t>((std::min)(999u, out.owned_chips[id] + cnt));
                 } else if (cat == 6u && lid <= 600u) {

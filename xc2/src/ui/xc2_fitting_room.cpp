@@ -12,7 +12,7 @@
 #include "xc2_game_actions.h"
 #include "nxrt/config.h"
 #include "nxrt/services.h"
-#include "ui/xc2_party_restore.h"
+#include "ui/xc2_party_restore_scope.h"
 
 #include <algorithm>
 #include <array>
@@ -2724,10 +2724,12 @@ struct StandaloneWardrobePanel {
 
     struct PartyLibrary {
         party_presets::Library files;
-        enum Mode { List, Actions, Preview, Overwrite, DeleteEntry, Review, Running, Report } mode{};
+        enum Mode { List, Actions, Preview, Overwrite, DeleteEntry, Options, Review, Spend, Running, Report } mode{};
         party_presets::Restore plan;
         inventory::RestoreProgress progress;
-        bool cancelled{};
+        bool cancelled{}, look_failed{};
+        party_presets::Scope scope;
+        std::optional<fitting::TeamDraft> appearance;
         std::chrono::steady_clock::time_point expires{};
         void stop() {
             if (mode==Running) inventory::cancel_restore();
@@ -2774,12 +2776,38 @@ struct StandaloneWardrobePanel {
                 mode=Report;
                 return;
             }
+            if (mode==Spend) { mode=Review; action=0; return; }
             plan={};
-            mode = mode == Actions ? List : Actions;
+            appearance.reset();
+            mode = mode==Actions ? List : mode==Review ? Options : Actions;
             scroll = action = 0;
             message.clear();
         }
     } library;
+
+    void finish_look(const CodexStore &store) {
+        auto &page=library;
+        if (!page.appearance || page.progress.result!=PartyResult::Applied) return;
+        auto &draft=*page.appearance;
+        page.look_failed=true;
+        if (page.plan.epoch!=inventory::status_epoch() || inventory::formation_menu_open() ||
+            session.team_draft.dirty() || session.capture_team(store)!=draft.applied ||
+            !session.valid_team(store,fitting::active_look(draft.desired))) return;
+        std::string error;
+        if (!actions::apply_appearance(draft.build_apply_changes(),&error)) return;
+        session.team_draft.reset_from_applied(session.capture_team(store));
+        session.sync_draft_for_target(store);
+        page.look_failed=fitting::active_look(session.team_draft.applied)!=fitting::active_look(draft.desired);
+    }
+
+    void poll_party_restore(const CodexStore &store) {
+        if (library.mode!=PartyLibrary::Running || library.sync()) return;
+        library.progress=inventory::restore_progress();
+        if (library.progress.result==PartyResult::Pending) return;
+        library.mode=PartyLibrary::Report;
+        library.scroll=0;
+        finish_look(store);
+    }
 
     void party_library(const CodexStore &store, Rect box, float s, const Canvas *c, const Event *e, float alpha) {
         using L = PartyLibrary;
@@ -2843,7 +2871,7 @@ struct StandaloneWardrobePanel {
         label(42,n(page.index)+"   "+p.name,kGold);
         if (page.mode == L::Actions) {
             const char *actions[] = {tr("只读预览","Preview"),tr("更名","Rename"),tr("复制","Duplicate"),
-                                     tr("用当前队伍覆盖","Overwrite with current party"),tr("删除","Delete"),tr("恢复编成与武技","Restore party and Arts"),tr("返回","Back")};
+                                     tr("用当前队伍覆盖","Overwrite with current party"),tr("删除","Delete"),tr("恢复选项","Restore options"),tr("返回","Back")};
             page.action = std::clamp(page.action+move,0,6);
             for (int i=0;i<7;++i) {
                 if (!button(i,actions[i],i==page.action)) continue;
@@ -2862,36 +2890,77 @@ struct StandaloneWardrobePanel {
                     page.commit(std::move(next),int(book.size()+1));
                 }
                 if (i==3 || i==4) { page.mode = i==3 ? L::Overwrite : L::DeleteEntry; page.action=0; }
-                if (i==5) {
-                    const auto epoch = inventory::status_epoch();
-                    page.plan = party_presets::plan_restore(p,live,store.index,epoch,inventory::blade_relaxed(epoch));
-                    page.progress = {};
-                    page.cancelled = false;
-                    page.scroll = 0;
-                    page.mode = L::Review;
-                    page.expires = std::chrono::steady_clock::now()+std::chrono::seconds(20);
-                }
+                if (i==5) { page.mode=L::Options; page.action=4; page.scope={}; }
                 if (i==6) page.back();
                 return;
             }
             label(foot,page.message.empty() ? tr("预览不会改变游戏配置", "Preview leaves the game unchanged") : page.message,kDim);
             return;
         }
-        if (page.mode==L::Review || page.mode==L::Running || page.mode==L::Report) {
+        if (page.mode==L::Options) {
+            auto &scope=page.scope;
+            bool *flags[]={&scope.party,&scope.gear,&scope.appearance,&scope.forms};
+            const char *titles[]={tr("编成、异刃与武技","Party, Blades and Arts"),tr("饰品与辅助核心","Accessories and Aux Cores"),
+                tr("全队外观与武器幻化","Team outfits and weapon skins"),tr("焰光及联动形态","Aegis and linked forms"),
+                tr("预检所选配置","Review selected settings"),tr("单独检查收纳包消耗","Review pouch costs separately"),
+                tr("单独检查晶片消耗","Review chip costs separately")};
+            page.action=std::clamp(page.action+move,0,6);
+            for (int i=0;i<7;++i) {
+                auto title=std::string(i<4 ? (*flags[i] ? "[+]  " : "[-]  ") : "")+titles[i];
+                if (!button(i,title,i==page.action)) continue;
+                page.action=i;
+                if (i<4) {
+                    *flags[i]=!*flags[i];
+                    if (scope.forms && i==3) scope.party=true;
+                    if (!scope.party) scope.forms=false;
+                    return;
+                }
+                const auto epoch=inventory::status_epoch();
+                page.plan=i==4 ? party_presets::scoped_restore(p,live,store.index,epoch,inventory::blade_relaxed(epoch),scope)
+                               : party_presets::consumables(p,live,store.index,epoch,i==5,i==6);
+                page.appearance.reset();
+                if (i==4 && scope.appearance && page.plan.issue==party_presets::Issue::None) {
+                    auto look=p.look;
+                    look["name"]="";
+                    fitting::TeamDraft draft;
+                    draft.reset_from_applied(session.capture_team(store));
+                    bool valid=store.mods_added && !session.team_draft.dirty() && session.valid_team(store,look);
+                    if (valid) {
+                        draft.load_preset(look,-1);
+                        for (unsigned id=1197;id<=1422;++id) {
+                            auto a=fitting::effective_weapon(draft.applied,id), b=fitting::effective_weapon(draft.desired,id);
+                            if ((a.r!=b.r || a.l!=b.l) && !party_presets::present(p,live,id,page.plan)) valid=false;
+                        }
+                    }
+                    if (!valid) page.plan.skipped.push_back({party_presets::Issue::Look});
+                    else if (draft.dirty()) page.appearance=std::move(draft);
+                }
+                page.progress={};
+                page.cancelled=page.look_failed=false;
+                page.scroll=page.action=0;
+                page.mode=L::Review;
+                page.expires=std::chrono::steady_clock::now()+std::chrono::seconds(20);
+                return;
+            }
+            label(foot,tr("A 切换或选择 · 消耗品需另行确认","A select · Consumables require separate consent"),kDim);
+            return;
+        }
+        if (page.mode==L::Review || page.mode==L::Spend || page.mode==L::Running || page.mode==L::Report) {
             using I = party_presets::Issue;
             using R = formation::Result;
             using C = formation::Change;
             auto &plan=page.plan;
-            if (page.mode==L::Running) {
-                page.progress=inventory::restore_progress();
-                if (page.progress.result!=R::Pending) {
-                    page.mode=L::Report;
-                    page.scroll=0;
-                }
-            }
-            auto problem = [&]() -> std::string {
+            auto problem = [&](I issue) -> std::string {
                 if (inventory::formation_menu_open()) return party_message(R::MenuOpen);
-                switch (plan.issue) {
+                switch (issue) {
+                case I::Data: return tr("预设记录异常，请重新保存","Invalid preset. Capture a fresh copy");
+                case I::Gear: return tr("装备槽不可用","Gear slot unavailable");
+                case I::Missing: return tr("无空闲装备","No spare copy");
+                case I::Look: return tr("外观缺失、受限或试穿未保存","Look unavailable or draft pending");
+                case I::Pouch: return tr("收纳包缺件、重复或无法清空","Pouch missing, duplicate or cannot clear");
+                case I::Chip: return tr("晶片缺失或不匹配","Missing or incompatible chip");
+                case I::Dispatch: return tr("需单独撤回派遣","Recall Merc team separately");
+                case I::Bond: return tr("请单独检查调谐","Check bond separately");
                 case I::Field: return tr("请在本篇大地图等待队伍可编辑","Wait for an editable base-game field party");
                 case I::Members: return tr("成员或出战人数不符","Different members or active party size");
                 case I::Identity: return tr("尼娅身份不同，请先单独切换","Change Nia's identity separately first");
@@ -2903,8 +2972,8 @@ struct StandaloneWardrobePanel {
                 default: return "";
                 }
             };
-            if (!plan.ready()) {
-                label(78,plan.issue==I::None ? tr("编成与武技已一致","Party and Arts already match") : problem(),kGold);
+            if (plan.issue!=I::None || (!plan.ready() && !page.appearance && plan.skipped.empty())) {
+                label(78,plan.issue==I::None ? tr("所选范围没有变化","No changes in selection") : problem(plan.issue),kGold);
                 if (plan.subject) label(105,"#"+n(plan.subject)+"  "+person(plan.subject),kWhite);
                 if (plan.block!=formation::Block::None) label(130,blade_block(plan.block),kWarn);
                 label(foot,tr("未提交变更 · A / B 返回","No changes submitted · A / B back"),kDim);
@@ -2915,19 +2984,54 @@ struct StandaloneWardrobePanel {
             const auto done=page.progress.completed;
             const bool review=page.mode==L::Review, running=page.mode==L::Running;
             const bool success=page.progress.result==R::Applied;
+            const bool partial=!plan.skipped.empty();
             const auto now=std::chrono::steady_clock::now();
-            const bool valid=review && now<=page.expires && inventory::status_epoch()==plan.epoch &&
-                !inventory::formation_menu_open() && plan.matches(live,0);
-            const auto summary=tr("编成 ","Party ")+n(unsigned(plan.edits.size()))+
-                tr(" · 武技 "," · Arts ")+n(unsigned(plan.assignments.size()));
-            label(65,review ? summary+tr(" · 不含装备和外观"," · No gear or looks") :
-                tr("已核实 ","Verified ")+n(unsigned(done))+" / "+n(unsigned(total))+"   "+summary,kCyan);
+            const bool valid=(review || page.mode==L::Spend) && (total || page.appearance) &&
+                now<=page.expires && inventory::status_epoch()==plan.epoch && !inventory::formation_menu_open() &&
+                plan.matches(live,0) && (!page.appearance || (!session.team_draft.dirty() &&
+                session.capture_team(store)==page.appearance->applied));
+            auto submit=[&](bool consent) {
+                if (!valid) return;
+                if (!total) {
+                    page.progress={R::Applied,0};
+                    finish_look(store);
+                } else page.progress=inventory::submit_restore(plan,consent);
+                page.mode=page.progress.result==R::Pending ? L::Running : L::Report;
+                page.scroll=0;
+            };
+            if (page.mode==L::Spend) {
+                page.action=std::clamp(page.action+move,0,1);
+                if (button(0,tr("取消","Cancel"),page.action==0)) { page.back(); return; }
+                const auto cost=tr("确认消耗 ","Spend ")+n(unsigned(plan.uses.size()))+
+                    (plan.uses.front().weapon_type ? tr(" 枚晶片"," chips") : tr(" 件收纳包道具"," pouch items"));
+                if (button(1,cost,page.action==1)) { submit(true); return; }
+                label(132,tr("原效果将被替换，消耗无法撤销","Replaces current effects. Spending is irreversible"),kWarn);
+                label(foot,valid ? tr("A 确认 · B 返回","A select · B back") : tr("状态变化或超时，请重新预检","Expired or changed. Recheck"),kDim);
+                return;
+            }
+            const auto summary=plan.uses.empty() ?
+                tr("编成 ","Party ")+n(unsigned(plan.edits.size()))+tr(" · 武技 "," · Arts ")+n(unsigned(plan.assignments.size()))+
+                tr(" · 装备 "," · Gear ")+n(unsigned(plan.gear.size()))+(page.appearance ? tr(" · 外观"," · Look") : "") :
+                tr("消耗数量 ","Items to spend ")+n(unsigned(plan.uses.size()));
+            label(65,review ? summary+tr(" · 跳过 "," · Skip ")+n(unsigned(plan.skipped.size())) :
+                tr("已核实步骤 ","Verified steps ")+n(unsigned(done)+unsigned(success && page.appearance && !page.look_failed))+
+                " / "+n(unsigned(total)+unsigned(bool(page.appearance))),partial ? kWarn : kCyan);
             const int rows=std::max(1,int((box.h/s-194)/20));
             if (!review && !running && !success) {
                 // A stopped transaction may already have changed both ends of a loan. Show
                 // the latest published slots separately from the count verified by the queue.
                 std::vector<std::string> actual;
                 if (live.valid && live.in_game && !live.is_torna) {
+                    for (auto &change:plan.gear) {
+                        const auto &to=change.after;
+                        auto slot=party_presets::slot_at(live.equipment,to);
+                        actual.push_back(person(to.owner_id)+" "+n(to.slot_index+1)+"  "+
+                            (slot ? n(slot->item_id) : "?")+" / "+n(to.item_id));
+                    }
+                    for (auto &use:plan.uses) {
+                        const auto left=use.weapon_type ? live.chip_owned_count(use.item) : live.pouch_owned_count(use.item);
+                        actual.push_back(person(use.owner)+tr(" 库存 "," Stock ")+"#"+n(use.item)+" × "+n(left));
+                    }
                     for (size_t i=0;i<live.roster.members.size();++i) {
                         const auto id=live.roster.members[i];
                         if (!id || id>=live.roster.gear.size()) continue;
@@ -2962,17 +3066,22 @@ struct StandaloneWardrobePanel {
                 if (e && e->confirm) page.back();
                 return;
             }
-            page.scroll=std::clamp(running ? int(done) : page.scroll+move,0,std::max(0,int(total)-rows));
-            for (int j=0;j<rows && page.scroll+j<int(total);++j) {
+            const size_t lines=plan.gear_index()+plan.gear.size()+plan.uses.size()+bool(page.appearance);
+            const size_t count=lines+plan.skipped.size();
+            page.scroll=std::clamp(running ? int(done) : page.scroll+move,0,std::max(0,int(count)-rows));
+            for (int j=0;j<rows && page.scroll+j<int(count);++j) {
                 const size_t k=page.scroll+j;
                 std::string line=n(unsigned(k+1))+". ";
+                bool verified=k<done;
                 if (k<plan.edits.size()) {
                     const auto &op=plan.edits[k];
                     if (op.change==C::Members)
                         line+=person(op.before.members[op.from])+" ↔ "+person(op.before.members[op.to]);
                     else {
                         line+=person(op.driver)+"  ";
-                        if (op.change==C::SwapBlades) line+=tr("换槽 ","Swap ")+n(op.from+1)+" ↔ "+n(op.to+1);
+                        if (op.change==C::Aegis) line+=tr("焰光切换","Aegis switch");
+                        else if (op.change==C::Linked) line+=tr("联动形态切换","Linked form switch");
+                        else if (op.change==C::SwapBlades) line+=tr("换槽 ","Swap ")+n(op.from+1)+" ↔ "+n(op.to+1);
                         else if (op.change==C::LeadBlade) line+=tr("首发 ","Lead ")+person(op.blade_target().blades[op.blade_target().slot]);
                         else {
                             line+=n(op.to+1)+"  "+person(op.before.gear[op.driver].blades[op.to])+" → "+person(op.incoming);
@@ -2980,30 +3089,55 @@ struct StandaloneWardrobePanel {
                             if (op.change==C::EngageLead) line+=" *";
                         }
                     }
-                } else {
+                } else if (k<plan.gear_index()) {
                     const auto &a=plan.assignments[k-plan.edits.size()];
                     const auto it=store.index.driver_arts.find(a.art);
                     line+=person(a.owner)+tr("  武器 ","  Weapon ")+n(a.weapon_type)+" · "+n(a.target+1)+" → "+
                           (it==store.index.driver_arts.end() ? "#"+n(a.art) : it->second.get(en));
+                } else if (k>=lines) {
+                    auto &skip=plan.skipped[k-lines];
+                    line=tr("跳过 ","Skip ")+(skip.owner ? person(skip.owner)+" " : "")+
+                        (skip.item ? "#"+n(skip.item)+" " : "")+problem(skip.why);
+                } else if (!plan.uses.empty()) {
+                    auto &a=plan.uses[k];
+                    const auto &shops=store.index.shops;
+                    auto item="#"+n(a.item);
+                    if (a.weapon_type && shops.chips.contains(a.item)) item=shops.chips.at(a.item).name.get(en);
+                    if (!a.weapon_type && shops.pouch_items.contains(a.item)) item=shops.pouch_items.at(a.item).name.get(en);
+                    line+=person(a.owner)+(a.weapon_type ? "  " : " ["+n(a.slot+1)+"] ")+item+
+                          " × 1  ("+n(a.count)+" → "+n(a.count-1)+")";
+                } else if (k<plan.gear_index()+plan.gear.size()) {
+                    const auto &[from,to]=plan.gear[k-plan.gear_index()];
+                    line+=person(to.owner_id)+"  "+n(to.slot_index+1)+"  #"+n(from.item_id)+" → #"+n(to.item_id);
+                    verified=done>plan.gear_index();
+                } else {
+                    auto diff=page.appearance->summary();
+                    line+=tr("服装 ","Outfits ")+n(unsigned(diff.outfit_changes))+tr(" · 武器幻化 "," · Weapon skins ")+n(unsigned(diff.weapon_changes))+
+                        (diff.switch_changes ? tr(" · 开关"," · Toggles") : "");
+                    verified=success && !page.look_failed;
                 }
-                label(90.f+20*j,line,k<done ? kMint : kWhite);
+                label(90.f+20*j,line,k>=lines ? kWarn : verified ? kMint : kWhite);
             }
             Rect accept{box.x+12*s,box.y+box.h-54*s,box.w-24*s,23*s};
             if (review) {
                 label(foot-54,plan.changes_free_bond() ?
-                    tr("自由异刃将按原生规则调谐 · 失败不回滚","Free Blade bonds may change · No rollback") :
-                    tr("逐步执行，失败即停，已完成项保留","Stops on failure. Completed steps remain"),kWarn);
-                if (c) ui::sdf::mini_pill(*c,accept,valid ? tr("X / N 确认恢复","X / N Confirm restore") :
-                    tr("状态变化或已超时，请重新预检","Changed or expired. Recheck"),valid,alpha);
+                    tr("自由异刃按原生规则调谐 · 失败不回滚","Free Blade bonds may change · No rollback") :
+                    tr("失败即停，已执行的操作不会回滚","Stops on failure. No rollback"),kWarn);
+                const auto caption=!total && !page.appearance ? tr("没有可执行项 · B 返回","Nothing applicable · B back") :
+                    !valid ? tr("状态变化或已超时，请重新预检","Changed or expired. Recheck") :
+                    !plan.uses.empty() ? (partial ? tr("X / N 部分消耗确认","X / N Review partial costs") : tr("X / N 核对消耗","X / N Review costs")) :
+                    partial ? tr("X / N 仅恢复可执行项","X / N Restore available only") : tr("X / N 确认恢复","X / N Confirm restore");
+                if (c) ui::sdf::mini_pill(*c,accept,caption,valid,alpha);
                 if (valid && e && (e->action_x || hit_click(*e,accept))) {
-                    page.progress=inventory::submit_restore(plan);
-                    page.mode=page.progress.result==R::Pending ? L::Running : L::Report;
-                    page.scroll=0;
+                    if (!plan.uses.empty()) { page.mode=L::Spend; page.action=0; }
+                    else submit(false);
                 }
                 label(foot,tr("上下查看 · 20 秒内确认 · B 取消","Scroll · Confirm within 20 s · B cancel"),kDim);
             } else {
-                label(foot-50,success ? tr("队伍、异刃、首发和武技已核实","Party, Blades, leads and Arts verified") :
-                    party_message(page.progress.result),success ? kMint : kWarn);
+                label(foot-50,page.look_failed ? tr("外观未核实，请检查当前设置","Look unverified. Check settings") :
+                    success ? (partial ? tr("可执行项已完成，跳过项见列表","Available changes verified. See skipped rows") :
+                    tr("所选变更已核实","Selected changes verified")) :
+                    party_message(page.progress.result),success && !page.look_failed ? kMint : kWarn);
                 label(foot,running ? tr("B 停止后续步骤，已提交任务继续","B stops remaining steps. Submitted tasks continue") :
                     tr("上下查看 · A / B 返回","Scroll · A / B back"),kDim);
                 if (!running && e && e->confirm) page.back();
@@ -4660,6 +4794,7 @@ struct StandaloneWardrobePanel {
         if (gopen) xc2::inventory::tick_gear_drawer();
 
         store.poll_and_refresh(false);
+        if (presets_open_now) poll_party_restore(store);
         const bool data_changed = (seen_data_rev != store.data_rev);
         const bool state_changed = (seen_state_rev != store.state_rev);
         if (data_changed || state_changed) {

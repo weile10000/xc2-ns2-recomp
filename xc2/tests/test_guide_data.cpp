@@ -2,7 +2,7 @@
 // Synthetic host tests, no game archive required.
 #include "../src/ui/xc2_codex_progress.h"
 #include "../src/ui/xc2_party_comparison.h"
-#include "../src/ui/xc2_party_restore.h"
+#include "../src/ui/xc2_party_restore_scope.h"
 #include <chrono>
 #include "../src/saves/xc2_travel_sequence.h"
 #include "../src/ui/xc2_fitting.h"
@@ -2022,6 +2022,81 @@ static void test_party_restore() {
     auto plan=[&](const Preset &p){ return plan_restore(p,live,db,7,true); };
     assert(!plan(original).ready() && plan(original).issue==Issue::None);
     auto p=original;
+    {
+        using K=alvis::loadout::SlotKind;
+        auto snapshot=live;
+        snapshot.equipment={{1,K::Accessory,0,31,1},{2,K::Accessory,0,32,2},
+                            {3,K::Accessory,0,33,3},{1001,K::AuxCore,0,17001,4}};
+        auto preset=original;
+        preset.equipment={{1,K::Accessory,0,32,2},{2,K::Accessory,0,31,1},
+                          {1001,K::AuxCore,0,17002,7}};
+        auto run=[&] { return scoped_restore(preset,snapshot,db,7,true,{}); };
+        const auto owner=preset.drivers.front().id;
+        preset.drivers.front().id=1001;
+        assert(run().issue==Issue::Data && consumables(preset,snapshot,db,7,true,false).issue==Issue::Data);
+        preset.drivers.front().id=owner;
+        auto gear=run();
+        assert(gear.gear.size()==2 && gear.skipped.size()==1 && gear.matches(snapshot,0));
+        assert(gear.loadout().unequip_steps.size()==2 && gear.loadout().equip_steps.size()==2);
+        snapshot.spare_gear[17002]=1;
+        gear=run();
+        assert(gear.gear.size()==3 && gear.skipped.empty());
+        snapshot.spare_gear.clear();
+        assert(!gear.matches(snapshot,0));
+        // A missing replacement keeps its existing copy, which also blocks the dependent slot.
+        preset.equipment[1].item_id=33;
+        gear=run();
+        assert(gear.gear.empty() && gear.skipped.size()==3);
+        snapshot.spare_gear[33]=1;
+        gear=run();
+        assert(gear.gear.size()==2 && gear.matches(snapshot,0));
+        snapshot.equipment[1].serial++;
+        assert(!gear.matches(snapshot,0));
+        preset.equipment.push_back(preset.equipment.front());
+        assert(run().gear.size()==1);
+        preset=original;
+        preset.aegis=1;
+        preset.drivers[0].lead=3;
+        auto forms=scoped_restore(preset,snapshot,db,7,true,{true,false,false,true});
+        assert(forms.ready() && forms.edits.front().change==Change::Aegis && forms.target.gear[1].slot==3);
+        assert(!run().skipped.empty());
+        preset=original;
+        preset.drivers[0].sets={{1,{4,2,3}}};
+        preset.drivers[1].blades[1]=1201;
+        preset.drivers[3].lead=2;
+        std::swap(preset.members[1],preset.members[2]);
+        auto partial=run();
+        assert(partial.ready() && partial.skipped.size()>=2 && partial.target.members==preset.members);
+        assert(partial.target.gear[4].slot==2 && partial.target.gear[2]==snapshot.roster.gear[2]);
+        preset=original;
+        snapshot.driver_status[1].pouch[0].unlocked=true;
+        snapshot.driver_status[2].pouch[0].unlocked=true;
+        snapshot.owned_pouch[40001]=1;
+        preset.drivers[0].pouch[0]=preset.drivers[1].pouch[0]=40001;
+        db.shops.pouch_items[40001]={};
+        auto food=consumables(preset,snapshot,db,7,true,false);
+        assert(food.uses.size()==1 && food.skipped.size()==1 && food.matches(snapshot,0));
+        snapshot.owned_pouch[40001]=2;
+        assert(!food.matches(snapshot,0));
+        food=consumables(preset,snapshot,db,7,true,false);
+        assert(food.uses.size()==2 && food.uses[1].count==1);
+        snapshot.driver_status[1].pouch[0].item_id=40001;
+        snapshot.owned_pouch[40001]=1;
+        assert(food.matches(snapshot,1));
+        snapshot.blade_status[1001].wpn_id=41;
+        snapshot.blade_status[1001].weapon_type=1;
+        preset.blades[0].weapon=42;
+        db.weapon_stats[41]={}; db.weapon_stats[42]={};
+        db.chip_weapons[10001][0]=42;
+        db.shops.chips[10001]={};
+        snapshot.owned_chips[10001]=1;
+        auto chip=consumables(preset,snapshot,db,7,false,true);
+        assert(chip.uses.size()==1 && chip.uses.front().item==10001 && chip.matches(snapshot,0));
+        snapshot.owned_chips[10002]=1;
+        db.chip_weapons[10002][0]=42;
+        db.shops.chips[10002]={};
+        assert(!consumables(preset,snapshot,db,7,false,true).ready());
+    }
     unsigned permutations=0;
     do {
         p.leader_id=p.members[0];

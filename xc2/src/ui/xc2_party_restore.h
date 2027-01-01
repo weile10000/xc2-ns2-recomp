@@ -1,9 +1,26 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #pragma once
 #include "xc2_party_presets.h"
+#include "../alvis/xc2_replacement.h"
 
 namespace xc2::party_presets {
-enum class Issue { None, Field, Members, Identity, Form, Blade, Slots, Arts, Leader };
+enum class Issue { None, Field, Members, Identity, Form, Blade, Slots, Arts, Leader,
+                   Gear, Missing, Pouch, Chip, Look, Dispatch, Bond, Data };
+struct Skipped {
+    Issue why{};
+    unsigned owner{}, item{};
+};
+struct GearChange {
+    Slot before, after;
+};
+inline const Slot *slot_at(const std::vector<Slot> &slots, const Slot &key) {
+    const Slot *out = nullptr;
+    for (const auto &s : slots) if (slot_key(s)==slot_key(key)) {
+        if (out) return nullptr;
+        out=&s;
+    }
+    return out;
+}
 using WeaponKey = std::pair<uint32_t,uint32_t>;
 struct Restore {
     uint64_t epoch{};
@@ -15,7 +32,20 @@ struct Restore {
     formation::Roster target;
     std::vector<Blade> identities;
     std::map<WeaponKey,arts::Slots> expected_arts;
-    size_t size() const { return edits.size()+assignments.size(); }
+    std::vector<Skipped> skipped;
+    std::vector<GearChange> gear;
+    std::vector<inventory::Replacement> uses;
+    std::map<uint32_t,unsigned> required;
+    size_t gear_index() const { return edits.size()+assignments.size(); }
+    size_t size() const { return gear_index()+!gear.empty()+uses.size(); }
+    alvis::loadout::ApplyPlan loadout() const {
+        alvis::loadout::ApplyPlan batch{alvis::Title::XC2,epoch,{}, {},0};
+        for (auto &[from,to] : gear) {
+            if (from.item_id) batch.unequip_steps.push_back({from.owner_id,from.kind,from.slot_index,0,0});
+            if (to.item_id) batch.equip_steps.push_back({to.owner_id,to.kind,to.slot_index,to.item_id,to.serial});
+        }
+        return batch;
+    }
     bool ready() const { return epoch && issue == Issue::None && size(); }
     bool changes_free_bond() const {
         using namespace formation;
@@ -35,6 +65,37 @@ struct Restore {
         const auto &expected = completed < edits.size() ? edits[completed].before : target;
         if (live.roster != expected) return false;
         for (const auto &b : identities) if (!identifiable(live,b)) return false;
+        for (const auto &[from,to] : gear) {
+            const auto *slot=slot_at(live.equipment,from);
+            if (!slot || (completed<=gear_index() ? *slot!=from : slot->item_id!=to.item_id)) return false;
+        }
+        if (completed<=gear_index()) for (auto [id,count] : required) {
+            auto it=live.spare_gear.find(id);
+            if (it==live.spare_gear.end() || it->second<count) return false;
+        }
+        for (size_t i=0;i<uses.size();++i) {
+            const auto &a=uses[i];
+            const auto wanted=i<completed ? a.after : a.before;
+            if (a.weapon_type) {
+                auto it=live.blade_status.find(uint16_t(a.owner));
+                if (it==live.blade_status.end() || it->second.wpn_id!=wanted ||
+                    it->second.weapon_type!=a.weapon_type) return false;
+            } else {
+                auto it=live.driver_status.find(uint16_t(a.owner));
+                if (it==live.driver_status.end() || a.slot>=3 || !it->second.pouch[a.slot].unlocked ||
+                    it->second.pouch[a.slot].item_id!=wanted) return false;
+            }
+        }
+        if (!uses.empty()) {
+            std::map<uint32_t,unsigned> counts;
+            for (size_t i=0;i<uses.size();++i) {
+                const auto &a=uses[i];
+                auto &left=counts.try_emplace(a.item,a.count).first->second;
+                if (i<completed && left) --left;
+            }
+            for (auto [id,count] : counts)
+                if (unsigned(id>=40001 ? live.pouch_owned_count(id) : live.chip_owned_count(id))!=count) return false;
+        }
         for (const auto &a : assignments) {
             auto d = live.driver_status.find(uint16_t(a.owner));
             if (d == live.driver_status.end() || !a.valid() || d->second.art_levels[a.art] != a.rank) return false;
