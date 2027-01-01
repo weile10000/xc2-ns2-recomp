@@ -4,7 +4,7 @@
 // 8-slot Team Presets, natural-only wardrobe_unlocks, unified apply via GameActions)
 // shared by World Codex Quick Fitting drawer and the peer Standalone Fitting Room module ("wardrobe", order 30).
 #include "ui/xc2_fitting_room.h"
-#include "ui/xc2_blade_roster.h"
+#include "ui/xc2_party_synergy.h"
 #include "alvis/xc2_inventory.h"
 #include "ui/xc2_guide.h"
 #include "ui/xc2_hub_language.h"
@@ -1005,7 +1005,7 @@ struct StandaloneWardrobePanel {
     bool gear_drawer_was_open = false;
 
     // [Status] drawer state (Drawer::FittingStatus)
-    int status_tab = 0;               // 0=Overview, 1=Driver Arts / Blade Affinity, 2=Replacement, 3=Party, 4=Blades
+    int status_tab = 0;               // 0=Overview, 1=Driver Arts / Blade Affinity, 2=Replacement, 3=Party, 4=Blades, 5=Synergy
     bool status_incomplete_only = true;
     int status_scroll = 0;
     int status_affinity_sel = 0;
@@ -1686,7 +1686,7 @@ struct StandaloneWardrobePanel {
 
     // Share geometry between hit testing and painting, including compact viewports.
     static Rect status_button(Rect box, float s, int tab) {
-        const float w = (box.w - 68.f*s) / 5.f;
+        const float w = (box.w - 72.f*s) / 6.f;
         return {box.x + 12*s + tab*(w + 4*s), box.y + 8*s, w, 24*s};
     }
 
@@ -2314,9 +2314,101 @@ struct StandaloneWardrobePanel {
                    tr("   X 切筛选/操作 · 确认执行 · Y 换人", "   X focus · OK select · Y Driver"));
     }
 
+    void draw_synergy(const CodexStore &store, const Canvas &c, Rect box, float s, float alpha) {
+        const auto &live = store.live_prog;
+        const auto &db = store.index;
+        const bool en = ui::hub_english();
+        const float x = box.x + 12*s, top = box.y + 40*s, width = box.w - 32*s;
+        const auto report = synergy::analyze(db, live);
+        if (report.slots.empty()) {
+            ui::sdf::label(c, x, top, 12, kDim, tr("暂无本篇出战配置", "No base-game party data"), width);
+            return;
+        }
+        std::vector<std::pair<std::string, uint32_t>> lines;
+        auto add = [&](std::string title, uint32_t color = kWhite) {
+            lines.emplace_back(std::move(title), color);
+        };
+        auto name = [&](uint16_t id) { return lookup_person_name(store, id, id < 1001, en); };
+        auto element = [&](uint8_t id) { return std::string(element_name(id, en)); };
+        const auto stages = std::count_if(report.equipped.begin(), report.equipped.end(),
+                                         [](const auto &v) { return !v.empty(); });
+        const auto count = std::count(report.elements.begin(), report.elements.end(), true);
+        add(tr("出战协同   ", "Active party   ") + std::to_string(stages) + tr("/4 连击   ", "/4 stages   ") +
+            std::to_string(count) + tr("/8 属性", "/8 elements"), kGold);
+        if (report.incomplete) add(tr("部分异刃数据不全，仅列已知配置", "Partial Blade data • known loadouts only"), kWarn);
+        if (report.unknown_arts) add(tr("部分武技槽未读全，覆盖可能偏低", "Incomplete Arts • coverage may be higher"), kWarn);
+        for (size_t i = 0; i < 3; ++i) {
+            const auto id = live.roster.members[i];
+            auto it = live.driver_status.find(id);
+            if (!id || it == live.driver_status.end()) continue;
+            const auto *job = blades::driver_class(db, live, it->second);
+            add(name(id) + "   ·   " + (job ? job->get(en) : "—"));
+        }
+        std::string roles;
+        for (uint8_t i = 1; i <= 3; ++i)
+            roles += std::string(role_name(i, en)) + " " + std::to_string(report.roles[i]) + "    ";
+        add(roles, kCyan);
+        add(tr("御刃者连击  ·  已装备武技", "Driver Combo  ·  Equipped Arts"), kGold);
+        const char *labels[] = {tr("破防","Break"), tr("倒地","Topple"), tr("浮空","Launch"), tr("猛击","Smash")};
+        for (size_t i = 0; i < 4; ++i) {
+            const bool found = !report.equipped[i].empty();
+            std::string title = labels[i];
+            if (!found) title += report.unknown_arts || report.incomplete ?
+                tr("  ·  未确认", "  ·  Unknown") : tr("  ·  缺失", "  ·  Missing");
+            add(title, found ? kMint : kWarn);
+            const auto &sources = found ? report.equipped[i] : report.alternatives[i];
+            if (!sources.empty() && !found) add(tr("  可换入的已学武技", "  Learned alternatives"), kCyan);
+            auto source_line = [&](const synergy::Source &src) {
+                auto art = db.driver_arts.find(src.art);
+                add("  " + name(src.driver) + " / " + name(src.blade) + "  ·  " +
+                    (art == db.driver_arts.end() ? "#" + std::to_string(src.art) : art->second.get(en)));
+            };
+            for (const auto &src : sources) source_line(src);
+            if (!report.reserves[i].empty()) {
+                add(tr("  闲置候选  ·  换入时需核实", "  Idle options  ·  Check swap eligibility"), kCyan);
+                for (const auto &src : report.reserves[i]) source_line(src);
+            }
+        }
+        add(tr("融合连击  ·  从破防连续覆盖 ", "Fusion  ·  From Break ") +
+            std::to_string(report.chain_depth) + "/4", kGold);
+        if (report.chain_depth && !report.routes.empty())
+            add(tr("可尝试将下列属性路线与御刃者连击重叠", "Try overlapping a route with the Driver Combo"), kMint);
+        else
+            add(tr("尚未确认破防起手和完整属性路线同时具备", "Break + full elemental path unconfirmed"), kDim);
+        add(tr("属性来源  ·  异刃与武器", "Elements  ·  Blades & weapons"), kGold);
+        for (auto slot : report.slots) {
+            const auto weapon = db.wpn_type_names.find(slot.weapon);
+            add(element(slot.element) + "   " + name(slot.driver) + " / " + name(slot.blade) + "  ·  " +
+                (weapon == db.wpn_type_names.end() ? "—" : weapon->second.get(en)), element_color(slot.element));
+        }
+        add(tr("异刃连击  ·  属性满足 ", "Blade Combo  ·  Element coverage ") +
+            std::to_string(report.routes.size()) + "/" + std::to_string(db.blade_routes.size()), kGold);
+        if (db.blade_routes.empty()) add(tr("路线数据不可用", "Route data unavailable"), kWarn);
+        add(tr("仅看属性，不计充能、换刃时机和敌人抗性", "Ignores charge, switch timing and resistance"), kDim);
+        for (auto path : report.routes)
+            add(element(path[0]) + "  →  " + element(path[1]) + "  →  " + element(path[2]), element_color(path[2]));
+        if (count < 8) add(tr("未覆盖属性  ·  单独补入可新增的路线", "Missing elements  ·  Extra paths per element"), kGold);
+        for (uint8_t i = 1; i <= 8; ++i)
+            if (!report.elements[i]) add(element(i) + "   +" + std::to_string(report.extra_routes[i]), kCyan);
+
+        const int n = int(lines.size()), vis = std::max(1, int((box.h / s - 64) / 19));
+        status_scroll = std::clamp(status_scroll, 0, std::max(0, n - vis));
+        for (int i = 0; i < vis && status_scroll + i < n; ++i) {
+            const auto &[text, color] = lines[status_scroll + i];
+            ui::sdf::label(c, x, top + i*19*s, 12, color, text, width);
+        }
+        if (n > vis) {
+            ui::sdf::ScrollbarStyle style{};
+            style.min_thumb_h = 18*s;
+            ui::sdf::scrollbar(c, {x + width + 4*s, top, 3*s, vis*19*s}, vis, n, status_scroll, alpha, style);
+        }
+        ui::sdf::label(c, x, box.y + box.h - 20*s, 11, kDim,
+            tr("滚轮 / 上下滚动   ·   仅分析出战配置", "Wheel / Up / Down   ·   Active party only"), width);
+    }
+
     static float status_scale(Rect box, float scale) {
         // Keep room for tabs, pouch slots, at least one item and the full comparison footer.
-        return std::min({scale, box.h / 286.f, box.w / 290.f});
+        return std::min({scale, box.h / 286.f, box.w / 350.f});
     }
 
     bool handle_status_input(const CodexStore &store, const Event &e, Rect box, float s) {
@@ -2372,6 +2464,7 @@ struct StandaloneWardrobePanel {
         const auto tab2 = status_button(box, s, 2);
         const auto tab3 = status_button(box, s, 3);
         const auto tab4 = status_button(box, s, 4);
+        if (hit_click(e, status_button(box, s, 5))) { reset_picker(); status_tab = 5; status_scroll = 0; return true; }
         if (hit_click(e, tab4)) { reset_picker(); status_tab = 4; return true; }
         if (hit_click(e, tab3)) { reset_picker(); status_tab = 3; return true; }
         if (hit_click(e, tab2)) { reset_picker(); status_tab = 2; return true; }
@@ -2385,11 +2478,16 @@ struct StandaloneWardrobePanel {
                 return true;
             }
             reset_picker();
-            status_tab = (status_tab + (e.right ? 1 : 4)) % 5;
+            status_tab = (status_tab + (e.right ? 1 : 5)) % 6;
             status_scroll = 0;
             return true;
         }
 
+        if (status_tab == 5) {
+            const int wheel = (e.mouse_wheel_y < 0.f) - (e.mouse_wheel_y > 0.f);
+            status_scroll = std::max(0, status_scroll + 3 * wheel + int(e.down) - int(e.up));
+            return true;
+        }
         if (status_tab == 4) {
             blade_roster_page(store, oid, drv, box, s, nullptr, &e, 1.f);
             return true;
@@ -2524,6 +2622,7 @@ struct StandaloneWardrobePanel {
         const auto tab2 = status_button(box, s, 2);
         const auto tab3 = status_button(box, s, 3);
         const auto tab4 = status_button(box, s, 4);
+        ui::sdf::mini_pill(c, status_button(box, s, 5), tr("协同", "Team"), status_tab == 5, alpha);
         ui::sdf::mini_pill(c, tab4, tr("异刃", "Blades"), status_tab == 4, alpha);
         ui::sdf::mini_pill(c, tab3, tr("队伍", "Party"), status_tab == 3, alpha);
         ui::sdf::mini_pill(c, tab2, drv ? tr("收纳包", "Pouch") : tr("晶片", "Chip"), status_tab == 2, alpha);
@@ -2531,6 +2630,10 @@ struct StandaloneWardrobePanel {
         ui::sdf::mini_pill(c, tab1, drv ? tr("武技", "Arts") : tr("牵绊", "Bonds"), status_tab == 1, alpha);
         ui::sdf::mini_pill(c, close_b, "×", false, alpha);
 
+        if (status_tab == 5) {
+            draw_synergy(store, c, box, s, alpha);
+            return;
+        }
         if (status_tab == 4) {
             blade_roster_page(store, oid, drv, box, s, &c, nullptr, alpha);
             return;

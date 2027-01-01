@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Synthetic host tests, no game archive required.
 #include "../src/ui/xc2_codex_progress.h"
-#include "../src/ui/xc2_blade_roster.h"
+#include "../src/ui/xc2_party_synergy.h"
 #include "../src/saves/xc2_travel_sequence.h"
 #include "../src/ui/xc2_fitting.h"
 #include "../src/ui/xc2_world_codex.h"
@@ -571,6 +571,66 @@ static void test_world() {
     assert(!weapon_matches_owner(perceval_sig, theory_owner));
     assert(weapon_matches_owner(katana_chip, perceval_owner));
     assert(weapon_matches_owner(katana_chip, theory_owner));
+}
+
+static void test_party_synergy() {
+    world::Index db;
+    db.weapon_roles[1] = 2;
+    db.hana_roles[10] = 1;
+    db.hana_elements[11] = 6;
+    db.arts_by_weapon[{1,1}] = {1,2,3,4};
+    db.art_details[1].combo_mask = 1;
+    db.art_details[2].combo_mask = 2;
+    db.art_details[3].combo_mask = 0;
+    db.art_details[4].combo_mask = 8;
+    db.blade_routes = {{1,1,7}, {6,6,6}, {2,2,1}, {2,3,1}};
+    xc2::codex::LiveProgressSnapshot live;
+    live.valid = live.in_game = true;
+    live.roster.members = {1,4,0,2};
+    auto &rex = live.driver_status[1];
+    rex.blades[0] = 1001;
+    rex.arts[1] = {1,2,3};
+    rex.art_levels[4] = 1;
+    live.roster.gear[1].blades = {1001,0,0,1002,1003};
+    live.driver_status[4].blades[0] = 1005;
+    live.driver_status[2].blades[0] = 1004;
+    auto add = [&](uint16_t id, uint16_t driver, uint8_t element) {
+        auto &b = live.blade_status[id];
+        b.owner_driver = driver;
+        b.state = 1;
+        b.weapon_type = 1;
+        b.element = element;
+    };
+    add(1001,1,1);
+    add(1002,1,7);
+    add(1003,1,8);
+    add(1004,2,2);
+    add(1005,4,3);
+    live.blade_status[1005].hana_role = 10;
+    live.blade_status[1005].hana_element = 11;
+    add(1197,0,5);
+    live.blade_status[1197].bonded_driver = 1;
+    live.blade_status[1197].weapon_type = 2;
+    db.arts_by_weapon[{1,2}] = {5};
+    db.art_details[5].combo_mask = 4;
+    rex.arts[2] = {5,0,0};
+    const auto r = synergy::analyze(db, live);
+    assert(r.chain_depth == 2 && r.reserves[2].size() == 1 && r.reserves[2][0].blade == 1197);
+    assert(!r.elements[5] && r.equipped[2].empty());
+    assert(!r.incomplete && r.unknown_arts && r.slots.size() == 3);
+    assert(r.roles[1] == 1 && r.roles[2] == 1 && r.elements[6] && r.elements[7]);
+    assert(!r.elements[2] && !r.elements[3] && !r.elements[8]);
+    assert(r.routes.size() == 2 && r.extra_routes[2] == 1 && !r.extra_routes[3]);
+    assert(r.equipped[0].size() == 1 && r.equipped[1].size() == 1);
+    assert(r.equipped[3].empty() && r.alternatives[3].size() == 1);
+    rex.arts[1][0] = 4;
+    live.blade_status[1002].duplicate = true;
+    const auto changed = synergy::analyze(db, live);
+    assert(changed.chain_depth == 0);
+    assert(changed.incomplete && changed.routes.size() == 1 && changed.equipped[0].empty());
+    assert(changed.equipped[3].size() == 1 && changed.alternatives[3].empty());
+    live.is_torna = true;
+    assert(synergy::analyze(db, live).slots.empty());
 }
 
 static void test_blade_roster() {
@@ -1863,6 +1923,7 @@ int main() {
     test_spawn_conditions();
     test_travel_evidence();
     test_world();
+    test_party_synergy();
     test_blade_roster();
     test_formation();
     test_party_forms();

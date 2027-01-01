@@ -771,6 +771,7 @@ struct PouchPreferences {
 };
 
 struct DriverArt {
+    uint8_t combo_mask{}; // One bit per Driver Combo stage, even on multi-hit Arts.
     struct Rank {
         uint32_t power{}, recast{}, cost{};
         Text effect;
@@ -812,6 +813,7 @@ struct Index {
     ShowcaseIndex showcase;
     std::unordered_map<uint32_t, Text> driver_arts;
     std::unordered_map<uint32_t, DriverArt> art_details;
+    std::vector<std::array<uint8_t, 3>> blade_routes;
     std::map<std::pair<uint32_t, uint32_t>, std::vector<uint32_t>> arts_by_weapon;
     std::unordered_map<uint32_t, BladeCombatInfo> blade_combat;
     std::unordered_map<uint32_t, PouchPreferences> driver_preferences;
@@ -2907,6 +2909,25 @@ inline Index load_index() {
             return enhance_text(msg.text(cap - msg.first, "name"),
                                 bdat_read_float(enhance, row, "Param1"), bdat_read_float(enhance, row, "Param2"));
         };
+        // Walk base-game routes backwards. Unlinked stage 2/3 entries are not paths.
+        Table combo;
+        if (combo.load(common, "BTL_ElementalCombo")) {
+            for (uint32_t i = 0; i < combo.count; ++i) {
+                std::array<uint8_t, 3> path{};
+                uint32_t id = combo.first + i;
+                for (unsigned stage = 3; stage && id && id >= combo.first && id - combo.first < combo.count; --stage) {
+                    const auto row = id - combo.first;
+                    const auto element = combo.number(row, "Atr");
+                    if (!combo.number(row, "Route") || combo.number(row, "ComboStage") != stage ||
+                        !element || element > 8) break;
+                    path[stage - 1] = uint8_t(element);
+                    id = combo.number(row, "PreCombo");
+                }
+                auto &routes = index.blade_routes;
+                if (path[0] && !id && std::find(routes.begin(), routes.end(), path) == routes.end())
+                    routes.push_back(path);
+            }
+        }
         if (t_dr_arts.load(common, "BTL_Arts_Dr")) {
             Table art_cn, art_en;
             art_cn.load(ms_cn, "btl_arts_dr_cap");
@@ -2922,6 +2943,10 @@ inline Index load_index() {
                 if (id > 770 || !driver || driver > 16 || !wt) continue;
                 index.arts_by_weapon[{driver, wt}].push_back(id);
                 auto &art = index.art_details[id];
+                for (unsigned hit = 1; hit <= 16; ++hit) {
+                    const auto stage = t_dr_arts.number(i, ("ReAct" + std::to_string(hit)).c_str());
+                    if (stage >= 1 && stage <= 4) art.combo_mask |= uint8_t(1u << (stage - 1));
+                }
                 art.caption = pair_msg(art_cn, art_en, t_dr_arts.number(i, "Caption"));
                 for (unsigned n = 1; n <= 5; ++n) {
                     auto field = [&](std::string key) { return t_dr_arts.number(i, (key + std::to_string(n)).c_str()); };
