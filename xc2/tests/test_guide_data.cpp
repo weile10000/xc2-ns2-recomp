@@ -2,6 +2,7 @@
 // Synthetic host tests, no game archive required.
 #include "../src/ui/xc2_codex_progress.h"
 #include "../src/ui/xc2_party_synergy.h"
+#include "../src/ui/xc2_field_skills.h"
 #include "../src/saves/xc2_travel_sequence.h"
 #include "../src/ui/xc2_fitting.h"
 #include "../src/ui/xc2_world_codex.h"
@@ -571,6 +572,50 @@ static void test_world() {
     assert(!weapon_matches_owner(perceval_sig, theory_owner));
     assert(weapon_matches_owner(katana_chip, perceval_owner));
     assert(weapon_matches_owner(katana_chip, theory_owner));
+}
+
+static void test_field_skills() {
+    world::Index db;
+    db.field_checks.push_back({1, {{{7,4},{8,3}}}});
+    db.field_checks.push_back({2, {{{7,4},{0,0}}}});
+    db.field_checks.push_back({3, {{{33,5},{0,0}}}});
+    db.field_individual = {{7,4},{33,4}};
+    xc2::codex::LiveProgressSnapshot live;
+    live.valid = live.in_game = true;
+    live.roster.members = {1,0,0,4};
+    live.joined_drivers = {1,4};
+    live.driver_status[1].blades[0] = 1001;
+    live.roster.gear[1].blades[3] = 1002;
+    live.driver_status[4].blades[0] = 1005;
+    auto add = [&](uint16_t id, uint16_t skill, uint8_t level) -> auto& {
+        auto &b = live.blade_status[id];
+        b.state = 1;
+        b.bonded_driver = 1;
+        b.field_skills[0] = {skill,level};
+        return b;
+    };
+    add(1001,7,2).field_skills[1] = {7,9}; // first occurrence only
+    add(1005,7,2).state = 2; // direct slot, not supplemental
+    add(1002,8,1);
+    add(1111,8,1).bonded_driver = 0;
+    add(1050,33,1);
+    add(1012,7,9);
+    add(1030,7,5).restricted = true;
+    add(1031,7,5).state = 2;
+    add(1032,7,5).owner_driver = 3;
+    add(1033,7,5).duplicate = true;
+    add(1034,7,5).bonded_driver = 0;
+    const auto r = field::analyze(db, live);
+    assert(r.uncertain && r.blades[0] == 2 && r.blades[1] == 1 && r.blades[2] == 2);
+    assert(r.passed == 2 && !r.meets(db.field_checks[0]));
+    const auto &skill = r.skills.at(7);
+    assert(skill.sources.size() == 7 && skill.total == 4 && skill.best == 2 && skill.next_single == 4);
+    assert(r.skills.at(33).total == 5 && r.skills.at(33).best == 1);
+    assert(r.skills.at(8).next == 3 && r.skills.at(8).total == 2);
+    live.blade_status[1111].field_skills[0].level = 2;
+    assert(field::analyze(db, live).passed == 3);
+    live.is_torna = true;
+    assert(field::analyze(db, live).skills.empty());
 }
 
 static void test_party_synergy() {
@@ -1923,6 +1968,7 @@ int main() {
     test_spawn_conditions();
     test_travel_evidence();
     test_world();
+    test_field_skills();
     test_party_synergy();
     test_blade_roster();
     test_formation();

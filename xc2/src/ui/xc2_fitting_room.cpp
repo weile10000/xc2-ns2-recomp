@@ -5,6 +5,7 @@
 // shared by World Codex Quick Fitting drawer and the peer Standalone Fitting Room module ("wardrobe", order 30).
 #include "ui/xc2_fitting_room.h"
 #include "ui/xc2_party_synergy.h"
+#include "ui/xc2_field_skills.h"
 #include "alvis/xc2_inventory.h"
 #include "ui/xc2_guide.h"
 #include "ui/xc2_hub_language.h"
@@ -1005,7 +1006,7 @@ struct StandaloneWardrobePanel {
     bool gear_drawer_was_open = false;
 
     // [Status] drawer state (Drawer::FittingStatus)
-    int status_tab = 0;               // 0=Overview, 1=Driver Arts / Blade Affinity, 2=Replacement, 3=Party, 4=Blades, 5=Synergy
+    int status_tab = 0;               // 0=Overview, 1=Driver Arts / Blade Affinity, 2=Replacement, 3=Party, 4=Blades, 5=Synergy, 6=Field skills
     bool status_incomplete_only = true;
     int status_scroll = 0;
     int status_affinity_sel = 0;
@@ -1686,7 +1687,7 @@ struct StandaloneWardrobePanel {
 
     // Share geometry between hit testing and painting, including compact viewports.
     static Rect status_button(Rect box, float s, int tab) {
-        const float w = (box.w - 72.f*s) / 6.f;
+        const float w = (box.w - 76.f*s) / 7.f;
         return {box.x + 12*s + tab*(w + 4*s), box.y + 8*s, w, 24*s};
     }
 
@@ -2406,9 +2407,139 @@ struct StandaloneWardrobePanel {
             tr("滚轮 / 上下滚动   ·   仅分析出战配置", "Wheel / Up / Down   ·   Active party only"), width);
     }
 
+    struct FieldPage {
+        int mode{}, cursor{}, scroll{}, detail_scroll{};
+        unsigned selected{};
+    } field_page;
+
+    void field_skills(const CodexStore &store, Rect box, float s, const Canvas *canvas, const Event *event, float alpha) {
+        auto &p = field_page;
+        const auto &db = store.index;
+        const auto &live = store.live_prog;
+        const auto report = field::analyze(db, live);
+        const bool en = ui::hub_english();
+        const float x = box.x + 12*s, w = box.w - 24*s;
+        auto label = [&](float y, const std::string &text, uint32_t color) {
+            if (canvas) ui::sdf::label(*canvas, x, box.y + y*s, 12, color, text, w - 6*s);
+        };
+        if (report.skills.empty() || db.field_checks.empty()) {
+            label(44, tr("需要本篇队伍与场景技能数据", "Base-game party and field data required"), kDim);
+            return;
+        }
+        auto skill_name = [&](unsigned id) {
+            const auto it = db.field_names.find(id);
+            return it == db.field_names.end() || it->second.get(en).empty() ?
+                "#" + std::to_string(id) : it->second.get(en);
+        };
+        auto button = [&](int i, int n, const std::string &title, bool active) {
+            const float step = (w+4*s)/n;
+            const Rect rect{x+step*i, box.y+40*s, step-4*s, 22*s};
+            if (canvas) ui::sdf::mini_pill(*canvas, rect, title, active, alpha);
+            return event && hit_click(*event, rect);
+        };
+        const int move = event ? int(event->down)-int(event->up) +
+            3*((event->mouse_wheel_y < 0.f)-(event->mouse_wheel_y > 0.f)) : 0;
+        const int vis = std::max(1, int((box.h/s-112)/19));
+        auto bar = [&](int n, int offset) {
+            if (canvas && n > vis) ui::sdf::scrollbar(*canvas,
+                {x+w-3*s, box.y+86*s, 3*s, vis*19*s}, vis, n, offset, alpha, {});
+        };
+        auto footer = [&](const std::string &hint) { label(box.h/s-20, hint, kDim); };
+        const auto selected = report.skills.find(p.selected);
+        if (selected == report.skills.end()) {
+            p.selected = 0;
+            const char *modes[] = {tr("持有", "Owned"), tr("持有缺口", "Owned gaps"), tr("全表", "All checks")};
+            for (int i = 0; i < 3; ++i) {
+                if (button(i, 3, modes[i], i == p.mode)) { p = {}; p.mode = i; return; }
+            }
+            if (event && event->action_x) { p.mode = (p.mode+1)%3; p.cursor = p.scroll = 0; return; }
+            label(66, std::to_string(report.positive) + tr(" 种有效  ·  全表累计达标 ", " active  ·  Table checks ") +
+                std::to_string(report.passed) + "/" + std::to_string(db.field_checks.size()) +
+                (report.uncertain ? tr("  部分待核", "  Partial") : tr("  估算", "  Est.")), kGold);
+            std::vector<unsigned> ids;
+            for (const auto &[id, skill] : report.skills)
+                if (p.mode == 2 || (!skill.sources.empty() && (!p.mode || skill.gap()))) ids.push_back(id);
+            const int n = int(ids.size());
+            if (!n) { label(90, tr("没有匹配的技能", "No matching skills"), kDim); return; }
+            p.cursor = std::clamp(p.cursor + move, 0, n-1);
+            p.scroll = std::clamp(p.scroll, std::max(0, p.cursor-vis+1), std::min(p.cursor, std::max(0,n-vis)));
+            for (int i = 0; i < vis && i+p.scroll < n; ++i) {
+                const auto id = ids[i+p.scroll];
+                const auto &skill = report.skills.at(id);
+                const float y = 86.f+i*19;
+                const bool focused = i+p.scroll == p.cursor;
+                if (event && ((focused && event->confirm) || hit_click(*event, {x, box.y+y*s, w, 19*s}))) {
+                    p.cursor = i+p.scroll;
+                    p.selected = id;
+                    p.detail_scroll = 0;
+                    return;
+                }
+                if (!canvas) continue;
+                ui::sdf::label(*canvas, x, box.y+y*s, 12, focused ? kGold : kWhite,
+                    (focused ? "> " : "  ") + skill_name(id) + " #" + std::to_string(id), w*.53f);
+                std::string value = tr("累计 ", "Sum ") + std::to_string(skill.total);
+                if (skill.next) value += " → " + std::to_string(skill.next);
+                else if (skill.next_single) value = tr("单体 ", "Solo ") + std::to_string(skill.best) +
+                    " → " + std::to_string(skill.next_single);
+                ui::sdf::label(*canvas, x+w*.55f, box.y+y*s, 12, skill.gap() ? kWarn : kMint, value, w*.42f);
+            }
+            bar(n, p.scroll);
+            footer(tr("确认看来源 · X 筛选 · 表行数不代表可开启机关数", "OK sources · X filter · Rows, not map objects"));
+            return;
+        }
+        const auto &skill = selected->second;
+        if (button(0, 3, tr("‹ 返回", "‹ Back"), false)) { p.selected = 0; return; }
+        if (canvas) ui::sdf::label(*canvas, x+w*.35f, box.y+44*s, 13, kGold,
+            skill_name(p.selected) + " #" + std::to_string(p.selected), w*.65f);
+        label(66, tr("累计 ", "Sum ") + std::to_string(skill.total) + tr("   单体最高 ", "   Best individual ") +
+            std::to_string(skill.best), kCyan);
+        std::vector<std::pair<std::string,uint32_t>> lines;
+        auto add = [&](std::string text, uint32_t color = kWhite) { lines.emplace_back(std::move(text), color); };
+        auto gap = [&](unsigned target, unsigned have, const char *kind) {
+            if (target) add(std::string(kind) + " Lv." + std::to_string(target) +
+                tr("   还差 ", "   Short by ") + std::to_string(target-have), kWarn);
+        };
+        gap(skill.next, skill.total, tr("下一累计门槛", "Next sum"));
+        gap(skill.next_single, skill.best, tr("下一单体门槛", "Next individual"));
+        if (!skill.singles.empty()) add(tr("单体取一名异刃，指定对象需另核对", "Single Blade only. Check named targets separately."), kDim);
+        if (skill.sources.empty()) add(tr("未找到持有来源", "No owned source"), kDim);
+        const char *groups[] = {tr("出战","Active"), tr("待命","Reserve"), tr("补入","Other"),
+            tr("状态不可用","Unavailable"), tr("受限","Restricted"), tr("御刃者离队","Absent Driver"),
+            tr("无有效归属","No bond"), tr("重复记录","Duplicate")};
+        for (const auto &src : skill.sources) {
+            const bool counted = src.origin <= field::Origin::Other;
+            std::string who = lookup_person_name(store, src.blade, false, en);
+            if (src.driver) who += " / " + lookup_person_name(store, src.driver, true, en);
+            add(std::string(groups[size_t(src.origin)]) + (counted ? " +" : " Lv.") +
+                std::to_string(src.level) + "   " + who, counted && src.level ? kMint : kDim);
+            if (src.individual != src.level) add(tr("  特殊累计加成，不计入单体等级", "  Special sum bonus only"), kDim);
+        }
+        for (auto level : skill.singles)
+            add(tr("单体条件 Lv.", "Individual Lv.") + std::to_string(level), level <= skill.best ? kMint : kWarn);
+        if (!skill.thresholds.empty()) add(tr("累计条件  ·  同行须全部达标", "Sum checks  ·  All terms required"), kGold);
+        for (const auto &check : db.field_checks) {
+            if (check.needs[0].skill != p.selected && check.needs[1].skill != p.selected) continue;
+            std::string text = "#" + std::to_string(check.id) + "   ";
+            for (auto need : check.needs) {
+                if (!need.skill) continue;
+                text += skill_name(need.skill) + " " + std::to_string(report.skills.at(need.skill).total) +
+                    "/" + std::to_string(need.level) + "   ";
+            }
+            add(text, report.meets(check) ? kMint : kWarn);
+        }
+        const int n = int(lines.size());
+        p.detail_scroll = std::clamp(p.detail_scroll + move, 0, std::max(0, n-vis));
+        for (int i = 0; i < vis && i+p.detail_scroll < n; ++i) {
+            const auto &[text, color] = lines[i+p.detail_scroll];
+            label(86.f+i*19, text, color);
+        }
+        bar(n, p.detail_scroll);
+        footer(tr("上下滚动 · B 返回 · 仅比较等级，不含剧情及可达性", "Scroll · B back · Levels only, ignores story/access"));
+    }
+
     static float status_scale(Rect box, float scale) {
         // Keep room for tabs, pouch slots, at least one item and the full comparison footer.
-        return std::min({scale, box.h / 286.f, box.w / 350.f});
+        return std::min({scale, box.h / 286.f, box.w / 390.f});
     }
 
     bool handle_status_input(const CodexStore &store, const Event &e, Rect box, float s) {
@@ -2418,12 +2549,14 @@ struct StandaloneWardrobePanel {
         const bool in_box = e.mouse_in_safe && ui::sdf::rect_contains(e.mouse_x, e.mouse_y, box);
         const bool drawer_mouse = (e.mouse_click || e.mouse_wheel_y != 0) && in_box;
         const bool drawer_key = e.cancel || e.up || e.down || e.left || e.right || e.confirm ||
+                                (status_tab == 6 && e.action_x) ||
                                 (status_tab == 4 && (e.action_x || e.action_y)) ||
                                 ((status_tab == 2 || status_tab == 3) && e.action_x) ||
                                 (status_tab == 1 && session.target.is_driver() && (e.action_x || e.action_y));
         if (!drawer_mouse && !drawer_key) return false;
 
         if (e.cancel) {
+            if (status_tab == 6 && field_page.selected) { field_page.selected = 0; return true; }
             if (status_tab == 4 && blade_page.edit.plan) { blade_page.edit = {}; return true; }
             const auto &f = blade_page.filter;
             if (status_tab == 4 && (f.scope || f.role || f.element || f.weapon)) {
@@ -2464,6 +2597,7 @@ struct StandaloneWardrobePanel {
         const auto tab2 = status_button(box, s, 2);
         const auto tab3 = status_button(box, s, 3);
         const auto tab4 = status_button(box, s, 4);
+        if (hit_click(e, status_button(box, s, 6))) { reset_picker(); status_tab = 6; return true; }
         if (hit_click(e, status_button(box, s, 5))) { reset_picker(); status_tab = 5; status_scroll = 0; return true; }
         if (hit_click(e, tab4)) { reset_picker(); status_tab = 4; return true; }
         if (hit_click(e, tab3)) { reset_picker(); status_tab = 3; return true; }
@@ -2478,11 +2612,15 @@ struct StandaloneWardrobePanel {
                 return true;
             }
             reset_picker();
-            status_tab = (status_tab + (e.right ? 1 : 5)) % 6;
+            status_tab = (status_tab + (e.right ? 1 : 6)) % 7;
             status_scroll = 0;
             return true;
         }
 
+        if (status_tab == 6) {
+            field_skills(store, box, s, nullptr, &e, 1.f);
+            return true;
+        }
         if (status_tab == 5) {
             const int wheel = (e.mouse_wheel_y < 0.f) - (e.mouse_wheel_y > 0.f);
             status_scroll = std::max(0, status_scroll + 3 * wheel + int(e.down) - int(e.up));
@@ -2622,6 +2760,7 @@ struct StandaloneWardrobePanel {
         const auto tab2 = status_button(box, s, 2);
         const auto tab3 = status_button(box, s, 3);
         const auto tab4 = status_button(box, s, 4);
+        ui::sdf::mini_pill(c, status_button(box, s, 6), tr("场技", "Field"), status_tab == 6, alpha);
         ui::sdf::mini_pill(c, status_button(box, s, 5), tr("协同", "Team"), status_tab == 5, alpha);
         ui::sdf::mini_pill(c, tab4, tr("异刃", "Blades"), status_tab == 4, alpha);
         ui::sdf::mini_pill(c, tab3, tr("队伍", "Party"), status_tab == 3, alpha);
@@ -2630,6 +2769,10 @@ struct StandaloneWardrobePanel {
         ui::sdf::mini_pill(c, tab1, drv ? tr("武技", "Arts") : tr("牵绊", "Bonds"), status_tab == 1, alpha);
         ui::sdf::mini_pill(c, close_b, "×", false, alpha);
 
+        if (status_tab == 6) {
+            field_skills(store, box, s, &c, nullptr, alpha);
+            return;
+        }
         if (status_tab == 5) {
             draw_synergy(store, c, box, s, alpha);
             return;

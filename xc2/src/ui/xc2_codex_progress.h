@@ -301,6 +301,12 @@ struct DriverLiveStatus {
 };
 
 struct BladeLiveStatus {
+    struct FieldSkill {
+        uint16_t id{};
+        uint8_t level{};
+        bool operator==(const FieldSkill&) const = default;
+    };
+    std::array<FieldSkill, 3> field_skills{};
     uint16_t state{}, bonded_driver{}, hana_role{}, hana_element{};
     uint8_t element{};
     bool mercenary{}, restricted{}, duplicate{};
@@ -710,6 +716,11 @@ inline bool parse_base_progress(const uint8_t* base, size_t base_sz, LiveProgres
                 bs.mercenary = std::find(mercs.begin(), mercs.end(), bid) != mercs.end();
                 bs.restricted = base[off+0x8a0] != 0;
                 bs.element = base[off+0x823];
+                for (size_t k = 0; k < bs.field_skills.size(); ++k) {
+                    const auto *skill = base + off + 0xae + k * 6;
+                    std::memcpy(&bs.field_skills[k].id, skill, 2);
+                    bs.field_skills[k].level = skill[3];
+                }
                 std::memcpy(&bs.bonded_driver, base+off+2, 2);
                 if (bid >= 1005 && bid <= 1007) {
                     std::memcpy(&bs.hana_role, base+off+0x68c, 2);

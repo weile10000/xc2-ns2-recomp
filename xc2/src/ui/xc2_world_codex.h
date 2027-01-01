@@ -797,7 +797,17 @@ struct WeaponStatInfo {
     uint16_t crit_rate = 0;
     uint16_t guard_rate = 0;
 };
+struct FieldRequirement {
+    uint32_t skill{}, level{};
+};
+struct FieldCheck {
+    uint32_t id{};
+    std::array<FieldRequirement, 2> needs{};
+};
 struct Index {
+    std::map<uint32_t, Text> field_names;
+    std::vector<FieldCheck> field_checks;
+    std::vector<FieldRequirement> field_individual;
     std::map<uint32_t, Material> materials;
     ShopCatalog shops;
     QuestCatalog quests;
@@ -1742,6 +1752,18 @@ inline Index load_index() {
         if (out.en.empty()) out.en = out.cn;
         return out;
     };
+    for (uint32_t i = 0; i < fs_list.count; ++i)
+        index.field_names.emplace(fs_list.first + i, msg_pair(fsk_cn, fsk_en, fs_list.number(i, "Name")));
+    for (uint32_t i = 0; i < fs_setting.count; ++i) {
+        FieldCheck check{fs_setting.first + i};
+        check.needs[0] = {fs_setting.number(i, "FieldSkillID1"), fs_setting.number(i, "FieldSkillLevel1")};
+        check.needs[1] = {fs_setting.number(i, "FieldSkillID2"), fs_setting.number(i, "FieldSkillLevel2")};
+        if (check.needs[0].skill || check.needs[1].skill) index.field_checks.push_back(check);
+    }
+    for (uint32_t i = 0; i < cond_fs.count; ++i) {
+        const auto skill = cond_fs.number(i, "FieldSkillID"), level = cond_fs.number(i, "Level");
+        if (skill && level) index.field_individual.push_back({skill, level});
+    }
     auto label = [&](uint32_t msg) { return msg_pair(areas_cn, areas_en, msg); };
     auto lookup_quest = [&](uint32_t qid, bool torna) -> Text {
         if (!qid) return {};
