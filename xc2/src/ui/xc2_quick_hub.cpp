@@ -122,6 +122,7 @@ struct HubState {
     std::vector<HubModuleDesc> modules;
     int active_tab = 0;
     std::string pending_module_id;
+    std::string last_shell_tab_id = "save_slots";
     bool open_notified = false;
     logic::ToastQueue toasts;
     std::vector<logic::ToastItem> draw_toasts;
@@ -317,19 +318,6 @@ void draw_quick_hub(const nxrt::gfx::CanvasBuildCtx& c) {
         c.emit_sdf(scrim);
     }
 
-    // Main chamfered panel.
-    {
-        nxrt::gfx::SdfDrawParams panel{};
-        panel.x = L.panel.x; panel.y = L.panel.y; panel.w = L.panel.w; panel.h = L.panel.h;
-        panel.bevel_px = 20.f * sc; panel.border_px = 2.0f * sc; panel.glow_softness_px = 14.f * sc;
-        panel.focus_t = 0.38f + 0.12f * std::sin(s.anim_time.load(std::memory_order_relaxed) * 1.4f);
-        panel.alpha = open_t;
-        panel.fill_rgba0 = 0x0A172AF2u; panel.fill_rgba1 = 0x040B16F8u;
-        panel.border_rgba = 0x6BE7F8FFu; panel.glow_rgba = 0x2AB8E05Cu;
-        panel.mode = nxrt::gfx::SdfMode::ChamferBox;
-        c.emit_sdf(panel);
-    }
-
     struct TabHeader {
         const char* title;
         const char* subtitle;
@@ -337,6 +325,7 @@ void draw_quick_hub(const nxrt::gfx::CanvasBuildCtx& c) {
     };
     std::vector<TabHeader> tabs;
     int active = 0;
+    bool active_full_bleed = false;
     std::function<void(const nxrt::gfx::CanvasBuildCtx&, const nxrt::gfx::RectF&, float)> active_draw;
     {
         std::lock_guard<std::mutex> lk(s.mu);
@@ -348,7 +337,31 @@ void draw_quick_hub(const nxrt::gfx::CanvasBuildCtx& c) {
                             english && m.subtitle_en ? m.subtitle_en : (m.subtitle ? m.subtitle : ""),
                             english && m.footer_en ? m.footer_en : m.footer_hint});
         }
-        if (!s.modules.empty()) active_draw = s.modules[static_cast<size_t>(active)].on_draw;
+        if (!s.modules.empty()) {
+            const auto& cur = s.modules[static_cast<size_t>(active)];
+            active_full_bleed = cur.full_bleed;
+            active_draw = cur.on_draw;
+        }
+    }
+
+    if (active_full_bleed) {
+        if (active_draw) {
+            active_draw(c, c.safe_rect, open_t);
+        }
+        return;
+    }
+
+    // Main chamfered panel.
+    {
+        nxrt::gfx::SdfDrawParams panel{};
+        panel.x = L.panel.x; panel.y = L.panel.y; panel.w = L.panel.w; panel.h = L.panel.h;
+        panel.bevel_px = 20.f * sc; panel.border_px = 2.0f * sc; panel.glow_softness_px = 14.f * sc;
+        panel.focus_t = 0.38f + 0.12f * std::sin(s.anim_time.load(std::memory_order_relaxed) * 1.4f);
+        panel.alpha = open_t;
+        panel.fill_rgba0 = 0x0A172AF2u; panel.fill_rgba1 = 0x040B16F8u;
+        panel.border_rgba = 0x6BE7F8FFu; panel.glow_rgba = 0x2AB8E05Cu;
+        panel.mode = nxrt::gfx::SdfMode::ChamferBox;
+        c.emit_sdf(panel);
     }
 
     const uint32_t a_byte = static_cast<uint32_t>(std::clamp(open_t * 255.f, 0.f, 255.f));
@@ -484,6 +497,26 @@ bool switch_hub_module(const char* id) {
     for (const auto& m : s.modules) {
         if (m.id && std::string(m.id) == id) {
             s.pending_module_id = id;
+            return true;
+        }
+    }
+    return false;
+}
+
+bool return_to_hub_shell() {
+    auto& s = st();
+    std::lock_guard<std::mutex> lk(s.mu);
+    if (!s.last_shell_tab_id.empty()) {
+        for (const auto& m : s.modules) {
+            if (!m.full_bleed && m.id && s.last_shell_tab_id == m.id) {
+                s.pending_module_id = m.id;
+                return true;
+            }
+        }
+    }
+    for (const auto& m : s.modules) {
+        if (!m.full_bleed && m.id) {
+            s.pending_module_id = m.id;
             return true;
         }
     }
@@ -815,7 +848,9 @@ void tick_quick_hub(float dt_sec) {
             s.open_notified = true;
             if (!s.modules.empty()) {
                 s.active_tab = std::clamp(s.active_tab, 0, static_cast<int>(s.modules.size()) - 1);
-                lifecycle_cb = s.modules[static_cast<size_t>(s.active_tab)].on_open;
+                const auto& cur = s.modules[static_cast<size_t>(s.active_tab)];
+                if (!cur.full_bleed && cur.id) s.last_shell_tab_id = cur.id;
+                lifecycle_cb = cur.on_open;
             }
         } else if (!open && s.open_notified) {
             s.open_notified = false;
@@ -857,9 +892,13 @@ void tick_quick_hub(float dt_sec) {
                 if (s.modules.empty()) return;
                 const int clamped = logic::wrap_index(new_idx, static_cast<int>(s.modules.size()));
                 if (clamped == s.active_tab) return;
-                close_cb = s.modules[static_cast<size_t>(s.active_tab)].on_close;
+                const auto& prev_mod = s.modules[static_cast<size_t>(s.active_tab)];
+                if (!prev_mod.full_bleed && prev_mod.id) s.last_shell_tab_id = prev_mod.id;
+                close_cb = prev_mod.on_close;
                 s.active_tab = clamped;
-                open_cb = s.modules[static_cast<size_t>(s.active_tab)].on_open;
+                const auto& next_mod = s.modules[static_cast<size_t>(s.active_tab)];
+                if (!next_mod.full_bleed && next_mod.id) s.last_shell_tab_id = next_mod.id;
+                open_cb = next_mod.on_open;
             }
             if (close_cb) close_cb();
             if (open_cb) open_cb();
@@ -890,10 +929,15 @@ void tick_quick_hub(float dt_sec) {
                 logic::map_mouse_in_safe_rect(hover_nx, hover_ny, static_cast<float>(vp_w),
                                               static_cast<float>(vp_h), safe_rect, &mx, &my);
             if (in_safe || !hover_down || !hover_pan_down || has_analog) {
+                bool active_full_bleed = false;
                 std::function<bool(const HubInputEvent&, const nxrt::gfx::RectF&, float)> input_cb;
                 {
                     std::lock_guard<std::mutex> lk(s.mu);
-                    if (!s.modules.empty()) input_cb = s.modules[static_cast<size_t>(s.active_tab)].on_input;
+                    if (!s.modules.empty()) {
+                        const auto& cur = s.modules[static_cast<size_t>(s.active_tab)];
+                        active_full_bleed = cur.full_bleed;
+                        input_cb = cur.on_input;
+                    }
                 }
                 if (input_cb) {
                     HubInputEvent ev{};
@@ -911,7 +955,7 @@ void tick_quick_hub(float dt_sec) {
                     ev.zoom_out = zoom_out;
                     ev.dt_sec = dt;
                     ev.now_sec = now_t;
-                    input_cb(ev, to_gfx_rect(L.body), sc);
+                    input_cb(ev, to_gfx_rect(active_full_bleed ? safe_rect : L.body), sc);
                 }
             }
         }
@@ -921,6 +965,7 @@ void tick_quick_hub(float dt_sec) {
 
             int ntabs = 0, cur_tab = 0;
             bool is_codex_tab = false;
+            bool active_full_bleed = false;
             std::function<bool(const HubInputEvent&, const nxrt::gfx::RectF&, float)> input_cb;
             {
                 std::lock_guard<std::mutex> lk(s.mu);
@@ -929,6 +974,7 @@ void tick_quick_hub(float dt_sec) {
                 if (ntabs > 0) {
                     const auto& mod = s.modules[static_cast<size_t>(cur_tab)];
                     input_cb = mod.on_input;
+                    active_full_bleed = mod.full_bleed;
                     is_codex_tab = (mod.id && (std::string(mod.id) == "world_codex" || std::string(mod.id) == "wardrobe"));
                 }
             }
@@ -950,7 +996,7 @@ void tick_quick_hub(float dt_sec) {
             const bool in_safe = qa.mouse_valid &&
                                  logic::map_mouse_in_safe_rect(qa.mouse_nx, qa.mouse_ny, static_cast<float>(vp_w),
                                                                static_cast<float>(vp_h), safe_rect, &mx, &my);
-            if (qa.mouse_click) {
+            if (qa.mouse_click && !active_full_bleed) {
                 if (!in_safe) continue;
                 if (logic::point_in_rect(mx, my, logic::expand_button(L.tab_bar, sc))) {
                     const bool next_exp = !s.hub_expanded.load(std::memory_order_relaxed);
@@ -1014,7 +1060,7 @@ void tick_quick_hub(float dt_sec) {
             ev.dt_sec = dt;
             ev.now_sec = now_t;
 
-            const bool consumed_cancel = input_cb ? input_cb(ev, to_gfx_rect(L.body), sc) : false;
+            const bool consumed_cancel = input_cb ? input_cb(ev, to_gfx_rect(active_full_bleed ? safe_rect : L.body), sc) : false;
             if (ev.cancel && !consumed_cancel) {
                 set_hub_open(false);
             }

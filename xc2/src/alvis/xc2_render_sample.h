@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Opt-in offscreen render fixture. No guest execution, save reads, input or live commands.
 #pragma once
+#include "alvis/xc2_alvis_shell.h"
 #include "nxrt/overlay_canvas.h"
 #include "nxrt/play.h"
 #include "studio/xc2_model_studio.h"
@@ -363,7 +364,95 @@ inline bool render(nxrt::gfx::Renderer &renderer, Sample &sample) {
     return true;
 }
 } // namespace sample
+inline int render_shell_sample(nxrt::gfx::Device& device, nxrt::gfx::Renderer& renderer) {
+    const char* root = std::getenv("NXRT_FS_ROMFS");
+    if (!root || !*root) return 2;
+    nxrt::play::StartOptions opts{};
+    opts.device = &device;
+    opts.renderer = &renderer;
+    if (!nxrt::play::start(opts)) return 3;
+    nav::mesh_init(root);
+
+    // Deterministic read-only sample snapshot exercising real native portraits and P5-2B layout.
+    codex::LiveProgressSnapshot snap{};
+    snap.valid = true;
+    snap.in_game = true;
+    snap.chapter = 8;
+    snap.ng_plus = false;
+    snap.unlocked_slots = 3;
+    snap.roster.members = {1, 2, 4, 6, 3, 0, 0, 0, 0, 0};
+    snap.roster.gear[1].blades = {1001, 1008, 1024, 0, 0};
+    snap.roster.gear[2].blades = {1004, 1014, 0, 0, 0};
+    snap.roster.gear[4].blades = {1005, 1006, 1007, 0, 0};
+    snap.roster.gear[6].blades = {1009, 1014, 0, 0, 0};
+    snap.roster.gear[3].blades = {1010, 1025, 0, 0, 0};
+    snap.driver_status[1].level = 84;
+    snap.driver_status[2].level = 83;
+    snap.driver_status[4].level = 82;
+    snap.driver_status[6].level = 84;
+    snap.driver_status[3].level = 83;
+    const auto vm = shell::build_party_view_model(snap);
+
+    shell::ShellController ctrl{};
+    bool english = false;
+    const auto token = nxrt::gfx::register_canvas(
+        nxrt::gfx::CanvasLayerId::ModalHub, {}, [&](const nxrt::gfx::CanvasBuildCtx& c) {
+            draw_shell_frame(c, c.safe_rect, 1.0f, ctrl, vm, english);
+        });
+
+    auto capture_one = [&](const char* file) -> bool {
+        for (int f = 0; f < 4; ++f) {
+            nxrt::gfx::FrameInfo frame{};
+            if (!renderer.begin_frame(&frame)) return false;
+            std::vector<uint8_t> pixels;
+            uint32_t w = 0, h = 0;
+            const bool want = (f == 3);
+            if (want) renderer.capture_next_frame(&pixels, &w, &h);
+            renderer.end_frame();
+            if (want) {
+                if (w != 1920 || h != 1080 || pixels.size() != size_t(w) * h * 4 ||
+                    !nxrt::gfx::save_png_rgba(file, pixels.data(), w, h))
+                    return false;
+                NXLOG_I("alvis", "p52b %s %ux%u", file, w, h);
+            }
+        }
+        return true;
+    };
+
+    bool ok = token != 0;
+    if (ok) {
+        english = false;
+        ctrl.select_section(shell::Section::Party);
+        ctrl.set_focus_zone(shell::FocusZone::Content);
+        ok = capture_one("p52b-party-zh.png");
+    }
+    if (ok) {
+        english = true;
+        ctrl.select_section(shell::Section::Party);
+        ctrl.set_focus_zone(shell::FocusZone::LeftRail);
+        ok = capture_one("p52b-party-en.png");
+    }
+    if (ok) {
+        english = false;
+        ctrl.select_section(shell::Section::Character);
+        ctrl.set_focus_zone(shell::FocusZone::Content);
+        ok = capture_one("p52b-character-zh.png");
+    }
+
+    renderer.wait_idle();
+    nxrt::gfx::unregister_canvas(token);
+    shutdown_shell();
+    ui::reset_atlas_cache();
+    nav::mesh_shutdown();
+    nxrt::play::stop();
+    nxrt::play::release_overlay();
+    return ok ? 0 : 4;
+}
+
 inline int render_sample(nxrt::gfx::Device &device, nxrt::gfx::Renderer &renderer) {
+    if (const char* mode = std::getenv("XC2_ALVIS_RENDER_SAMPLE"); mode && std::string(mode) == "p52b") {
+        return render_shell_sample(device, renderer);
+    }
     const char *root = std::getenv("NXRT_FS_ROMFS");
     if (!root || !*root)
         return 2;

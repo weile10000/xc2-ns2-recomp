@@ -142,8 +142,8 @@ int main() {
         const auto en = language_button(bar, true, sc);
         // Expand button sits cleanly to the left of "[G / R3]" + "中文 / EN"
         EXPECT_TRUE(exp.x + exp.w <= zh.x - 68.f * sc);
-        // 3, 4, and 5 top-level Hub tabs must all stay strictly left of Expand + "[G / R3]" + "中文 / EN"
-        for (int ntabs : {3, 4, 5}) {
+        // 3, 4, 5, and 6 top-level Hub tabs must all stay strictly left of Expand + "[G / R3]" + "中文 / EN"
+        for (int ntabs : {3, 4, 5, 6}) {
             const auto tab = compute_tab_rect(bar, ntabs - 1, ntabs, sc);
             EXPECT_TRUE(tab.x + tab.w <= exp.x - 4.f * sc);
         }

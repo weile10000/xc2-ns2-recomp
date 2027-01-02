@@ -60,6 +60,7 @@ struct HubModuleDesc {
     const char* subtitle_en = nullptr;
     const char* footer_en = nullptr;
     int order = 100;                 // ascending tab sort order
+    bool full_bleed = false;         // when true, draws across full 16:9 safe_rect with no outer F2 chrome
 
     std::function<void()> on_open;
     std::function<void()> on_close;
@@ -125,6 +126,10 @@ void register_hub_module(HubModuleDesc desc);
 
 // Requests switching the active Quick Hub tab to the module with matching `id` (applied on next tick).
 bool switch_hub_module(const char* id);
+
+// Returns from a full-bleed module (such as Alvis) back to the last non-full-bleed F2 Hub tab
+// (defaulting to "save_slots").
+bool return_to_hub_shell();
 
 // Enqueues a transient XC2-styled toast notification on the Toast canvas (no-op when ui_conduit is off).
 void push_toast(std::string title, std::string subtitle, uint32_t accent_rgba = 0x62E2F5FFu,
