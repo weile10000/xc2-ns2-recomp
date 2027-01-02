@@ -2,6 +2,7 @@
 // Full-bleed Alvis P5 workspace module registration, lifecycle, and shared frame renderer.
 #pragma once
 
+#include "alvis/xc2_alvis_party_logic.h"
 #include "alvis/xc2_alvis_shell_logic.h"
 #include "nxrt/overlay_canvas.h"
 
@@ -16,6 +17,9 @@ void shutdown_shell();
 
 // Pure read-only frame renderer shared by the live Quick Hub module and opt-in offscreen verification.
 void draw_shell_frame(const nxrt::gfx::CanvasBuildCtx& ctx, const nxrt::gfx::RectF& safe_rect, float alpha,
-                      const shell::ShellController& ctrl, const shell::PartyViewModel& party_vm, bool english);
+                      const shell::ShellController& ctrl, const shell::PartyViewModel& party_vm, bool english,
+                      const party_ui::PartySwapController* swap = nullptr,
+                      const party_ui::PartyLiveGate* gate = nullptr,
+                      const party_ui::PartyImpactSummary* impact = nullptr, double now_sec = 0.0);
 
 }  // namespace xc2::alvis

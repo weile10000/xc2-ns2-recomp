@@ -382,7 +382,7 @@ inline int render_shell_sample(nxrt::gfx::Device& device, nxrt::gfx::Renderer& r
     snap.unlocked_slots = 3;
     snap.roster.members = {1, 2, 4, 6, 3, 0, 0, 0, 0, 0};
     snap.roster.gear[1].blades = {1001, 1008, 1024, 0, 0};
-    snap.roster.gear[2].blades = {1004, 1014, 0, 0, 0};
+    snap.roster.gear[2].blades = {1004, 1029, 0, 0, 0};
     snap.roster.gear[4].blades = {1005, 1006, 1007, 0, 0};
     snap.roster.gear[6].blades = {1009, 1014, 0, 0, 0};
     snap.roster.gear[3].blades = {1010, 1025, 0, 0, 0};
@@ -449,9 +449,115 @@ inline int render_shell_sample(nxrt::gfx::Device& device, nxrt::gfx::Renderer& r
     return ok ? 0 : 4;
 }
 
+inline int render_party_p53a_sample(nxrt::gfx::Device& device, nxrt::gfx::Renderer& renderer) {
+    const char* root = std::getenv("NXRT_FS_ROMFS");
+    if (!root || !*root) return 2;
+    nxrt::play::StartOptions opts{};
+    opts.device = &device;
+    opts.renderer = &renderer;
+    if (!nxrt::play::start(opts)) return 3;
+    nav::mesh_init(root);
+
+    codex::LiveProgressSnapshot snap{};
+    snap.valid = true;
+    snap.in_game = true;
+    snap.chapter = 8;
+    snap.unlocked_slots = 3;
+    snap.roster.scenario = 8000;
+    snap.roster.leader_kind = 3;
+    snap.roster.leader_id = 1;
+    snap.roster.control = {1, 2, 3};
+    snap.roster.members = {1, 2, 4, 6, 3, 0, 0, 0, 0, 0};
+    snap.roster.gear[1].blades = {1001, 1008, 1024, 0, 0};
+    snap.roster.gear[2].blades = {1004, 1029, 0, 0, 0};
+    snap.roster.gear[4].blades = {1005, 1006, 1007, 0, 0};
+    snap.roster.gear[6].blades = {1009, 1014, 0, 0, 0};
+    snap.roster.gear[3].blades = {1010, 1025, 0, 0, 0};
+    snap.driver_status[1].level = 84;
+    snap.driver_status[2].level = 83;
+    snap.driver_status[4].level = 82;
+    snap.driver_status[6].level = 84;
+    snap.driver_status[3].level = 83;
+    const auto vm = shell::build_party_view_model(snap);
+
+    party_ui::PartyLiveGate gate{};
+    gate.in_game = true;
+    gate.epoch = 42;
+    gate.roster = snap.roster;
+
+    party_ui::PartyImpactSummary impact{};
+    impact.available = true;
+    impact.db_loaded = true;
+    impact.chain_before = 4; impact.chain_after = 3;
+    impact.elements_before = 6; impact.elements_after = 5;
+    impact.routes_before = 12; impact.routes_after = 10; impact.routes_total = 25;
+    impact.field_before = 546; impact.field_after = 546; impact.field_total = 663;
+    impact.detail_lines_zh = {"- 水属性", "- 猛击武技覆盖"};
+    impact.detail_lines_en = {"- Water", "- Smash coverage"};
+
+    shell::ShellController ctrl{};
+    party_ui::PartySwapController swap{};
+    bool english = false;
+    double now_sec = 10.0;
+
+    const auto token = nxrt::gfx::register_canvas(
+        nxrt::gfx::CanvasLayerId::ModalHub, {}, [&](const nxrt::gfx::CanvasBuildCtx& c) {
+            draw_shell_frame(c, c.safe_rect, 1.0f, ctrl, vm, english, &swap, &gate, &impact, now_sec);
+        });
+
+    auto capture_one = [&](const char* file) -> bool {
+        for (int f = 0; f < 4; ++f) {
+            nxrt::gfx::FrameInfo frame{};
+            if (!renderer.begin_frame(&frame)) return false;
+            std::vector<uint8_t> pixels;
+            uint32_t w = 0, h = 0;
+            const bool want = (f == 3);
+            if (want) renderer.capture_next_frame(&pixels, &w, &h);
+            renderer.end_frame();
+            if (want) {
+                if (w != 1920 || h != 1080 || pixels.size() != size_t(w) * h * 4 ||
+                    !nxrt::gfx::save_png_rgba(file, pixels.data(), w, h))
+                    return false;
+                NXLOG_I("alvis", "p53a %s %ux%u", file, w, h);
+            }
+        }
+        return true;
+    };
+
+    bool ok = token != 0;
+    if (ok) {
+        english = false;
+        ctrl.select_section(shell::Section::Party);
+        ctrl.set_focus_zone(shell::FocusZone::Content);
+        ctrl.page_memory(shell::Section::Party).selected = 3;  // focus 04 Morag
+        swap.start_select_target(0, gate, now_sec);            // source 01 Rex
+        ok = capture_one("p53a-select-target-zh.png");
+    }
+    if (ok) {
+        english = false;
+        swap.stage_swap(0, 3, gate, now_sec);                  // 1 <-> 4 Rex <-> Morag
+        now_sec = 13.0;                                        // 17s remaining
+        ok = capture_one("p53a-swap-review-zh.png");
+    }
+    if (ok) {
+        english = true;
+        ok = capture_one("p53a-swap-review-en.png");
+    }
+
+    renderer.wait_idle();
+    nxrt::gfx::unregister_canvas(token);
+    shutdown_shell();
+    ui::reset_atlas_cache();
+    nav::mesh_shutdown();
+    nxrt::play::stop();
+    nxrt::play::release_overlay();
+    return ok ? 0 : 4;
+}
+
 inline int render_sample(nxrt::gfx::Device &device, nxrt::gfx::Renderer &renderer) {
-    if (const char* mode = std::getenv("XC2_ALVIS_RENDER_SAMPLE"); mode && std::string(mode) == "p52b") {
-        return render_shell_sample(device, renderer);
+    if (const char* mode = std::getenv("XC2_ALVIS_RENDER_SAMPLE")) {
+        if (std::string(mode) == "p52b") return render_shell_sample(device, renderer);
+        if (std::string(mode) == "p53a") return render_party_p53a_sample(device, renderer);
     }
     const char *root = std::getenv("NXRT_FS_ROMFS");
     if (!root || !*root)

@@ -28,6 +28,9 @@ class AlvisTests(unittest.TestCase):
     def test_shell_logic(self):
         self.build_and_run("test_alvis_shell_logic")
 
+    def test_party_logic(self):
+        self.build_and_run("test_alvis_party_logic")
+
     def build_and_run(self, name):
         if os.name == "nt":
             ensure_msvc_env()
