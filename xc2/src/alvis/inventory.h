@@ -29,6 +29,7 @@ struct Stock {
     uint32_t count{}, equipped{}, copies{};
     std::vector<uint32_t> owners;
     std::vector<uint32_t> serials;
+    uint32_t latest_meta{}, latest_serial{};
     bool operator==(const Stock &) const = default;
 };
 using Catalog = std::map<uint32_t, Item>;
@@ -47,11 +48,11 @@ inline std::string fold(std::string s) {
     return s;
 }
 enum class Filter { Owned, All, Missing, Equipped, Spare, Favorites, Marked, Count };
-enum class Sort { Id, Name, Quantity, Rarity, Price, EffectAsc, EffectDesc, Count };
+enum class Sort { Newest, Id, Name, Quantity, Rarity, Price, EffectAsc, EffectDesc, Count };
 struct Query {
     uint32_t category{};
     Filter filter{};
-    Sort sort{};
+    Sort sort = Sort::Newest;
     std::string text;
     bool english{};
 };
@@ -99,6 +100,17 @@ inline std::vector<uint32_t> search(const Catalog &db, const Holdings &bag, cons
         std::stable_sort(out.begin(), out.end(), [&](auto a, auto b) {
             const auto &l = db.at(a);
             const auto &r = db.at(b);
+            if (q.sort == Sort::Newest) {
+                const auto &sa = lookup(bag, a);
+                const auto &sb = lookup(bag, b);
+                if ((sa.count > 0u) != (sb.count > 0u))
+                    return sa.count > 0u;
+                if (sa.latest_meta != sb.latest_meta)
+                    return sa.latest_meta > sb.latest_meta;
+                if (sa.latest_serial != sb.latest_serial)
+                    return sa.latest_serial > sb.latest_serial;
+                return compare_name(l, r, q.english) < 0;
+            }
             if (q.sort == Sort::Quantity) {
                 const auto ca = lookup(bag, a).count;
                 const auto cb = lookup(bag, b).count;

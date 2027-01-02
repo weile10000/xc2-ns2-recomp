@@ -127,9 +127,20 @@ struct CandidateEntry {
     std::string art_block_en;
     std::string art_next_effect_zh;
     std::string art_next_effect_en;
+    // Pouch item preference matches (Driver + engaged Blades)
+    std::string pouch_fav_zh;
+    std::string pouch_fav_en;
+    std::string pouch_cat_zh;
+    std::string pouch_cat_en;
+    uint8_t pouch_fav_score = 0;
+    uint32_t acquire_meta = 0;
+    uint32_t acquire_serial = 0;
+    uint32_t pouch_trust = 0;
 
     const std::string& name(bool en) const { return (en && !name_en.empty()) ? name_en : name_zh; }
     const std::string& effect(bool en) const { return (en && !effect_en.empty()) ? effect_en : effect_zh; }
+    const std::string& pouch_fav(bool en) const { return (en && !pouch_fav_en.empty()) ? pouch_fav_en : pouch_fav_zh; }
+    const std::string& pouch_cat(bool en) const { return (en && !pouch_cat_en.empty()) ? pouch_cat_en : pouch_cat_zh; }
 };
 
 struct StatDeltaRow {
@@ -160,6 +171,11 @@ struct GearCompareReport {
     std::vector<StatDeltaRow> deltas;
     std::string honest_note_zh;
     std::string honest_note_en;
+    bool is_pouch = false;
+    std::string current_pouch_fav_zh, current_pouch_fav_en;
+    std::string current_pouch_cat_zh, current_pouch_cat_en;
+    std::string candidate_pouch_fav_zh, candidate_pouch_fav_en;
+    std::string candidate_pouch_cat_zh, candidate_pouch_cat_en;
 };
 
 struct DriverReturnContext {
@@ -356,6 +372,15 @@ inline GearCompareReport compute_gear_compare(const std::string& slot_zh, const 
     }
 
     if (candidate.kind == CandidateActionKind::ApplyPouchItem) {
+        r.is_pouch = true;
+        r.current_pouch_fav_zh = current.pouch_fav_zh;
+        r.current_pouch_fav_en = current.pouch_fav_en;
+        r.current_pouch_cat_zh = current.pouch_cat_zh;
+        r.current_pouch_cat_en = current.pouch_cat_en;
+        r.candidate_pouch_fav_zh = candidate.pouch_fav_zh;
+        r.candidate_pouch_fav_en = candidate.pouch_fav_en;
+        r.candidate_pouch_cat_zh = candidate.pouch_cat_zh;
+        r.candidate_pouch_cat_en = candidate.pouch_cat_en;
         r.honest_note_zh = "消耗品：确认后消耗 1 个收纳包物品并重置本槽计时，其余增益以实装回读为准。";
         r.honest_note_en = "Consumable: spends 1 Pouch item and resets slot timer; full buffs follow game readback.";
     } else if (r.deltas.empty()) {
@@ -647,7 +672,7 @@ public:
             }
             if (in.tertiary) {
                 if (!is_arts_picker()) {
-                    sort_mode_ = (sort_mode_ + 1) % 3;
+                    sort_mode_ = (sort_mode_ + 1) % 4;
                     cand_cursor_ = 0;
                     cand_scroll_ = 0;
                 }

@@ -87,6 +87,7 @@ inline const char* filter_label(::alvis::bag::Filter f, bool en) {
 inline const char* sort_label(::alvis::bag::Sort s, bool en) {
     using S = ::alvis::bag::Sort;
     switch (s) {
+        case S::Newest:     return en ? "Newest" : "从新到旧";
         case S::Id:         return en ? "ID" : "编号";
         case S::Name:       return en ? "Name / Pinyin" : "名称拼音";
         case S::Quantity:   return en ? "Qty" : "数量";
@@ -94,7 +95,7 @@ inline const char* sort_label(::alvis::bag::Sort s, bool en) {
         case S::Price:      return en ? "Price" : "价格";
         case S::EffectAsc:  return en ? "Effect Asc" : "效果升序";
         case S::EffectDesc: return en ? "Effect Desc" : "效果降序";
-        default:            return en ? "ID" : "编号";
+        default:            return en ? "Newest" : "从新到旧";
     }
 }
 
@@ -395,7 +396,8 @@ public:
         if (query_.filter == ::alvis::bag::Filter::Owned || query_.filter == ::alvis::bag::Filter::All ||
             query_.filter == ::alvis::bag::Filter::Missing) {
             query_.filter = ::alvis::bag::Filter::Spare;
-            if (query_.sort == ::alvis::bag::Sort::Id) query_.sort = ::alvis::bag::Sort::EffectAsc;
+            if (query_.sort == ::alvis::bag::Sort::Newest || query_.sort == ::alvis::bag::Sort::Id)
+                query_.sort = ::alvis::bag::Sort::EffectAsc;
             rebuild(catalog, stock, favorites, owner_names, english, visible_rows, false);
             if (rows_.empty()) {
                 query_.filter = ::alvis::bag::Filter::Owned;

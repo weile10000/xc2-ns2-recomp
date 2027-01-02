@@ -101,6 +101,37 @@ public:
         v.digit = ((v.digit + delta) % 9 + 9) % 9;
     }
 
+    void set_digit(int d) {
+        std::lock_guard lock(mu);
+        if (!active || v.editor.plan() || v.editor.status() == Result::Pending || !v.live.writable) return;
+        v.digit = std::clamp(d, 0, 8);
+    }
+
+    void set_target(uint32_t value) {
+        std::lock_guard lock(mu);
+        if (!active || v.editor.plan() || v.editor.status() == Result::Pending || !v.live.writable) return;
+        v.target = (std::min)(gold.maximum, value);
+        v.editor.cancel();
+        v.backup_failed = false;
+    }
+
+    void add_target(int64_t delta) {
+        std::lock_guard lock(mu);
+        if (!active || v.editor.plan() || v.editor.status() == Result::Pending || !v.live.writable) return;
+        const int64_t raw = static_cast<int64_t>(v.target) + delta;
+        v.target = static_cast<uint32_t>(std::clamp<int64_t>(raw, 0, static_cast<int64_t>(gold.maximum)));
+        v.editor.cancel();
+        v.backup_failed = false;
+    }
+
+    void reset_target() {
+        std::lock_guard lock(mu);
+        if (!active || v.editor.plan() || v.editor.status() == Result::Pending || !v.live.writable) return;
+        v.target = (std::min)(gold.maximum, v.live.value);
+        v.editor.cancel();
+        v.backup_failed = false;
+    }
+
     void adjust_digit(int delta) {
         std::lock_guard lock(mu);
         if (!active || v.editor.plan() || v.editor.status() == Result::Pending || !v.live.writable || !delta) return;

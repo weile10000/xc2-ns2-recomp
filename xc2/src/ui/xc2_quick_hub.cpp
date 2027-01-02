@@ -25,6 +25,7 @@
 #include "ui/xc2_atlas_cache.h"
 #include "ui/xc2_pad_labels.h"
 #include "ui/xc2_quick_hub_logic.h"
+#include "ui/xc2_ui_sfx.h"
 #include "xc2_prompts.h"
 
 namespace xc2::ui {
@@ -883,6 +884,7 @@ void tick_quick_hub(float dt_sec) {
         std::lock_guard<std::mutex> lk(s.mu);
         if (visually_open && !s.open_notified) {
             s.open_notified = true;
+            sfx::play(sfx::Cue::Open);
             if (!s.modules.empty()) {
                 s.active_tab = std::clamp(s.active_tab, 0, static_cast<int>(s.modules.size()) - 1);
                 const auto& cur = s.modules[static_cast<size_t>(s.active_tab)];
@@ -891,6 +893,7 @@ void tick_quick_hub(float dt_sec) {
             }
         } else if (!open && s.open_notified) {
             s.open_notified = false;
+            sfx::play(sfx::Cue::Close);
             if (!s.modules.empty()) {
                 s.active_tab = std::clamp(s.active_tab, 0, static_cast<int>(s.modules.size()) - 1);
                 lifecycle_cb = s.modules[static_cast<size_t>(s.active_tab)].on_close;
@@ -937,6 +940,7 @@ void tick_quick_hub(float dt_sec) {
                 if (!next_mod.full_bleed && next_mod.id) s.last_shell_tab_id = next_mod.id;
                 open_cb = next_mod.on_open;
             }
+            sfx::play(sfx::Cue::Tab);
             if (close_cb) close_cb();
             if (open_cb) open_cb();
         };
@@ -1050,6 +1054,7 @@ void tick_quick_hub(float dt_sec) {
 
             if (qa.language || (qa.pad_rs_click && !is_codex_tab)) {
                 hub_language.store(hub_english() ? HubLanguage::Chinese : HubLanguage::English);
+                sfx::play(sfx::Cue::Tab);
                 continue;
             }
 
@@ -1072,14 +1077,17 @@ void tick_quick_hub(float dt_sec) {
                     if (!nxrt::config_write_keys("xc2", {{"hub_expanded", val}}, &werr)) {
                         nxrt::config_set("xc2", "hub_expanded", val.c_str());
                     }
+                    sfx::play(sfx::Cue::Tab);
                     continue;
                 }
                 if (logic::point_in_rect(mx, my, logic::language_button(L.tab_bar, false, sc))) {
                     hub_language.store(HubLanguage::Chinese);
+                    sfx::play(sfx::Cue::Tab);
                     continue;
                 }
                 if (logic::point_in_rect(mx, my, logic::language_button(L.tab_bar, true, sc))) {
                     hub_language.store(HubLanguage::English);
+                    sfx::play(sfx::Cue::Tab);
                     continue;
                 }
                 bool hit_tab = false;
@@ -1087,6 +1095,7 @@ void tick_quick_hub(float dt_sec) {
                     if (logic::point_in_rect(mx, my, logic::compute_tab_rect(L.tab_bar, i, ntabs, sc))) {
                         if (i == cur_tab && !locked) {
                             // Clicking the already-selected top-bar tab enters/locks it (e.g. expands Alvis).
+                            sfx::play(sfx::Cue::Confirm);
                             lock_active(false);
                         } else if (i != cur_tab) {
                             if (locked) unlock_active();
@@ -1119,6 +1128,7 @@ void tick_quick_hub(float dt_sec) {
                         continue;
                     }
                     if (qa.confirm) {
+                        sfx::play(sfx::Cue::Confirm);
                         lock_active(false);
                         continue;
                     }

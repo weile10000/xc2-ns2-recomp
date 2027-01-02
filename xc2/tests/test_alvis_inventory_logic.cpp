@@ -64,15 +64,20 @@ int g_failures = 0;
 void test_search_pinyin_and_wearer() {
     const auto db = make_catalog();
     ::alvis::bag::Holdings stock{};
-    stock[2001] = {3, 1, 3, {1}, {10, 11, 12}};  // 2 spare, 1 equipped by Rex
-    stock[2002] = {1, 1, 1, {2}, {20}};          // 0 spare, all equipped by Nia
-    stock[30001] = {5, 0, 1, {}, {}};
+    stock[2001] = {3, 1, 3, {1}, {10, 11, 12}, 5000, 12};  // older meta, 2 spare, 1 equipped by Rex
+    stock[2002] = {1, 1, 1, {2}, {20}, 8000, 20};          // newest meta, 0 spare, all equipped by Nia
+    stock[30001] = {5, 0, 1, {}, {}, 8000, 5};             // same meta as 2002, lower serial
     std::map<uint32_t, std::string> owners{{1, "莱克斯 rex lks"}, {2, "尼娅 nia ny"}};
     ::alvis::bag::Selection favs{};
 
     InventoryController ctrl{};
+    EXPECT_EQ(static_cast<int>(ctrl.query().sort), static_cast<int>(::alvis::bag::Sort::Newest));
     ctrl.rebuild(db, stock, favs, owners, false, 10);
     EXPECT_EQ(ctrl.rows().size(), 3u);
+    // Default sort is Newest -> Oldest: (8000,20) > (8000,5) > (5000,12)
+    EXPECT_EQ(ctrl.rows()[0], 2002u);
+    EXPECT_EQ(ctrl.rows()[1], 30001u);
+    EXPECT_EQ(ctrl.rows()[2], 2001u);
 
     // Pinyin initials search "jryd" -> matches 肌肉腰带 (2001)
     ctrl.apply_search_keys("jryd");

@@ -362,11 +362,17 @@ Snapshot inspect(const uint8_t *bytes) {
         auto &s = out.stock[id];
         s.count += count;
         ++s.copies;
+        const uint32_t meta = get(off + 4);
+        const uint32_t serial = get(off + 8);
+        if (meta > s.latest_meta || (meta == s.latest_meta && serial > s.latest_serial)) {
+            s.latest_meta = meta;
+            s.latest_serial = serial;
+        }
         if (cat == 2 || cat == 3 || cat >= 16)
-            s.serials.push_back(get(off + 8));
+            s.serials.push_back(serial);
         if (word & (1u << 30)) {
             ++s.equipped;
-            auto it = owners.find((get(off + 8) << 6) | cat);
+            auto it = owners.find((serial << 6) | cat);
             if (it != owners.end() && it->second && (cat == 2 || cat == 3))
                 s.owners.push_back(it->second);
         }
@@ -2058,10 +2064,10 @@ struct Browser {
                                  tr("未持有", "Missing"),        tr("装备中", "Equipped"),
                                  tr("有闲置装备", "Spare gear"), tr("我的收藏", "Favorites"),
                                  tr("已勾选", "Selected")};
-        const char *sorts[] = {tr("物品编号", "Item ID"),   tr("名称 A-Z", "Name A-Z"),
-                               tr("数量降序", "Quantity"),  tr("稀有度", "Rarity"),
-                               tr("基础价格", "Base price"), tr("效果 低→高", "Effect ↑"),
-                               tr("效果 高→低", "Effect ↓")};
+        const char *sorts[] = {tr("从新到旧", "Newest"),     tr("物品编号", "Item ID"),
+                               tr("名称 A-Z", "Name A-Z"),  tr("数量降序", "Quantity"),
+                               tr("稀有度", "Rarity"),       tr("基础价格", "Base price"),
+                               tr("效果 低→高", "Effect ↑"), tr("效果 高→低", "Effect ↓")};
         std::string searchLabel = bridge.typing    ? "> " + q.text + "_"
                                   : q.text.empty() ? tr("搜索  [H]", "Search  [H]")
                                                    : q.text;

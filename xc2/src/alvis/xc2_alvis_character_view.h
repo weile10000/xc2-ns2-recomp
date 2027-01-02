@@ -647,6 +647,36 @@ inline void draw_compare_right_card(const nxrt::gfx::CanvasBuildCtx& c, const Ch
         }
     }
 
+    // Pouch preference block (Driver & engaged Blades favorites)
+    if (cmp.is_pouch) {
+        y += 8.f * sc;
+        theme::hline(c, rx, y, rw, 1.f * sc, theme::kHairline, alpha);
+        y += 10.f * sc;
+        c.text(rx, y, 13.f * sc, theme::with_alpha(theme::kCyan, alpha),
+               en ? "Driver & Engaged Blades Preferences" : "当前御刃者与出战异刃喜爱度");
+        y += 22.f * sc;
+        const std::string& cand_fav = en ? cmp.candidate_pouch_fav_en : cmp.candidate_pouch_fav_zh;
+        const std::string& cand_cat = en ? cmp.candidate_pouch_cat_en : cmp.candidate_pouch_cat_zh;
+        const std::string fav_l = (en ? "★ Favorite Item: " : "★ 最爱物品：") + (cand_fav.empty() ? "—" : cand_fav);
+        const std::string cat_l = (en ? "♥ Liked Category: " : "♥ 喜爱品类：") + (cand_cat.empty() ? "—" : cand_cat);
+        const auto fw = ui::sdf::wrap_two_lines(c, 13.5f * sc, fav_l, rw, en);
+        c.text(rx, y, 13.5f * sc, theme::with_alpha(cand_fav.empty() ? theme::kDim : theme::kGoldBright, alpha),
+               fw.first.c_str());
+        y += 20.f * sc;
+        if (!fw.second.empty()) {
+            c.text(rx, y, 13.5f * sc, theme::with_alpha(theme::kGoldBright, alpha), fw.second.c_str());
+            y += 20.f * sc;
+        }
+        const auto cw = ui::sdf::wrap_two_lines(c, 13.5f * sc, cat_l, rw, en);
+        c.text(rx, y, 13.5f * sc, theme::with_alpha(cand_cat.empty() ? theme::kDim : theme::kCyan, alpha),
+               cw.first.c_str());
+        y += 20.f * sc;
+        if (!cw.second.empty()) {
+            c.text(rx, y, 13.5f * sc, theme::with_alpha(theme::kCyan, alpha), cw.second.c_str());
+            y += 20.f * sc;
+        }
+    }
+
     // Warnings: appearance preview, conflict wearer, consumable notice
     y += 10.f * sc;
     if (cmp.appearance_changes) {
@@ -715,12 +745,18 @@ inline void draw_high_density_drawer(const nxrt::gfx::CanvasBuildCtx& c, const C
         theme::draw_pill(c, L.drawer_filter_pill, sc, alpha, en ? "Action [X]" : "切换操作 [X]", true, false);
         theme::draw_pill(c, L.drawer_sort_pill, sc, alpha, en ? "Weapon [Y]" : "切换武器 [Y]", false, false);
     } else {
+        const bool is_pouch_drawer = (ctrl.mode() == CharacterViewMode::DriverOverview &&
+                                      driver_pouch_slot_index(ctrl.driver_slot()) >= 0);
         theme::draw_pill(c, L.drawer_filter_pill, sc, alpha,
                          ctrl.spare_only() ? (en ? "Spare [X]" : "仅闲置 [X]") : (en ? "Owned [X]" : "全部持有 [X]"),
                          ctrl.spare_only(), false);
-        const char* sort_lbls[] = {en ? "Effect [Y]" : "按效果 [Y]", en ? "Rarity [Y]" : "按稀有 [Y]",
-                                   en ? "Name [Y]" : "按名称 [Y]"};
-        theme::draw_pill(c, L.drawer_sort_pill, sc, alpha, sort_lbls[ctrl.sort_mode() % 3], false, false);
+        const char* sort_lbls_gear[] = {en ? "Newest [Y]" : "从新到旧 [Y]", en ? "Effect [Y]" : "按效果 [Y]",
+                                        en ? "Rarity [Y]" : "按稀有 [Y]", en ? "Name [Y]" : "按名称 [Y]"};
+        const char* sort_lbls_pouch[] = {en ? "Favorite [Y]" : "喜爱优先 [Y]", en ? "Newest [Y]" : "从新到旧 [Y]",
+                                         en ? "Trust [Y]" : "按信赖 [Y]", en ? "Name [Y]" : "按名称 [Y]"};
+        const char* slbl = is_pouch_drawer ? sort_lbls_pouch[ctrl.sort_mode() % 4]
+                                           : sort_lbls_gear[ctrl.sort_mode() % 4];
+        theme::draw_pill(c, L.drawer_sort_pill, sc, alpha, slbl, false, false);
     }
 
     const int total = static_cast<int>(data.candidates.size());
@@ -789,17 +825,35 @@ inline void draw_high_density_drawer(const nxrt::gfx::CanvasBuildCtx& c, const C
                                  alpha),
                qbuf);
 
-        const std::string nm = ui::sdf::truncate_text(item.name(en), rr.w - isz - qw - 34.f * sc,
+        const std::string& pfav = item.pouch_fav(en);
+        const std::string& pcat = item.pouch_cat(en);
+        const std::string nm_raw = (!pfav.empty() ? (en ? "★ " : "★ ") : (!pcat.empty() ? "♥ " : "")) + item.name(en);
+        const std::string nm = ui::sdf::truncate_text(nm_raw, rr.w - isz - qw - 34.f * sc,
                                                       [&](const std::string& s) { return ui::sdf::text_width(c, 15.f * sc, s.c_str()); });
-        c.text(tx, rr.y + 6.f * sc, 15.f * sc,
-               theme::with_alpha(is_gold ? theme::kGoldBright : item.is_current ? theme::kCyan : theme::kWhite, alpha),
-               nm.c_str());
+        const theme::Color nm_col = is_gold ? theme::kGoldBright
+                                    : item.is_current ? theme::kCyan
+                                    : !pfav.empty() ? theme::kGold
+                                    : theme::kWhite;
+        c.text(tx, rr.y + 6.f * sc, 15.f * sc, theme::with_alpha(nm_col, alpha), nm.c_str());
 
-        const std::string eff = ui::sdf::truncate_text(item.effect(en), rr.w - isz - 28.f * sc,
+        std::string sub_raw = item.effect(en);
+        if (!pfav.empty() || !pcat.empty()) {
+            std::string pref_tag;
+            if (!pfav.empty()) pref_tag += (en ? "Fav: " : "最爱：") + pfav;
+            if (!pcat.empty()) {
+                if (!pref_tag.empty()) pref_tag += " · ";
+                pref_tag += (en ? "Like: " : "喜爱：") + pcat;
+            }
+            sub_raw = sub_raw.empty() ? pref_tag : (pref_tag + " · " + sub_raw);
+        }
+        const std::string eff = ui::sdf::truncate_text(sub_raw, rr.w - isz - 28.f * sc,
                                                        [&](const std::string& s) { return ui::sdf::text_width(c, 12.f * sc, s.c_str()); });
         if (!eff.empty()) {
-            c.text(tx, rr.y + rr.h - 19.f * sc, 12.f * sc,
-                   theme::with_alpha(is_gold ? theme::kGold : theme::kMuted, alpha), eff.c_str());
+            const theme::Color sub_col = is_gold ? theme::kGold
+                                         : !pfav.empty() ? theme::kGold
+                                         : !pcat.empty() ? theme::kCyan
+                                         : theme::kMuted;
+            c.text(tx, rr.y + rr.h - 19.f * sc, 12.f * sc, theme::with_alpha(sub_col, alpha), eff.c_str());
         }
     }
 

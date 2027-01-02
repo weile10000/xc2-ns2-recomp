@@ -24,6 +24,7 @@
 #include "ui/xc2_quick_hub.h"
 #include "ui/xc2_sdf_widgets.h"
 #include "ui/xc2_studio_viewport.h"
+#include "ui/xc2_ui_sfx.h"
 #include "xc2_game_actions.h"
 #include "xc2_prompts.h"
 
@@ -549,9 +550,10 @@ void rebuild_character_data_locked(ShellModuleState& s, const guide::CodexStore&
                 ::alvis::bag::Query q{};
                 q.category = 2u;
                 q.filter = s.char_ctrl.spare_only() ? ::alvis::bag::Filter::Spare : ::alvis::bag::Filter::Owned;
-                q.sort = s.char_ctrl.sort_mode() == 1 ? ::alvis::bag::Sort::Rarity
-                         : s.char_ctrl.sort_mode() == 2 ? ::alvis::bag::Sort::Name
-                                                        : ::alvis::bag::Sort::EffectDesc;
+                q.sort = s.char_ctrl.sort_mode() == 0 ? ::alvis::bag::Sort::Newest
+                         : s.char_ctrl.sort_mode() == 1 ? ::alvis::bag::Sort::EffectDesc
+                         : s.char_ctrl.sort_mode() == 2 ? ::alvis::bag::Sort::Rarity
+                                                        : ::alvis::bag::Sort::Name;
                 q.english = ui::hub_english();
                 const auto ids = ::alvis::bag::search(*s.gear_snap.catalog, *s.gear_snap.stock, q, {}, {});
                 for (uint32_t iid : ids) {
@@ -596,7 +598,10 @@ void rebuild_character_data_locked(ShellModuleState& s, const guide::CodexStore&
                 ::alvis::bag::Query q{};
                 q.category = 3u;
                 q.filter = s.char_ctrl.spare_only() ? ::alvis::bag::Filter::Spare : ::alvis::bag::Filter::Owned;
-                q.sort = ::alvis::bag::Sort::Rarity;
+                q.sort = s.char_ctrl.sort_mode() == 0 ? ::alvis::bag::Sort::Newest
+                         : s.char_ctrl.sort_mode() == 1 ? ::alvis::bag::Sort::EffectDesc
+                         : s.char_ctrl.sort_mode() == 2 ? ::alvis::bag::Sort::Rarity
+                                                        : ::alvis::bag::Sort::Name;
                 q.english = ui::hub_english();
                 const auto ids = ::alvis::bag::search(*s.gear_snap.catalog, *s.gear_snap.stock, q, {}, {});
                 for (uint32_t iid : ids) {
@@ -646,6 +651,8 @@ void rebuild_character_data_locked(ShellModuleState& s, const guide::CodexStore&
                     ce.wpn_crit = static_cast<uint8_t>(ws.crit_rate);
                     ce.wpn_block = static_cast<uint8_t>(ws.guard_rate);
                     ce.art_weapon_type = d.blade_weapon_type;
+                    ce.acquire_meta = st.latest_meta;
+                    ce.acquire_serial = st.latest_serial;
                     ce.is_current = (ws.chip_id == d.core_chip.item_id);
                     ce.name_zh = ws.chip_name.cn.empty() ? ws.name.cn : ws.chip_name.cn;
                     ce.name_en = ws.chip_name.en.empty() ? ws.name.en : ws.chip_name.en;
@@ -655,6 +662,16 @@ void rebuild_character_data_locked(ShellModuleState& s, const guide::CodexStore&
                                    "% · Block " + std::to_string(ws.guard_rate) + "%";
                     d.candidates.push_back(std::move(ce));
                 }
+                const int sm = s.char_ctrl.sort_mode() % 4;
+                std::stable_sort(d.candidates.begin(), d.candidates.end(), [&](const auto& a, const auto& b) {
+                    if (sm == 0) {
+                        if (a.acquire_meta != b.acquire_meta) return a.acquire_meta > b.acquire_meta;
+                        if (a.acquire_serial != b.acquire_serial) return a.acquire_serial > b.acquire_serial;
+                    } else if (sm == 1 || sm == 2) {
+                        if (a.wpn_atk != b.wpn_atk) return a.wpn_atk > b.wpn_atk;
+                    }
+                    return a.name(ui::hub_english()) < b.name(ui::hub_english());
+                });
             }
         } else if (is_drv && character_ui::driver_pouch_slot_index(s.char_ctrl.driver_slot()) >= 0) {
             const int si = character_ui::driver_pouch_slot_index(s.char_ctrl.driver_slot());
@@ -664,7 +681,41 @@ void rebuild_character_data_locked(ShellModuleState& s, const guide::CodexStore&
             current.item_id = eq.item_id;
             current.name_zh = eq.name_zh; current.name_en = eq.name_en;
             current.effect_zh = eq.sub_zh; current.effect_en = eq.sub_en;
+            auto fill_pouch_prefs = [&](const guide::world::PouchItemEntry& pit, character_ui::CandidateEntry& dst) {
+                using Match = guide::world::PouchPreferences::Match;
+                auto add_match = [&](uint16_t oid, bool is_driver_id, Match m) {
+                    if (m == Match::None) return;
+                    const std::string nzh = is_driver_id
+                        ? (shell::driver_name_fallback(oid, false) ? shell::driver_name_fallback(oid, false) : ("御刃者 #" + std::to_string(oid)))
+                        : blades_ui::detail::resolve_blade_name(&store.index, s.live_snap, oid, false);
+                    const std::string nen = is_driver_id
+                        ? (shell::driver_name_fallback(oid, true) ? shell::driver_name_fallback(oid, true) : ("Driver #" + std::to_string(oid)))
+                        : blades_ui::detail::resolve_blade_name(&store.index, s.live_snap, oid, true);
+                    auto& dz = (m == Match::Item) ? dst.pouch_fav_zh : dst.pouch_cat_zh;
+                    auto& de = (m == Match::Item) ? dst.pouch_fav_en : dst.pouch_cat_en;
+                    if (!dz.empty()) dz += "、";
+                    if (!de.empty()) de += ", ";
+                    dz += nzh;
+                    de += nen;
+                    dst.pouch_fav_score = static_cast<uint8_t>((std::min<int>)(255, dst.pouch_fav_score + (m == Match::Item ? 10 : 1)));
+                };
+                if (auto dit = store.index.driver_preferences.find(d.driver_id); dit != store.index.driver_preferences.end()) {
+                    add_match(d.driver_id, true, dit->second.match(pit));
+                }
+                for (uint16_t bid : d.engaged_blades) {
+                    if (!bid) continue;
+                    if (auto bs = s.live_snap.blade_status.find(bid); bs != s.live_snap.blade_status.end()) {
+                        add_match(bid, false, bs->second.preferences.match(pit));
+                    }
+                }
+            };
             if (store.loaded) {
+                if (eq.item_id) {
+                    if (auto cur_pit = store.index.shops.pouch_items.find(eq.item_id);
+                        cur_pit != store.index.shops.pouch_items.end()) {
+                        fill_pouch_prefs(cur_pit->second, current);
+                    }
+                }
                 for (const auto& [pid, pit] : store.index.shops.pouch_items) {
                     const uint32_t cnt = s.live_snap.pouch_owned_count(static_cast<uint16_t>(pid));
                     if (!cnt) continue;
@@ -681,8 +732,30 @@ void rebuild_character_data_locked(ShellModuleState& s, const guide::CodexStore&
                     ce.is_current = (pid == eq.item_id);
                     ce.name_zh = pit.name.cn; ce.name_en = pit.name.en;
                     ce.effect_zh = pit.effects.cn; ce.effect_en = pit.effects.en;
+                    ce.pouch_trust = pit.trust;
+                    if (s.gear_snap.stock) {
+                        const auto& st = ::alvis::bag::lookup(*s.gear_snap.stock, pid);
+                        ce.acquire_meta = st.latest_meta;
+                        ce.acquire_serial = st.latest_serial;
+                    }
+                    fill_pouch_prefs(pit, ce);
                     d.candidates.push_back(std::move(ce));
                 }
+                const int sm = s.char_ctrl.sort_mode() % 4;
+                const bool en = ui::hub_english();
+                std::stable_sort(d.candidates.begin(), d.candidates.end(), [&](const auto& a, const auto& b) {
+                    if (sm == 0) {
+                        if (a.pouch_fav_score != b.pouch_fav_score) return a.pouch_fav_score > b.pouch_fav_score;
+                        if (a.acquire_meta != b.acquire_meta) return a.acquire_meta > b.acquire_meta;
+                        if (a.acquire_serial != b.acquire_serial) return a.acquire_serial > b.acquire_serial;
+                    } else if (sm == 1) {
+                        if (a.acquire_meta != b.acquire_meta) return a.acquire_meta > b.acquire_meta;
+                        if (a.acquire_serial != b.acquire_serial) return a.acquire_serial > b.acquire_serial;
+                    } else if (sm == 2) {
+                        if (a.pouch_trust != b.pouch_trust) return a.pouch_trust > b.pouch_trust;
+                    }
+                    return a.name(en) < b.name(en);
+                });
             }
         } else if (is_drv && s.char_ctrl.driver_slot() == character_ui::DriverRingSlot::Arts) {
             slot_zh = "武技与 WP";
@@ -1010,6 +1083,11 @@ void refresh_party_locked(ShellModuleState& s, bool force = false) {
             const std::string typed = xc2::inventory::shell_bag_take_keys();
             if (!typed.empty()) {
                 s.inv_ctrl.apply_search_keys(typed);
+            }
+        } else if (sec == shell::Section::Logos && s.logos_ctrl.stack_search_typing()) {
+            const std::string typed = xc2::inventory::shell_bag_take_keys();
+            if (!typed.empty()) {
+                s.logos_ctrl.apply_stack_search_keys(typed);
             }
         }
         s.bag_snap = xc2::inventory::shell_bag_snapshot();
@@ -2787,6 +2865,9 @@ void register_shell_module() {
                             } else if (ui::logic::point_in_rect(in.mouse_x, in.mouse_y, P.chip_btn)) {
                                 if (store.loaded) pc.begin_consumables_review(st.live_snap, store.index, st.party_presets_gate, false, true, in.now_sec);
                                 handled = true;
+                            } else if (ui::logic::point_in_rect(in.mouse_x, in.mouse_y, P.detail_toggle_btn)) {
+                                pc.toggle_gear_detail();
+                                handled = true;
                             } else {
                                 for (int i = 0; i < 4; ++i) {
                                     if (ui::logic::point_in_rect(in.mouse_x, in.mouse_y, P.scope_pills[static_cast<size_t>(i)])) {
@@ -2913,7 +2994,12 @@ void register_shell_module() {
                                 cmd.kind = shell::CommandKind::Consumed;
                             } else if (in.up || in.down || std::fabs(in.mouse_wheel_y) > 0.001f) {
                                 const int step = (in.down || in.mouse_wheel_y < 0.f) ? 1 : -1;
-                                pc.select_index(pc.selected() + step, P.list.visible_rows);
+                                if (pc.show_gear_detail() && in.mouse_in_safe &&
+                                    ui::logic::point_in_rect(in.mouse_x, in.mouse_y, P.detail_list.viewport)) {
+                                    pc.scroll_detail(step, 96, P.detail_list.visible_rows);
+                                } else {
+                                    pc.select_index(pc.selected() + step, P.list.visible_rows);
+                                }
                                 cmd.kind = shell::CommandKind::Consumed;
                             } else if (in.confirm && !pc.book().empty()) {
                                 begin_scoped();
@@ -3246,7 +3332,7 @@ void register_shell_module() {
             // Route P5-5 Standalone Logos Section (Explicit edit boundary, OFF by default)
             if (cmd.kind == shell::CommandKind::None && st.ctrl.active_section() == shell::Section::Logos &&
                 (st.ctrl.focus_zone() == shell::FocusZone::Content || st.logos_ctrl.is_modal() ||
-                 st.logos_gold_view.has_plan || mouse_in_ws)) {
+                 st.logos_ctrl.stack_search_typing() || st.logos_gold_view.has_plan || mouse_in_ws)) {
                 const auto LL = logos_ui::compute_logos_layout(L.workspace, sc, L.compact);
                 static const ::alvis::bag::Catalog kEmptyCat{};
                 static const ::alvis::bag::Holdings kEmptyStk{};
@@ -3263,8 +3349,18 @@ void register_shell_module() {
                     logos_edits_want = next;
                 };
 
-                if (in.action_y || (in.mouse_click && in.mouse_in_safe &&
-                                    ui::logic::point_in_rect(in.mouse_x, in.mouse_y, LL.boundary_toggle_btn))) {
+                if (lc.subtab() == logos_ui::LogosSubTab::Stacks && !lc.is_modal() && e.toggle_pure_view) {
+                    lc.set_stack_search_typing(!lc.stack_search_typing());
+                    update_typing = true;
+                    typing_active = lc.stack_search_typing();
+                    cmd.kind = shell::CommandKind::Consumed;
+                } else if (lc.stack_search_typing() && (in.cancel || in.confirm)) {
+                    lc.set_stack_search_typing(false);
+                    update_typing = true;
+                    typing_active = false;
+                    cmd.kind = shell::CommandKind::Consumed;
+                } else if (in.action_y || (in.mouse_click && in.mouse_in_safe &&
+                                           ui::logic::point_in_rect(in.mouse_x, in.mouse_y, LL.boundary_toggle_btn))) {
                     toggle_boundary();
                     st.ctrl.set_focus_zone(shell::FocusZone::Content);
                     cmd.kind = shell::CommandKind::Consumed;
@@ -3272,6 +3368,11 @@ void register_shell_module() {
                     for (int i = 0; i < logos_ui::kLogosSubTabCount; ++i) {
                         if (ui::logic::point_in_rect(in.mouse_x, in.mouse_y, LL.subtab_pills[static_cast<size_t>(i)])) {
                             lc.set_subtab(static_cast<logos_ui::LogosSubTab>(i));
+                            if (lc.stack_search_typing()) {
+                                lc.set_stack_search_typing(false);
+                                update_typing = true;
+                                typing_active = false;
+                            }
                             st.ctrl.set_focus_zone(shell::FocusZone::Content);
                             cmd.kind = shell::CommandKind::Consumed;
                             break;
@@ -3282,6 +3383,11 @@ void register_shell_module() {
                     st.ctrl.focus_zone() == shell::FocusZone::Content && (e.tab_prev || e.tab_next)) {
                     lc.set_subtab(lc.subtab() == logos_ui::LogosSubTab::Gold ? logos_ui::LogosSubTab::Stacks
                                                                              : logos_ui::LogosSubTab::Gold);
+                    if (lc.stack_search_typing()) {
+                        lc.set_stack_search_typing(false);
+                        update_typing = true;
+                        typing_active = false;
+                    }
                     st.logos_subzone = 0;
                     st.logos_sub_cursor = 0;
                     cmd.kind = shell::CommandKind::Consumed;
@@ -3312,11 +3418,29 @@ void register_shell_module() {
                         }
                     } else {
                         int hit = -1;
+                        int preset_hit = -1;
+                        int digit_hit = -1;
                         if (in.mouse_click && in.mouse_in_safe) {
                             for (int i = 0; i < 6; ++i) {
                                 if (ui::logic::point_in_rect(in.mouse_x, in.mouse_y, LL.gold_btns[static_cast<size_t>(i)])) {
                                     hit = i;
                                     break;
+                                }
+                            }
+                            if (hit < 0 && !st.logos_gold_view.has_plan) {
+                                for (int i = 0; i < 5; ++i) {
+                                    if (ui::logic::point_in_rect(in.mouse_x, in.mouse_y, LL.gold_preset_btns[static_cast<size_t>(i)])) {
+                                        preset_hit = i;
+                                        break;
+                                    }
+                                }
+                            }
+                            if (hit < 0 && preset_hit < 0 && !st.logos_gold_view.has_plan) {
+                                for (int i = 0; i < 9; ++i) {
+                                    if (ui::logic::point_in_rect(in.mouse_x, in.mouse_y, LL.digit_boxes[static_cast<size_t>(i)])) {
+                                        digit_hit = i;
+                                        break;
+                                    }
                                 }
                             }
                         }
@@ -3326,6 +3450,18 @@ void register_shell_module() {
                             } else if (in.confirm || hit == 4) {
                                 logos_gold_confirm = true;
                             }
+                            cmd.kind = shell::CommandKind::Consumed;
+                        } else if (preset_hit >= 0) {
+                            if (preset_hit == 0) logos::panel.add_target(100000);
+                            else if (preset_hit == 1) logos::panel.add_target(1000000);
+                            else if (preset_hit == 2) logos::panel.add_target(10000000);
+                            else if (preset_hit == 3) logos::panel.set_target(999999999u);
+                            else logos::panel.reset_target();
+                            st.ctrl.set_focus_zone(shell::FocusZone::Content);
+                            cmd.kind = shell::CommandKind::Consumed;
+                        } else if (digit_hit >= 0) {
+                            logos::panel.set_digit(digit_hit);
+                            st.ctrl.set_focus_zone(shell::FocusZone::Content);
                             cmd.kind = shell::CommandKind::Consumed;
                         } else {
                             if (hit == 0 || in.left) { logos::panel.step_digit(-1); cmd.kind = shell::CommandKind::Consumed; }
@@ -3352,33 +3488,51 @@ void register_shell_module() {
                                 handled = true;
                             }
                         } else if (lc.stack_phase() == logos_ui::StackEditPhase::Browse) {
-                            const int hit = LL.stacks_list.hit_row(in.mouse_x, in.mouse_y, lc.scroll_top(),
-                                                                   static_cast<int>(lc.stack_rows().size()));
-                            if (hit >= 0) {
-                                st.logos_subzone = 0;
-                                lc.select_stack_row(hit, LL.stacks_list.visible_rows, stk);
+                            if (ui::logic::point_in_rect(in.mouse_x, in.mouse_y, LL.stack_cat_pill)) {
+                                lc.cycle_stack_category(1);
+                                lc.rebuild_stack_rows(cat, stk, ui::hub_english(), LL.stacks_list.visible_rows);
                                 handled = true;
-                            } else if (ui::logic::point_in_rect(in.mouse_x, in.mouse_y, LL.minus_btn)) {
-                                lc.adjust_target(-1, before, cap);
+                            } else if (ui::logic::point_in_rect(in.mouse_x, in.mouse_y, LL.stack_search_box)) {
+                                lc.set_stack_search_typing(!lc.stack_search_typing());
+                                update_typing = true;
+                                typing_active = lc.stack_search_typing();
                                 handled = true;
-                            } else if (ui::logic::point_in_rect(in.mouse_x, in.mouse_y, LL.plus_btn)) {
-                                lc.adjust_target(1, before, cap);
+                            } else if (ui::logic::point_in_rect(in.mouse_x, in.mouse_y, LL.stack_clear_btn)) {
+                                lc.set_stack_search_text({});
+                                lc.set_stack_search_typing(false);
+                                update_typing = true;
+                                typing_active = false;
+                                lc.rebuild_stack_rows(cat, stk, ui::hub_english(), LL.stacks_list.visible_rows);
                                 handled = true;
-                            } else if (ui::logic::point_in_rect(in.mouse_x, in.mouse_y, LL.step_btn)) {
-                                lc.cycle_step();
-                                handled = true;
-                            } else if (ui::logic::point_in_rect(in.mouse_x, in.mouse_y, LL.fill_cap_btn)) {
-                                lc.fill_to_native_cap(cap);
-                                handled = true;
-                            } else if (ui::logic::point_in_rect(in.mouse_x, in.mouse_y, LL.override_cap_btn)) {
-                                lc.toggle_override_cap(before, cap);
-                                handled = true;
-                            } else if (ui::logic::point_in_rect(in.mouse_x, in.mouse_y, LL.stack_confirm_btn)) {
-                                lc.stage_stack_preview(st.bag_snap.epoch, st.bag_snap.ready, cat, stk, cap, in.now_sec);
-                                handled = true;
-                            } else if (ui::logic::point_in_rect(in.mouse_x, in.mouse_y, LL.stack_undo_btn)) {
-                                lc.stage_stack_undo(st.bag_snap.epoch, st.bag_snap.ready, stk, in.now_sec);
-                                handled = true;
+                            } else {
+                                const int hit = LL.stacks_list.hit_row(in.mouse_x, in.mouse_y, lc.scroll_top(),
+                                                                       static_cast<int>(lc.stack_rows().size()));
+                                if (hit >= 0) {
+                                    st.logos_subzone = 0;
+                                    lc.select_stack_row(hit, LL.stacks_list.visible_rows, stk);
+                                    handled = true;
+                                } else if (ui::logic::point_in_rect(in.mouse_x, in.mouse_y, LL.minus_btn)) {
+                                    lc.adjust_target(-1, before, cap);
+                                    handled = true;
+                                } else if (ui::logic::point_in_rect(in.mouse_x, in.mouse_y, LL.plus_btn)) {
+                                    lc.adjust_target(1, before, cap);
+                                    handled = true;
+                                } else if (ui::logic::point_in_rect(in.mouse_x, in.mouse_y, LL.step_btn)) {
+                                    lc.cycle_step();
+                                    handled = true;
+                                } else if (ui::logic::point_in_rect(in.mouse_x, in.mouse_y, LL.fill_cap_btn)) {
+                                    lc.fill_to_native_cap(cap);
+                                    handled = true;
+                                } else if (ui::logic::point_in_rect(in.mouse_x, in.mouse_y, LL.override_cap_btn)) {
+                                    lc.toggle_override_cap(before, cap);
+                                    handled = true;
+                                } else if (ui::logic::point_in_rect(in.mouse_x, in.mouse_y, LL.stack_confirm_btn)) {
+                                    lc.stage_stack_preview(st.bag_snap.epoch, st.bag_snap.ready, cat, stk, cap, in.now_sec);
+                                    handled = true;
+                                } else if (ui::logic::point_in_rect(in.mouse_x, in.mouse_y, LL.stack_undo_btn)) {
+                                    lc.stage_stack_undo(st.bag_snap.epoch, st.bag_snap.ready, stk, in.now_sec);
+                                    handled = true;
+                                }
                             }
                         }
                         if (handled) {
@@ -3549,6 +3703,40 @@ void register_shell_module() {
         if (update_bag) xc2::inventory::shell_bag_open(bag_active);
         if (update_logos) sync_logos_boundary(logos_open_want, logos_edits_want);
         if (update_bridge) sync_status_bridge(bridge_active, bridge_presets);
+
+        // Play official XC2 Menu SE cues based on input outcome.
+        {
+            const bool did_commit =
+                submit_plan.has_value() ||
+                (char_action && (char_action->kind == character_ui::CharacterCommandKind::SubmitGearSlot ||
+                                 char_action->kind == character_ui::CharacterCommandKind::SubmitReplacement ||
+                                 char_action->kind == character_ui::CharacterCommandKind::SubmitArts)) ||
+                (preset_cmd && (preset_cmd->kind == presets_ui::PartyPresetCommandKind::SubmitRestore ||
+                                preset_cmd->kind == presets_ui::PartyPresetCommandKind::SubmitConsumables ||
+                                preset_cmd->kind == presets_ui::PartyPresetCommandKind::ApplyLookOnly)) ||
+                (loadout_cmd && (loadout_cmd->kind == presets_ui::LoadoutCommand::Kind::SubmitApply ||
+                                 loadout_cmd->kind == presets_ui::LoadoutCommand::Kind::SubmitUndo)) ||
+                (inv_cmd && inv_cmd->kind == inventory_ui::InventoryCommandKind::SubmitBulkSell) ||
+                (stack_cmd && (stack_cmd->kind == logos_ui::StackEditCommand::Kind::SubmitPlan ||
+                               stack_cmd->kind == logos_ui::StackEditCommand::Kind::SubmitUndo)) ||
+                logos_gold_confirm;
+            if (did_commit) {
+                ui::sfx::play(ui::sfx::Cue::Equip);
+            } else if (toggle_embedded_fitting || e.tab_prev || e.tab_next) {
+                if (cmd.kind != shell::CommandKind::None || toggle_embedded_fitting)
+                    ui::sfx::play(ui::sfx::Cue::Tab);
+            } else if (cmd.kind == shell::CommandKind::ReturnToF2) {
+                ui::sfx::play(ui::sfx::Cue::Cancel);
+            } else if (cmd.kind == shell::CommandKind::ToggleLanguage) {
+                ui::sfx::play(ui::sfx::Cue::Tab);
+            } else if (cmd.kind != shell::CommandKind::None) {
+                if (e.cancel) ui::sfx::play(ui::sfx::Cue::Cancel);
+                else if (e.confirm || e.action_x || e.action_y) ui::sfx::play(ui::sfx::Cue::Confirm);
+                else if (e.up || e.down || e.left || e.right || std::fabs(e.mouse_wheel_y) > 0.001f ||
+                         e.mouse_click)
+                    ui::sfx::play(ui::sfx::Cue::Cursor);
+            }
+        }
 
         if (toggle_embedded_fitting) {
             guide::open_embedded_fitting_room(embedded_fitting_want_open, fitting_target_id, fitting_target_driver,

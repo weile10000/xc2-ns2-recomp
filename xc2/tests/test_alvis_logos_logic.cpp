@@ -140,6 +140,23 @@ void test_over_cap_guard_and_single_step_undo() {
     EXPECT_TRUE(!ctrl.edits_unlocked());
     EXPECT_TRUE(!ctrl.has_stack_undo());
     EXPECT_TRUE(!ctrl.override_cap());
+
+    // Stack category & search filtering
+    ctrl.cycle_stack_category(1);  // Core Chips (cat 1)
+    ctrl.rebuild_stack_rows(db, stock, false, 10);
+    EXPECT_EQ(ctrl.stack_rows().size(), 1u);
+    EXPECT_EQ(ctrl.stack_rows()[0], 10040u);
+    ctrl.cycle_stack_category(-1);  // All Stacks
+    ctrl.set_stack_search_text("jelly");
+    ctrl.rebuild_stack_rows(db, stock, false, 10);
+    EXPECT_EQ(ctrl.stack_rows().size(), 1u);
+    EXPECT_EQ(ctrl.stack_rows()[0], 40001u);
+
+    // Trainer layout keeps non-empty reserved rail & Gold extension areas
+    const auto L = compute_logos_layout({0.f, 0.f, 1400.f, 800.f}, 1.0f, false);
+    EXPECT_TRUE(L.module_rail.w > 150.f);
+    EXPECT_TRUE(L.reserved_rail_card.h > 60.f);
+    EXPECT_TRUE(L.gold_reserved_card.h > 40.f);
 }
 
 }  // namespace

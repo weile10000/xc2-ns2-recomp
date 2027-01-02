@@ -39,9 +39,27 @@ enum class LogosSubTab : int {
 constexpr int kLogosSubTabCount = 2;
 
 inline const char* logos_subtab_label(LogosSubTab t, bool en) {
-    return t == LogosSubTab::Stacks ? (en ? "Stack Quantities" : "可堆叠物品修改")
-                                    : (en ? "Live Gold (GP)" : "实时金币 (GP)");
+    return t == LogosSubTab::Stacks ? (en ? "02 · Stack Quantities" : "02 · 物品堆叠数量")
+                                    : (en ? "01 · Currency & Gold" : "01 · 货币与资源");
 }
+
+struct StackCategoryOpt {
+    uint32_t code;
+    const char* zh;
+    const char* en;
+};
+
+inline constexpr std::array<StackCategoryOpt, 9> kStackCategories{{
+    {0,  "全部可堆叠", "All Stacks"},
+    {1,  "核心晶片",   "Core Chips"},
+    {10, "收纳包",     "Pouch"},
+    {7,  "收藏道具",   "Collectibles"},
+    {8,  "珍宝",       "Treasure"},
+    {5,  "气瓶",       "Cylinders"},
+    {11, "核心水晶",   "Crystals"},
+    {12, "增幅器",     "Boosters"},
+    {9,  "未精炼核心", "Unrefined"},
+}};
 
 enum class LogosGateState : uint8_t {
     Unsupported = 0,
@@ -90,21 +108,31 @@ struct GoldSnapshotView {
 };
 
 // ---------------------------------------------------------------------------
-// Shared Layout Geometry for Logos Section
+// Shared Trainer / Dev-Console Layout Geometry for Logos Section
 // ---------------------------------------------------------------------------
 
 struct LogosLayout {
     Rect2D boundary_bar{};
     Rect2D boundary_toggle_btn{};
+    // Left scalable Trainer module rail (implemented modules + reserved dev extension card)
+    Rect2D module_rail{};
     std::array<Rect2D, kLogosSubTabCount> subtab_pills{};
+    Rect2D reserved_rail_card{};
+    // Right high-density Trainer workspace
     Rect2D body{};
-    // Gold subtab geometry
+    // Gold subtab geometry (compact telemetry strip + high-density Gold entry + reserved entry space)
     Rect2D live_card{};
     Rect2D disk_card{};
     Rect2D editor_card{};
+    std::array<Rect2D, 5> gold_preset_btns{};  // +100k, +1M, +10M, Max 999M, Reset
     std::array<Rect2D, 9> digit_boxes{};
-    std::array<Rect2D, 6> gold_btns{};  // Left, Right, -, +, Preview/Confirm, Undo/Cancel
-    // Stacks subtab geometry
+    std::array<Rect2D, 6> gold_btns{};         // Left, Right, -, +, Preview/Confirm, Undo/Cancel
+    Rect2D gold_reserved_card{};
+    // Stacks subtab geometry (compact category+search toolbar + 2-col high-density list & editor)
+    Rect2D stack_toolbar{};
+    Rect2D stack_cat_pill{};
+    Rect2D stack_search_box{};
+    Rect2D stack_clear_btn{};
     Rect2D stacks_left{};
     Rect2D stacks_right{};
     shell::ListMetrics stacks_list{};
@@ -121,79 +149,123 @@ inline LogosLayout compute_logos_layout(const Rect2D& workspace, float sc, bool 
     LogosLayout L{};
     const float s = sc > 0.01f ? sc : 1.0f;
 
-    // Top explicit boundary banner (always visible)
-    const float bar_h = (compact ? 48.f : 56.f) * s;
+    // 1. Top explicit Dev/Test Warning + Edit Boundary Banner (always visible)
+    const float bar_h = (compact ? 54.f : 62.f) * s;
     L.boundary_bar = {workspace.x, workspace.y, workspace.w, bar_h};
-    const float tbtn_w = (compact ? 218.f : 256.f) * s;
+    const float tbtn_w = (compact ? 204.f : 238.f) * s;
     L.boundary_toggle_btn = {L.boundary_bar.x + L.boundary_bar.w - tbtn_w - 14.f * s,
-                             L.boundary_bar.y + 8.f * s, tbtn_w, bar_h - 16.f * s};
+                             L.boundary_bar.y + 9.f * s, tbtn_w, bar_h - 18.f * s};
 
-    // Sub-tab pills below boundary bar
-    const float tab_y = L.boundary_bar.y + L.boundary_bar.h + (compact ? 10.f : 12.f) * s;
-    const float tab_h = (compact ? 32.f : 36.f) * s;
-    const float tab_w = (compact ? 182.f : 214.f) * s;
+    // 2. Main Split: Left Trainer Module Rail (~215px) + Right High-Density Workspace
+    const float main_y = L.boundary_bar.y + L.boundary_bar.h + (compact ? 10.f : 12.f) * s;
+    const float main_h = (std::max)(160.f * s, workspace.y + workspace.h - main_y);
+    const float rail_w = (compact ? 196.f : 226.f) * s;
+    const float col_gap = (compact ? 12.f : 16.f) * s;
+
+    L.module_rail = {workspace.x, main_y, rail_w, main_h};
+    L.body = {workspace.x + rail_w + col_gap, main_y,
+              (std::max)(320.f * s, workspace.w - rail_w - col_gap), main_h};
+
+    const float rpad = (compact ? 10.f : 12.f) * s;
+    const float tab_h = (compact ? 40.f : 46.f) * s;
+    const float tab_y0 = L.module_rail.y + (compact ? 34.f : 40.f) * s;
     for (int i = 0; i < kLogosSubTabCount; ++i) {
-        L.subtab_pills[static_cast<size_t>(i)] = {workspace.x + static_cast<float>(i) * (tab_w + 10.f * s), tab_y,
-                                                  tab_w, tab_h};
+        L.subtab_pills[static_cast<size_t>(i)] = {
+            L.module_rail.x + rpad,
+            tab_y0 + static_cast<float>(i) * (tab_h + 8.f * s),
+            L.module_rail.w - rpad * 2.f,
+            tab_h,
+        };
     }
+    const float res_rail_y = tab_y0 + static_cast<float>(kLogosSubTabCount) * (tab_h + 8.f * s) + 12.f * s;
+    const float res_rail_h = (std::max)(64.f * s, L.module_rail.y + L.module_rail.h - res_rail_y - rpad);
+    L.reserved_rail_card = {L.module_rail.x + rpad, res_rail_y, L.module_rail.w - rpad * 2.f, res_rail_h};
 
-    const float body_y = tab_y + tab_h + (compact ? 10.f : 14.f) * s;
-    L.body = {workspace.x, body_y, workspace.w, (std::max)(120.f * s, workspace.y + workspace.h - body_y)};
-
-    // Gold subtab: top 2 summary cards + bottom 9-digit editor card
-    const float top_h = (compact ? 124.f : 150.f) * s;
-    const auto top_split = shell::split_two_col({L.body.x, L.body.y, L.body.w, top_h}, 0.50f, (compact ? 14.f : 20.f) * s);
+    // 3. Gold subtab: compact single-row telemetry + compact Trainer GP row + reserved extension card below
+    const float tele_h = (compact ? 48.f : 56.f) * s;
+    const auto top_split = shell::split_two_col({L.body.x, L.body.y, L.body.w, tele_h}, 0.54f, (compact ? 10.f : 12.f) * s);
     L.live_card = top_split.left;
     L.disk_card = top_split.right;
 
-    const float ed_y = L.body.y + top_h + (compact ? 12.f : 16.f) * s;
-    L.editor_card = {L.body.x, ed_y, L.body.w, (std::max)(180.f * s, L.body.y + L.body.h - ed_y)};
+    const float ed_y = L.body.y + tele_h + (compact ? 10.f : 12.f) * s;
+    const float ed_h = (compact ? 236.f : 268.f) * s;
+    L.editor_card = {L.body.x, ed_y, L.body.w, (std::min)(ed_h, (std::max)(170.f * s, L.body.y + L.body.h - ed_y))};
 
-    const float pad = (compact ? 16.f : 24.f) * s;
+    const float pad = (compact ? 14.f : 18.f) * s;
     const float inner_w = L.editor_card.w - pad * 2.f;
-    const float d_gap = 8.f * s;
+
+    // Quick trainer preset row (+100k, +1M, +10M, Max 999M, Reset)
+    const float p_gap = 8.f * s;
+    const float p_w = (inner_w - 4.f * p_gap) / 5.f;
+    const float p_h = (compact ? 28.f : 32.f) * s;
+    const float p_y = L.editor_card.y + (compact ? 42.f : 48.f) * s;
+    for (int i = 0; i < 5; ++i) {
+        L.gold_preset_btns[static_cast<size_t>(i)] = {L.editor_card.x + pad + static_cast<float>(i) * (p_w + p_gap),
+                                                      p_y, p_w, p_h};
+    }
+
+    // Compact 9-digit stepper row
+    const float d_gap = 6.f * s;
     const float d_w = (inner_w - 8.f * d_gap) / 9.f;
-    const float d_h = (compact ? 58.f : 72.f) * s;
-    const float d_y = L.editor_card.y + (compact ? 54.f : 68.f) * s;
+    const float d_h = (compact ? 44.f : 52.f) * s;
+    const float d_y = p_y + p_h + (compact ? 10.f : 12.f) * s;
     for (int i = 0; i < 9; ++i) {
         L.digit_boxes[static_cast<size_t>(i)] = {L.editor_card.x + pad + static_cast<float>(i) * (d_w + d_gap), d_y,
                                                  d_w, d_h};
     }
 
-    const float b_gap = 10.f * s;
+    // 6 control buttons below status line
+    const float b_gap = 8.f * s;
     const float b_w = (inner_w - 5.f * b_gap) / 6.f;
-    const float b_h = (compact ? 38.f : 44.f) * s;
-    const float b_y = d_y + d_h + (compact ? 48.f : 58.f) * s;
+    const float b_h = (compact ? 32.f : 36.f) * s;
+    const float b_y = d_y + d_h + (compact ? 36.f : 42.f) * s;
     for (int i = 0; i < 6; ++i) {
         L.gold_btns[static_cast<size_t>(i)] = {L.editor_card.x + pad + static_cast<float>(i) * (b_w + b_gap), b_y, b_w,
                                                b_h};
     }
 
-    // Stacks subtab: two-column layout
-    const auto st_split = shell::split_two_col(L.body, 0.52f, (compact ? 14.f : 20.f) * s);
+    // Reserved space below Gold card for future same-group trainer entries (Ether Crystals, Bonus EXP, etc.)
+    const float gres_y = L.editor_card.y + L.editor_card.h + (compact ? 10.f : 12.f) * s;
+    const float gres_h = (std::max)(48.f * s, L.body.y + L.body.h - gres_y);
+    L.gold_reserved_card = {L.body.x, gres_y, L.body.w, gres_h};
+
+    // 4. Stacks subtab: compact Category + Search toolbar + two-column high-density list & editor
+    const float stb_h = (compact ? 32.f : 36.f) * s;
+    L.stack_toolbar = {L.body.x, L.body.y, L.body.w, stb_h};
+    const float scat_w = (compact ? 132.f : 152.f) * s;
+    const float sclr_w = (compact ? 54.f : 64.f) * s;
+    const float sgap = 8.f * s;
+    L.stack_cat_pill = {L.body.x, L.body.y, scat_w, stb_h};
+    L.stack_search_box = {L.body.x + scat_w + sgap, L.body.y,
+                          (std::max)(120.f * s, L.body.w - scat_w - sclr_w - sgap * 2.f), stb_h};
+    L.stack_clear_btn = {L.stack_search_box.x + L.stack_search_box.w + sgap, L.body.y, sclr_w, stb_h};
+
+    const float st_y = L.body.y + stb_h + (compact ? 8.f : 10.f) * s;
+    const float st_h = (std::max)(120.f * s, L.body.y + L.body.h - st_y);
+    const auto st_split = shell::split_two_col({L.body.x, st_y, L.body.w, st_h}, 0.54f, (compact ? 12.f : 16.f) * s);
     L.stacks_left = st_split.left;
     L.stacks_right = st_split.right;
 
-    const float spad = (compact ? 14.f : 18.f) * s;
-    const float shdr = (compact ? 34.f : 40.f) * s;
+    const float spad = (compact ? 12.f : 16.f) * s;
+    const float shdr = (compact ? 30.f : 34.f) * s;
     L.stacks_list = shell::compute_list_metrics(
         {L.stacks_left.x + spad, L.stacks_left.y + spad + shdr, L.stacks_left.w - spad * 2.f,
          (std::max)(80.f * s, L.stacks_left.h - spad * 2.f - shdr)},
-        (compact ? 42.f : 48.f) * s, 4.f * s);
+        (compact ? 38.f : 44.f) * s, 4.f * s);
 
     const float rw = L.stacks_right.w - spad * 2.f;
-    const float bh = (compact ? 36.f : 40.f) * s;
+    const float bh = (compact ? 32.f : 36.f) * s;
     const float r3_y = L.stacks_right.y + L.stacks_right.h - spad - bh;
     const float r2_y = r3_y - bh - 8.f * s;
     const float r1_y = r2_y - bh - 8.f * s;
     const float third = (rw - 16.f * s) / 3.f;
     const float half = (rw - 8.f * s) * 0.5f;
 
-    L.minus_btn        = {L.stacks_right.x + spad, r1_y, third, bh};
-    L.step_btn         = {L.minus_btn.x + third + 8.f * s, r1_y, third, bh};
-    L.plus_btn         = {L.step_btn.x + third + 8.f * s, r1_y, third, bh};
-    L.fill_cap_btn     = {L.stacks_right.x + spad, r2_y, half, bh};
-    L.override_cap_btn = {L.stacks_right.x + spad + half + 8.f * s, r2_y, half, bh};
+    L.minus_btn         = {L.stacks_right.x + spad, r1_y, third, bh};
+    L.step_btn          = {L.minus_btn.x + third + 8.f * s, r1_y, third, bh};
+    L.plus_btn          = {L.step_btn.x + third + 8.f * s, r1_y, third, bh};
+    L.fill_cap_btn      = {L.stacks_right.x + spad, r2_y, half, bh};
+    L.override_cap_btn  = {L.stacks_right.x + spad + half + 8.f * s, r2_y, half, bh};
     L.stack_confirm_btn = {L.stacks_right.x + spad, r3_y, half, bh};
     L.stack_undo_btn    = {L.stacks_right.x + spad + half + 8.f * s, r3_y, half, bh};
     return L;
@@ -235,8 +307,45 @@ public:
     const ::alvis::bag::Plan& staged_stack_plan() const { return staged_plan_; }
     const ::alvis::bag::Plan& undo_stack_plan() const { return undo_plan_; }
     bool has_stack_undo() const { return !undo_plan_.lines.empty(); }
+    int stack_cat_index() const { return stack_cat_idx_; }
+    uint32_t stack_cat_code() const { return kStackCategories[static_cast<size_t>(stack_cat_idx_)].code; }
+    const std::string& stack_search_text() const { return stack_search_; }
+    bool stack_search_typing() const { return stack_search_typing_; }
     const std::string& notice(bool en) const { return en ? notice_en_ : notice_zh_; }
     bool notice_warn() const { return notice_warn_; }
+
+    void set_stack_search_typing(bool on) { stack_search_typing_ = on; }
+
+    void set_stack_search_text(std::string text) {
+        stack_search_ = std::move(text);
+        selected_row_ = 0;
+        scroll_top_ = 0;
+    }
+
+    bool apply_stack_search_keys(const std::string& keys) {
+        if (keys.empty()) return false;
+        for (char ch : keys) {
+            if (ch == '\b') {
+                if (!stack_search_.empty()) {
+                    size_t n = stack_search_.size() - 1;
+                    while (n > 0 && (static_cast<uint8_t>(stack_search_[n]) & 0xC0u) == 0x80u) --n;
+                    stack_search_.resize(n);
+                }
+            } else if (static_cast<unsigned char>(ch) >= 0x20u && stack_search_.size() < 64) {
+                stack_search_.push_back(ch);
+            }
+        }
+        selected_row_ = 0;
+        scroll_top_ = 0;
+        return true;
+    }
+
+    void cycle_stack_category(int step = 1) {
+        const int n = static_cast<int>(kStackCategories.size());
+        stack_cat_idx_ = ((stack_cat_idx_ + step) % n + n) % n;
+        selected_row_ = 0;
+        scroll_top_ = 0;
+    }
 
     static uint32_t step_amount(int idx) { return idx == 0 ? 1u : idx == 1 ? 10u : 100u; }
 
@@ -285,10 +394,19 @@ public:
     void rebuild_stack_rows(const ::alvis::bag::Catalog& catalog, const ::alvis::bag::Holdings& stock,
                             bool english, int visible_rows) {
         const uint32_t prev = selected_item_id();
+        const uint32_t want_cat = stack_cat_code();
+        const std::string needle = ::alvis::bag::fold(stack_search_);
         stack_rows_.clear();
         for (const auto& [id, item] : catalog) {
             const auto& st = ::alvis::bag::lookup(stock, id);
             if (!is_stack_editable(item, st)) continue;
+            if (want_cat && item.category != want_cat) continue;
+            if (!needle.empty()) {
+                const bool match_kw = !item.keywords.empty() && item.keywords.find(needle) != std::string::npos;
+                const bool match_nm = ::alvis::bag::fold(item.name.cn).find(needle) != std::string::npos ||
+                                      ::alvis::bag::fold(item.name.en).find(needle) != std::string::npos;
+                if (!match_kw && !match_nm) continue;
+            }
             stack_rows_.push_back(id);
         }
         std::stable_sort(stack_rows_.begin(), stack_rows_.end(), [&](uint32_t a, uint32_t b) {
@@ -532,6 +650,7 @@ public:
     }
 
     void on_leave_section() {
+        stack_search_typing_ = false;
         cancel_stack_review();
         undo_plan_ = {};
     }
@@ -540,6 +659,9 @@ private:
     bool edits_unlocked_ = false;  // STRICT DEFAULT: OFF
     LogosSubTab subtab_ = LogosSubTab::Gold;
     StackEditPhase stack_phase_ = StackEditPhase::Browse;
+    int stack_cat_idx_ = 0;
+    std::string stack_search_;
+    bool stack_search_typing_ = false;
     std::vector<uint32_t> stack_rows_;
     int selected_row_ = 0;
     int scroll_top_ = 0;

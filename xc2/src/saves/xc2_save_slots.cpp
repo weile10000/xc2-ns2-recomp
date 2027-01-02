@@ -35,6 +35,7 @@
 #include "ui/xc2_atlas_cache.h"
 #include "ui/xc2_quick_hub.h"
 #include "ui/xc2_sdf_widgets.h"
+#include "ui/xc2_ui_sfx.h"
 #include "xc2_game_state.h"
 #include "xc2_party_logic.h"
 
@@ -714,6 +715,11 @@ void wrap_game_applet_update(::Ctx* c) {
                         on_title ? 1 : 0, static_cast<unsigned long long>(guard), busy ? 1 : 0);
             }
         }
+    }
+
+    // Flush queued official XC2 Menu SE cues cleanly on the guest thread (works on Title Screen & In-Game).
+    if (mb && c) {
+        xc2::ui::sfx::flush_guest(c, mb);
     }
 
     if (g.orig_applet_update) g.orig_applet_update(c);
@@ -2706,6 +2712,7 @@ bool on_input_module(const xc2::ui::HubInputEvent& ev, const nxrt::gfx::RectF& b
                 }
             }
             if (ev.cancel) {
+                xc2::ui::sfx::play(xc2::ui::sfx::Cue::Cancel);
                 s.confirm = ConfirmKind::None;
                 s.hovered_dialog_btn = -1;
                 return true;
@@ -2714,6 +2721,7 @@ bool on_input_module(const xc2::ui::HubInputEvent& ev, const nxrt::gfx::RectF& b
             if (ev.confirm) chosen = s.dialog_focus_idx;
             if (ev.mouse_click && ev.mouse_in_safe) {
                 if (!nxrt::gfx::point_in_rect(ev.mouse_x, ev.mouse_y, L.dialog3_box)) {
+                    xc2::ui::sfx::play(xc2::ui::sfx::Cue::Cancel);
                     s.confirm = ConfirmKind::None;
                     s.hovered_dialog_btn = -1;
                     return true;
@@ -2725,16 +2733,19 @@ bool on_input_module(const xc2::ui::HubInputEvent& ev, const nxrt::gfx::RectF& b
                 }
             }
             if (chosen == 2) {
+                xc2::ui::sfx::play(xc2::ui::sfx::Cue::Cancel);
                 s.confirm = ConfirmKind::None;
                 s.hovered_dialog_btn = -1;
                 return true;
             } else if (chosen == 0) {
                 if (!can_autosave) {
+                    xc2::ui::sfx::play(xc2::ui::sfx::Cue::Error);
                     xc2::ui::push_toast("无法保存至自动槽",
                                         !s.save_gate.allowed ? s.save_gate.reason : "5 个自动槽位均已锁定",
                                         0xF5B942FFu, 3.2f);
                     return true;
                 }
+                xc2::ui::sfx::play(xc2::ui::sfx::Cue::Confirm);
                 const std::string slot_id = pick_next_autosave_slot_locked(s);
                 std::string label = "自动保存";
                 for (const auto& e : s.auto_slots) {
@@ -2761,6 +2772,7 @@ bool on_input_module(const xc2::ui::HubInputEvent& ev, const nxrt::gfx::RectF& b
             }
         }
         if (ev.cancel) {
+            xc2::ui::sfx::play(xc2::ui::sfx::Cue::Cancel);
             s.confirm = ConfirmKind::None;
             s.hovered_dialog_btn = -1;
             return true;
@@ -2771,12 +2783,14 @@ bool on_input_module(const xc2::ui::HubInputEvent& ev, const nxrt::gfx::RectF& b
                 do_confirm = true;
             } else if (nxrt::gfx::point_in_rect(ev.mouse_x, ev.mouse_y, L.dialog_cancel_btn) ||
                        !nxrt::gfx::point_in_rect(ev.mouse_x, ev.mouse_y, L.dialog_box)) {
+                xc2::ui::sfx::play(xc2::ui::sfx::Cue::Cancel);
                 s.confirm = ConfirmKind::None;
                 s.hovered_dialog_btn = -1;
                 return true;
             }
         }
         if (do_confirm) {
+            xc2::ui::sfx::play(xc2::ui::sfx::Cue::Confirm);
             const ConfirmKind kind = s.confirm;
             const std::string tid = s.confirm_target_id;
             const std::string tlbl = s.confirm_target_label;
@@ -2809,12 +2823,14 @@ bool on_input_module(const xc2::ui::HubInputEvent& ev, const nxrt::gfx::RectF& b
         s.dragging_scrollbar = false;
         s.dbl_click.reset();
         ensure_visible_thumbs_loaded_locked(s);
+        xc2::ui::sfx::play(xc2::ui::sfx::Cue::Tab);
     } else if (ev.right) {
         s.pane = static_cast<SubPane>((static_cast<int>(s.pane) + 1) % 3);
         s.wheel_accum = 0.f;
         s.dragging_scrollbar = false;
         s.dbl_click.reset();
         ensure_visible_thumbs_loaded_locked(s);
+        xc2::ui::sfx::play(xc2::ui::sfx::Cue::Tab);
     }
 
     const int pi = static_cast<int>(s.pane);
@@ -2824,10 +2840,12 @@ bool on_input_module(const xc2::ui::HubInputEvent& ev, const nxrt::gfx::RectF& b
         s.selected_idx[pi] = (s.selected_idx[pi] + n - 1) % n;
         clamp_selection_locked(s, pi);
         ensure_visible_thumbs_loaded_locked(s);
+        xc2::ui::sfx::play(xc2::ui::sfx::Cue::Cursor);
     } else if (ev.down && n > 0) {
         s.selected_idx[pi] = (s.selected_idx[pi] + 1) % n;
         clamp_selection_locked(s, pi);
         ensure_visible_thumbs_loaded_locked(s);
+        xc2::ui::sfx::play(xc2::ui::sfx::Cue::Cursor);
     }
 
     // 2b. Mouse wheel scrolling linked directly to list viewport & scrollbar thumb.
@@ -2895,6 +2913,7 @@ bool on_input_module(const xc2::ui::HubInputEvent& ev, const nxrt::gfx::RectF& b
                     s.dragging_scrollbar = false;
                     s.dbl_click.reset();
                     ensure_visible_thumbs_loaded_locked(s);
+                    xc2::ui::sfx::play(xc2::ui::sfx::Cue::Tab);
                 }
             }
         }
@@ -2907,13 +2926,16 @@ bool on_input_module(const xc2::ui::HubInputEvent& ev, const nxrt::gfx::RectF& b
                 if (ev.mouse_click) {
                     s.selected_idx[pi] = idx;
                     clamp_selection_locked(s, pi);
+                    xc2::ui::sfx::play(xc2::ui::sfx::Cue::Cursor);
                     if (s.dbl_click.register_click(idx, ev.now_sec)) {
                         const auto& slot = vec[static_cast<size_t>(idx)];
                         if (slot.occupied) {
+                            xc2::ui::sfx::play(xc2::ui::sfx::Cue::Confirm);
                             s.confirm = ConfirmKind::LoadSlot;
                             s.confirm_target_id = slot.id;
                             s.confirm_target_label = slot.label;
                         } else if (s.pane == SubPane::Manual && !s.env.on_title_screen) {
+                            xc2::ui::sfx::play(xc2::ui::sfx::Cue::Confirm);
                             // Double-click empty manual slot -> direct new save (in-game only).
                             start_save_to_slot_locked(s, slot.id, slot.label, false, "");
                         }
@@ -2926,6 +2948,7 @@ bool on_input_module(const xc2::ui::HubInputEvent& ev, const nxrt::gfx::RectF& b
             if (nxrt::gfx::point_in_rect(ev.mouse_x, ev.mouse_y, L.action_btn[i])) {
                 s.hovered_action = i;
                 if (ev.mouse_click) {
+                    xc2::ui::sfx::play(xc2::ui::sfx::Cue::Confirm);
                     trigger_action_for_selected_locked(s, i);
                 }
             }
@@ -2938,14 +2961,17 @@ bool on_input_module(const xc2::ui::HubInputEvent& ev, const nxrt::gfx::RectF& b
         if (has_sel) {
             const auto& slot = vec[static_cast<size_t>(s.selected_idx[pi])];
             if (slot.occupied) {
+                xc2::ui::sfx::play(xc2::ui::sfx::Cue::Confirm);
                 s.confirm = ConfirmKind::LoadSlot;
                 s.confirm_target_id = slot.id;
                 s.confirm_target_label = slot.label;
             } else if (s.pane == SubPane::Manual && !s.env.on_title_screen) {
+                xc2::ui::sfx::play(xc2::ui::sfx::Cue::Confirm);
                 start_save_to_slot_locked(s, slot.id, slot.label, false, "");
             }
         }
     } else if (ev.action_x) {
+        xc2::ui::sfx::play(xc2::ui::sfx::Cue::Confirm);
         if (s.pane == SubPane::Manual) {
             trigger_action_for_selected_locked(s, 0);
         } else if (s.pane == SubPane::AutoSave) {

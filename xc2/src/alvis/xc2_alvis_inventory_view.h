@@ -97,7 +97,7 @@ inline void draw_inventory_workspace(const nxrt::gfx::CanvasBuildCtx& c, const R
     const std::string srt_lbl = (english ? "Sort: " : "排序：") + std::string(sort_label(ctrl.query().sort, english));
     theme::draw_pill(c, L.cat_pill, sc, alpha, cat_lbl.c_str(), ctrl.query().category != 0, content_focus && fz == 1 && sc_cur == 0);
     theme::draw_pill(c, L.filter_pill, sc, alpha, flt_lbl.c_str(), ctrl.query().filter != ::alvis::bag::Filter::Owned, content_focus && fz == 1 && sc_cur == 1);
-    theme::draw_pill(c, L.sort_pill, sc, alpha, srt_lbl.c_str(), ctrl.query().sort != ::alvis::bag::Sort::Id, content_focus && fz == 1 && sc_cur == 2);
+    theme::draw_pill(c, L.sort_pill, sc, alpha, srt_lbl.c_str(), ctrl.query().sort != ::alvis::bag::Sort::Newest, content_focus && fz == 1 && sc_cur == 2);
 
     // Search box (highlights in cyan/gold while typing Pinyin or keywords)
     if (ctrl.search_typing() || (content_focus && fz == 1 && sc_cur == 3)) {
@@ -329,6 +329,61 @@ inline void draw_inventory_workspace(const nxrt::gfx::CanvasBuildCtx& c, const R
             }
             c.text(rx, y, 13.5f * sc, theme::with_alpha(theme::kCyan, alpha), own_s.c_str());
             y += 28.f * sc;
+        }
+
+        // Pouch favorites for active party Drivers & engaged Blades (Category 10)
+        if (item.category == 10u && db) {
+            if (auto pit = db->shops.pouch_items.find(item.id); pit != db->shops.pouch_items.end()) {
+                using Match = guide::world::PouchPreferences::Match;
+                std::string fav_names, cat_names;
+                auto append_match = [&](uint32_t oid, Match m) {
+                    if (m == Match::None) return;
+                    auto& dst = (m == Match::Item) ? fav_names : cat_names;
+                    if (!dst.empty()) dst += english ? ", " : "、";
+                    dst += detail::resolve_wearer_name(db, live, oid, english);
+                };
+                for (uint16_t did : live.active_party_drivers) {
+                    if (!did) continue;
+                    if (auto dit = db->driver_preferences.find(did); dit != db->driver_preferences.end()) {
+                        append_match(did, dit->second.match(pit->second));
+                    }
+                    if (auto ds = live.driver_status.find(did); ds != live.driver_status.end()) {
+                        for (uint16_t bid : ds->second.blades) {
+                            if (!bid) continue;
+                            if (auto bs = live.blade_status.find(bid); bs != live.blade_status.end()) {
+                                append_match(bid, bs->second.preferences.match(pit->second));
+                            }
+                        }
+                    }
+                }
+                c.text(rx, y, 13.5f * sc, theme::with_alpha(theme::kCyan, alpha),
+                       english ? "Active Party Pouch Preferences" : "出战队伍喜爱度（御刃者 / 异刃）");
+                y += 22.f * sc;
+                const std::string fav_line = (english ? "★ Favorite Item: " : "★ 最爱物品：") +
+                                             (fav_names.empty() ? "—" : fav_names);
+                const std::string cat_line = (english ? "♥ Liked Category: " : "♥ 喜爱品类：") +
+                                             (cat_names.empty() ? "—" : cat_names);
+                const auto fl = ui::sdf::wrap_two_lines_measured(
+                    fav_line, rw, english,
+                    [&](const std::string& s) { return ui::sdf::text_width(c, 13.5f * sc, s.c_str()); });
+                c.text(rx, y, 13.5f * sc, theme::with_alpha(fav_names.empty() ? theme::kDim : theme::kGoldBright, alpha),
+                       fl.first.c_str());
+                y += 21.f * sc;
+                if (!fl.second.empty()) {
+                    c.text(rx, y, 13.5f * sc, theme::with_alpha(theme::kGoldBright, alpha), fl.second.c_str());
+                    y += 21.f * sc;
+                }
+                const auto cl = ui::sdf::wrap_two_lines_measured(
+                    cat_line, rw, english,
+                    [&](const std::string& s) { return ui::sdf::text_width(c, 13.5f * sc, s.c_str()); });
+                c.text(rx, y, 13.5f * sc, theme::with_alpha(cat_names.empty() ? theme::kDim : theme::kCyan, alpha),
+                       cl.first.c_str());
+                y += 21.f * sc;
+                if (!cl.second.empty()) {
+                    c.text(rx, y, 13.5f * sc, theme::with_alpha(theme::kCyan, alpha), cl.second.c_str());
+                    y += 21.f * sc;
+                }
+            }
         }
 
         // Bulk sell summary preview when in SellSelect

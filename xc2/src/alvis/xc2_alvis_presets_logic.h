@@ -40,8 +40,8 @@ constexpr int kPresetsSubTabCount = 2;
 
 inline const char* presets_subtab_label(PresetsSubTab tab, bool english) {
     return tab == PresetsSubTab::TeamLoadouts
-               ? (english ? "Equipment Loadouts" : "全队装备预设")
-               : (english ? "Dynamic Party Presets" : "动态队伍预设");
+               ? (english ? "Gear Only (Legacy)" : "纯装备快照")
+               : (english ? "Party Snapshots" : "完整队伍预设");
 }
 
 inline Rect2D compute_presets_subtab_pill(const Rect2D& workspace, int idx, float sc, bool compact) {
@@ -70,6 +70,9 @@ struct PresetsLayout {
     Rect2D dup_or_undo_btn{};
     Rect2D del_btn{};
     shell::ListMetrics list{};
+    // Right card visual/detail toggle pill + structured party preview area
+    Rect2D detail_toggle_btn{};
+    Rect2D visual_detail_area{};
     // Right card scope toggles (for Dynamic Party Presets)
     std::array<Rect2D, 4> scope_pills{};
     // Right card primary/secondary review & consumable action buttons
@@ -83,17 +86,18 @@ struct PresetsLayout {
 inline PresetsLayout compute_presets_layout(const Rect2D& body, float sc, bool compact) {
     PresetsLayout L{};
     const float s = sc > 0.01f ? sc : 1.0f;
-    const float gap = (compact ? 14.f : 20.f) * s;
-    const auto split = shell::split_two_col(body, 0.41f, gap);
+    const float gap = (compact ? 14.f : 18.f) * s;
+    // F2 Save Manager inspired split: Left 52% visual party snapshot cards, Right 48% selected party details & restore
+    const auto split = shell::split_two_col(body, 0.52f, gap);
     L.left_card = split.left;
     L.right_card = split.right;
 
-    const float pad = (compact ? 14.f : 20.f) * s;
-    const float inner_lw = (std::max)(120.f * s, L.left_card.w - pad * 2.f);
+    const float pad = (compact ? 14.f : 18.f) * s;
+    const float inner_lw = (std::max)(160.f * s, L.left_card.w - pad * 2.f);
     const float inner_rw = (std::max)(160.f * s, L.right_card.w - pad * 2.f);
 
     // Left toolbar: Save New | Overwrite | Duplicate/Undo | Delete
-    const float tb_y = L.left_card.y + (compact ? 46.f : 54.f) * s;
+    const float tb_y = L.left_card.y + (compact ? 44.f : 50.f) * s;
     const float tb_h = (compact ? 30.f : 34.f) * s;
     const float tb_gap = 6.f * s;
     const float btn_w = (inner_lw - 3.f * tb_gap) * 0.25f;
@@ -102,16 +106,32 @@ inline PresetsLayout compute_presets_layout(const Rect2D& body, float sc, bool c
     L.dup_or_undo_btn = {L.overwrite_btn.x + btn_w + tb_gap, tb_y, btn_w, tb_h};
     L.del_btn         = {L.dup_or_undo_btn.x + btn_w + tb_gap, tb_y, btn_w, tb_h};
 
-    const float list_y = tb_y + tb_h + (compact ? 12.f : 16.f) * s;
-    const float list_h = (std::max)(80.f * s, L.left_card.y + L.left_card.h - list_y - pad);
-    L.list = shell::compute_list_metrics({L.left_card.x + pad, list_y, inner_lw, list_h},
-                                         (compact ? 58.f : 68.f) * s, (compact ? 6.f : 8.f) * s);
+    const float list_y = tb_y + tb_h + (compact ? 10.f : 14.f) * s;
+    const float list_h = (std::max)(100.f * s, L.left_card.y + L.left_card.h - list_y - pad);
+    L.list = shell::compute_list_metrics({L.left_card.x + pad, list_y, inner_lw - 8.f * s, list_h},
+                                         (compact ? 94.f : 108.f) * s, (compact ? 7.f : 9.f) * s);
 
-    // Right card: 4 scope toggle pills in 2x2 grid under header
-    const float sc_y = L.right_card.y + (compact ? 62.f : 74.f) * s;
-    const float sc_h = (compact ? 30.f : 34.f) * s;
+    // Right card header detail toggle pill (Squad Visual vs Gear/Arts Breakdown)
+    const float dt_w = (compact ? 116.f : 132.f) * s;
+    const float dt_h = (compact ? 26.f : 30.f) * s;
+    L.detail_toggle_btn = {L.right_card.x + L.right_card.w - pad - dt_w,
+                           L.right_card.y + (compact ? 12.f : 14.f) * s, dt_w, dt_h};
+
+    // Bottom action area on right card (Scope 2x2 + Primary/Cancel + Consumables strip)
+    const float act_h = (compact ? 32.f : 36.f) * s;
+    const float act_y2 = L.right_card.y + L.right_card.h - pad - act_h;
+    const float act_y1 = act_y2 - act_h - (compact ? 18.f : 22.f) * s;
+    const float half_w = (inner_rw - 10.f * s) * 0.5f;
+    L.primary_btn = {L.right_card.x + pad, act_y1, half_w, act_h};
+    L.cancel_btn  = {L.right_card.x + pad + half_w + 10.f * s, act_y1, half_w, act_h};
+    L.pouch_btn   = {L.right_card.x + pad, act_y2, half_w, act_h};
+    L.chip_btn    = {L.right_card.x + pad + half_w + 10.f * s, act_y2, half_w, act_h};
+
+    // Scope toggle 2x2 grid sits cleanly above Primary action buttons
+    const float sc_h = (compact ? 28.f : 31.f) * s;
     const float sc_gap = 8.f * s;
     const float sc_w = (inner_rw - sc_gap) * 0.5f;
+    const float sc_y = act_y1 - 2.f * sc_h - 6.f * s - (compact ? 10.f : 12.f) * s;
     for (int i = 0; i < 4; ++i) {
         const int col = i % 2;
         const int row = i / 2;
@@ -123,20 +143,12 @@ inline PresetsLayout compute_presets_layout(const Rect2D& body, float sc, bool c
         };
     }
 
-    // Bottom action row(s) on right card
-    const float act_h = (compact ? 36.f : 42.f) * s;
-    const float act_y2 = L.right_card.y + L.right_card.h - pad - act_h;
-    const float act_y1 = act_y2 - act_h - 8.f * s;
-    const float half_w = (inner_rw - 10.f * s) * 0.5f;
-    L.primary_btn = {L.right_card.x + pad, act_y1, half_w, act_h};
-    L.cancel_btn  = {L.right_card.x + pad + half_w + 10.f * s, act_y1, half_w, act_h};
-    L.pouch_btn   = {L.right_card.x + pad, act_y2, half_w, act_h};
-    L.chip_btn    = {L.right_card.x + pad + half_w + 10.f * s, act_y2, half_w, act_h};
-
-    const float det_y = sc_y + 2.f * (sc_h + 6.f * s) + (compact ? 10.f : 14.f) * s;
-    const float det_h = (std::max)(60.f * s, act_y1 - det_y - 10.f * s);
+    // Upper visual detail / review viewport on right card (between header status and scope toggles)
+    const float det_y = L.right_card.y + (compact ? 60.f : 68.f) * s;
+    const float det_h = (std::max)(80.f * s, sc_y - det_y - (compact ? 22.f : 26.f) * s);
+    L.visual_detail_area = {L.right_card.x + pad, det_y, inner_rw, det_h};
     L.detail_list = shell::compute_list_metrics({L.right_card.x + pad, det_y, inner_rw, det_h},
-                                                (compact ? 28.f : 32.f) * s, 4.f * s);
+                                                (compact ? 26.f : 30.f) * s, 4.f * s);
     return L;
 }
 
@@ -236,6 +248,11 @@ public:
     int selected() const { return selected_; }
     int scroll_top() const { return scroll_top_; }
     int detail_scroll() const { return detail_scroll_; }
+    bool show_gear_detail() const { return show_gear_detail_; }
+    void toggle_gear_detail() {
+        show_gear_detail_ = !show_gear_detail_;
+        detail_scroll_ = 0;
+    }
     const party_presets::Scope& scope() const { return scope_; }
     const party_presets::Restore& plan() const { return plan_; }
     bool has_appearance_plan() const { return has_appearance_plan_; }
@@ -558,6 +575,7 @@ private:
     int selected_ = 0;
     int scroll_top_ = 0;
     int detail_scroll_ = 0;
+    bool show_gear_detail_ = false;
     double expires_at_sec_ = 0.0;
     size_t verified_steps_ = 0;
     formation::Result run_result_ = formation::Result::Idle;

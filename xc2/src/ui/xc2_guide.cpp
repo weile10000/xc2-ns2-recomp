@@ -3,6 +3,7 @@
 // 3+3 grouped tab routing, and shared CodexStore synchronization.
 #include "ui/xc2_guide.h"
 #include "ui/xc2_guide_internal.h"
+#include "ui/xc2_ui_sfx.h"
 #include "xc2_nav_overlay.h"
 #include "nxrt/log.h"
 
@@ -417,27 +418,38 @@ bool WorldPanel::input(const Event &e, Rect r, float s) {
 
     if (!vp.pure_view()) {
         if (e.tab_prev) {
+            ui::sfx::play(ui::sfx::Cue::Tab);
             switch_mode(ui::studio_logic::next_codex_mode(mode, -1));
             return false;
         }
         if (e.tab_next || e.action_l) {
+            ui::sfx::play(ui::sfx::Cue::Tab);
             switch_mode(ui::studio_logic::next_codex_mode(mode, 1));
             return false;
         }
         if (mode != 6 && clicked(w.free_view_btn)) {
+            ui::sfx::play(ui::sfx::Cue::Confirm);
             set_free_view(!free_view);
             return false;
         }
-        if (clicked(w.blades))    { switch_mode(4); return false; }
-        if (clicked(w.drivers))   { switch_mode(3); return false; }
-        if (clicked(w.weapons))   { switch_mode(5); return false; }
-        if (clicked(w.monsters))  { switch_mode(0); return false; }
-        if (clicked(w.drops))     { switch_mode(1); return false; }
-        if (clicked(w.gathering)) { switch_mode(2); return false; }
-        if (clicked(w.shops))     { switch_mode(8); return false; }
-        if (clicked(w.quests))    { switch_mode(9); return false; }
-        if (clicked(w.talks))     { switch_mode(7); return false; }
-        if (clicked(w.lessons))   { switch_mode(6); return false; }
+        if (clicked(w.blades))    { ui::sfx::play(ui::sfx::Cue::Tab); switch_mode(4); return false; }
+        if (clicked(w.drivers))   { ui::sfx::play(ui::sfx::Cue::Tab); switch_mode(3); return false; }
+        if (clicked(w.weapons))   { ui::sfx::play(ui::sfx::Cue::Tab); switch_mode(5); return false; }
+        if (clicked(w.monsters))  { ui::sfx::play(ui::sfx::Cue::Tab); switch_mode(0); return false; }
+        if (clicked(w.drops))     { ui::sfx::play(ui::sfx::Cue::Tab); switch_mode(1); return false; }
+        if (clicked(w.gathering)) { ui::sfx::play(ui::sfx::Cue::Tab); switch_mode(2); return false; }
+        if (clicked(w.shops))     { ui::sfx::play(ui::sfx::Cue::Tab); switch_mode(8); return false; }
+        if (clicked(w.quests))    { ui::sfx::play(ui::sfx::Cue::Tab); switch_mode(9); return false; }
+        if (clicked(w.talks))     { ui::sfx::play(ui::sfx::Cue::Tab); switch_mode(7); return false; }
+        if (clicked(w.lessons))   { ui::sfx::play(ui::sfx::Cue::Tab); switch_mode(6); return false; }
+    }
+
+    if (e.up || e.down || e.left || e.right || std::fabs(e.mouse_wheel_y) > 0.001f) {
+        ui::sfx::play(ui::sfx::Cue::Cursor);
+    } else if (e.confirm || e.mouse_click) {
+        ui::sfx::play(ui::sfx::Cue::Confirm);
+    } else if (e.cancel) {
+        ui::sfx::play(ui::sfx::Cue::Cancel);
     }
 
     if (mode == 9) {
