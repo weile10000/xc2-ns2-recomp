@@ -549,20 +549,26 @@ inline void draw_party_page(const nxrt::gfx::CanvasBuildCtx& c, const shell::She
                theme::with_alpha(theme::kCyan, alpha), meta_buf);
 
         std::string state_line =
-            vm.is_torna    ? (english ? "Torna · Read-only" : "黄金之国伊拉 · 只读")
-            : !vm.in_game  ? (english ? "Title Save Preview · Read-only" : "标题画面存档预览 · 只读")
-            : gate.editable() ? (english ? "Live Field · Party Swap Ready" : "大地图实时同步 · 可编成换位")
+            !vm.in_game       ? (english ? "Title Save Preview · Read-only" : "标题画面存档预览 · 只读")
+            : gate.editable() ? (vm.is_torna
+                                     ? (english ? "Torna · Live Squad Swap / Reserve Ready"
+                                                : "黄金之国伊拉 · 实时同步（可出战/待命/换队长）")
+                                     : (english ? "Live Field · Party Swap Ready" : "大地图实时同步 · 可编成换位"))
                               : (english ? "Live · Read-only (gated)" : "实时只读（当前状态门控）");
         c.text(info_x, hero_y + (L.compact ? 62.f : 72.f) * sc, 14.f * sc,
-               theme::with_alpha(gate.editable() ? theme::kMint : theme::kMuted, alpha), state_line.c_str());
+               theme::with_alpha(gate.editable() ? theme::kMint : theme::kMuted, alpha),
+               state_line.c_str());
 
         const float div_y = hero_y + hero_sz + (L.compact ? 14.f : 20.f) * sc;
         theme::hline(c, G.right_card.x + pad, div_y, G.right_card.w - pad * 2.f, 1.2f * sc, theme::kHairline, alpha);
         c.text(G.right_card.x + pad, div_y + (L.compact ? 10.f : 14.f) * sc, 16.f * sc,
-               theme::with_alpha(theme::kCyan, alpha), english ? "/ Engaged Blades" : "/ 同调异刃槽位");
+               theme::with_alpha(theme::kCyan, alpha),
+               vm.is_torna ? (english ? "/ Squad Blades (Vanguard / Rear Guard)" : "/ 小队异刃（先锋 / 后卫）")
+                           : (english ? "/ Engaged Blades" : "/ 同调异刃槽位"));
 
         const auto blade_rects = compute_engaged_blade_slots(L, G, sc);
-        for (int b = 0; b < 3; ++b) {
+        const int max_b = vm.is_torna ? 2 : 3;
+        for (int b = 0; b < max_b; ++b) {
             const Rect2D& sr = blade_rects[static_cast<size_t>(b)];
             const uint16_t bid = sel.blades[static_cast<size_t>(b)];
             const bool is_lead = bid && (bid == sel.lead_blade_id || (sel.lead_blade_id == 0 && b == 0));
@@ -688,8 +694,8 @@ inline void draw_party_page(const nxrt::gfx::CanvasBuildCtx& c, const shell::She
     } else {
         const char* hint = nullptr;
         if (!gate.editable()) {
-            hint = english ? "Read-only preview. Party edits unlock in base-game field exploration."
-                           : "只读预览。进入本篇大地图自由探索后可编成出战、待命或换位。";
+            hint = english ? "Read-only preview. Party edits unlock in live field exploration."
+                           : "只读预览。进入大地图自由探索后可编成出战、待命或换位。";
         } else if (focus_subzone == 2) {
             hint = english ? "[A] Manage in Party > Blades   ·   [X] Blade Detail   ·   [Left] Back to Roster"
                            : "[A] 前往队伍→异刃管理   ·   [X] 查看异刃详情   ·   [←] 返回成员列表";

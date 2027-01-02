@@ -24,6 +24,7 @@ inline const Slot *slot_at(const std::vector<Slot> &slots, const Slot &key) {
 using WeaponKey = std::pair<uint32_t,uint32_t>;
 struct Restore {
     uint64_t epoch{};
+    bool is_torna{};
     Issue issue{};
     unsigned subject{};
     formation::Block block{};
@@ -61,7 +62,7 @@ struct Restore {
     // Recheck the complete party and every saved weapon group before each write, including
     // groups that required no action during planning. The native setters check rank and WP.
     bool matches(const codex::LiveProgressSnapshot &live, size_t completed) const {
-        if (!live.valid || !live.in_game || live.is_torna || completed > size()) return false;
+        if (!live.valid || !live.in_game || live.is_torna != is_torna || completed > size()) return false;
         const auto &expected = completed < edits.size() ? edits[completed].before : target;
         if (!live.roster.same_state(expected)) return false;
         for (const auto &b : identities) if (!identifiable(live,b)) return false;

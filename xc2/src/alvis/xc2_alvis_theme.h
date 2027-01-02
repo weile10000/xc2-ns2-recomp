@@ -141,9 +141,10 @@ inline void draw_portrait(const nxrt::gfx::CanvasBuildCtx& c, const ui::WilayAtl
                           float sc, float alpha, Color border_rgba = 0x5CE8FF66u) {
     const auto ref = party::portrait_for_character(char_id);
     const ui::WilayAtlas* atlas =
-        ref.atlas == party::PortraitAtlasKind::FaceWilay     ? face
-        : ref.atlas == party::PortraitAtlasKind::MenuFaceWilay ? mnu_face
-                                                             : nullptr;
+        ref.atlas == party::PortraitAtlasKind::FaceWilay        ? face
+        : ref.atlas == party::PortraitAtlasKind::MenuFaceWilay  ? mnu_face
+        : ref.atlas == party::PortraitAtlasKind::TornaFaceWilay ? ui::acquire_wilay("/menu/image/dlc3_btl_face.wilay")
+                                                                : nullptr;
     const uint32_t dim = ref.atlas == party::PortraitAtlasKind::MenuFaceWilay ? 192u : 256u;
     ui::AtlasCellUV uv{};
     if (atlas && ui::compute_cell_uv(atlas, dim, ref.cell, 0.015f, uv)) {

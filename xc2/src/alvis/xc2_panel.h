@@ -208,7 +208,7 @@ public:
         if (!active.load()) return;
         uint32_t value = 0, mode = 0;
         const auto obj = supported && visit && base ? game::deref_ptr(mb + 0xf26a78ull) : 0;
-        const bool valid = obj && game::read_guest(obj + 8, mode) && mode == 0 &&
+        const bool valid = obj && game::read_guest(obj + 8, mode) && mode <= 1u &&
             !(base & 3u) && nxrt::mem::is_mapped(base, 0x10b000u) &&
             game::read_guest(base, value) && value <= gold.maximum;
         if (!valid) base = 0;
@@ -217,7 +217,7 @@ public:
         last_visit = visit;
         v.gate = !supported ? Gate::Unsupported : !valid ? Gate::NoField :
                  !safe ? Gate::Busy : nxrt::cheats::loaded_count() ? Gate::Cheats : Gate::Ready;
-        v.progress = valid && progress.valid && progress.in_game && !progress.is_torna;
+        v.progress = valid && progress.valid && progress.in_game;
         if (v.progress) {
             v.chapter = progress.chapter;
             v.party = static_cast<uint32_t>(progress.active_party_drivers.size());

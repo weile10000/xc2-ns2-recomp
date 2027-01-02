@@ -600,7 +600,7 @@ public:
     bool sync_live(const CharacterLiveGate& gate, double now_sec) {
         if (phase_ != CharacterEditPhase::ConfirmApply) return false;
         const bool expired = (deadline_sec_ > 0.0 && now_sec >= deadline_sec_);
-        const bool drifted = !gate.in_game || gate.is_torna || gate.menu_open || !gate.gear_ready ||
+        const bool drifted = !gate.in_game || gate.menu_open || !gate.gear_ready ||
                              gate.epoch != staged_epoch_;
         if (expired || drifted) {
             phase_ = CharacterEditPhase::PickCandidate;
@@ -700,8 +700,8 @@ public:
                     set_notice("当前已装备该条目", "Already equipped in this slot.", false);
                     return {CharacterCommandKind::Consumed};
                 }
-                if (!gate.in_game || gate.is_torna || gate.menu_open || !gate.gear_ready || !gate.epoch) {
-                    set_notice("需在本篇实机且关闭原生菜单后应用更改", "Requires base-game live play with native menu closed.", true);
+                if (!gate.in_game || gate.menu_open || !gate.gear_ready || !gate.epoch) {
+                    set_notice("需在实机自由探索且关闭原生菜单后应用更改", "Requires live play with native menu closed.", true);
                     return {CharacterCommandKind::Consumed};
                 }
                 phase_ = CharacterEditPhase::ConfirmApply;
@@ -784,6 +784,21 @@ public:
         if (driver_slot_is_blade(driver_slot_)) {
             const int bslot = driver_blade_slot_index(driver_slot_);
             const uint16_t bid = (bslot >= 0 && bslot < 3) ? engaged_blades[static_cast<size_t>(bslot)] : 0u;
+            if (gate.is_torna) {
+                if (in.confirm) {
+                    if (bid) {
+                        enter_blade_detail(bid, bslot, driver_id_);
+                        return {CharacterCommandKind::EnterBladeDetail, driver_id_, bid, static_cast<uint8_t>(bslot), 0, false};
+                    }
+                    set_notice("黄金之国伊拉每支小队固定为 2 名异刃", "Torna squads have 2 fixed Blades.", false);
+                    return {CharacterCommandKind::Consumed};
+                }
+                if (in.secondary) {
+                    set_notice("黄金之国伊拉异刃按小队固定，不支持跨队更换", "Torna Blades are fixed to their squad.", false);
+                    return {CharacterCommandKind::Consumed};
+                }
+                return {CharacterCommandKind::None};
+            }
             if (in.secondary) {
                 return {CharacterCommandKind::OpenBladeSwap, driver_id_, bid, static_cast<uint8_t>(bslot), 0, true};
             }
@@ -824,9 +839,14 @@ private:
 
         if (cand.kind == CandidateActionKind::EquipGearSlot) {
             cmd.kind = CharacterCommandKind::SubmitGearSlot;
-            cmd.slot_index = cmd.is_driver
-                                 ? static_cast<uint8_t>((std::max)(0, driver_accessory_slot_index(driver_slot_)))
-                                 : static_cast<uint8_t>((std::max)(0, blade_aux_slot_index(blade_slot_)));
+            if (cmd.is_driver && driver_id_ >= 17u && driver_id_ <= 19u &&
+                driver_slot_ == DriverRingSlot::Accessory2) {
+                cmd.slot_index = 3u;  // Maps to SlotKind::Charm (f_71003615a0)
+            } else {
+                cmd.slot_index = cmd.is_driver
+                                     ? static_cast<uint8_t>((std::max)(0, driver_accessory_slot_index(driver_slot_)))
+                                     : static_cast<uint8_t>((std::max)(0, blade_aux_slot_index(blade_slot_)));
+            }
             return cmd;
         }
         if (cand.kind == CandidateActionKind::ApplyCoreChip) {

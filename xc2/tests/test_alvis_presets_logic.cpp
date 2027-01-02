@@ -403,6 +403,101 @@ void test_variable_active_party_size_presets() {
     EXPECT_TRUE(proj.members == full_preset->members);
 }
 
+void test_torna_formation_and_presets() {
+    // 1. Sidecar isolation: Torna presets MUST use alvis_party_slots_ira.json, never base alvis_party_slots.json.
+    const auto base = std::filesystem::temp_directory_path() / "alvis_torna_presets_test";
+    EXPECT_TRUE(sidecar::meta_path_for(base / "alvis_party_presets.json").filename() == "alvis_party_slots.json");
+    EXPECT_TRUE(sidecar::meta_path_for(base / "alvis_party_presets_ira.json").filename() == "alvis_party_slots_ira.json");
+
+    // 2. Build a live Torna snapshot with 2 active squads (Addam with Mythra as vanguard!, Lora) + 1 reserve (Hugo).
+    codex::LiveProgressSnapshot live{};
+    live.valid = true;
+    live.in_game = true;
+    live.is_torna = true;
+    live.ira_box_parsed = true;
+    live.unlocked_slots = 2;
+    live.roster.is_torna = true;
+    live.roster.unlocked = 2;
+    live.roster.scenario = 1000;
+    live.roster.leader_kind = 3;
+    live.roster.leader_id = 22; // Mythra vanguard leading Addam's squad!
+    live.roster.secondary_kind = 3;
+    live.roster.control = {1, 3, 0};
+    live.roster.members = {18, 17, 0, 19, 0, 0, 0, 0, 0, 0};
+    live.roster.torna_vanguards = {22, 17, 0, 19, 0, 0, 0, 0, 0, 0};
+    live.driver_status[18].blades = {1129, 1130, 0};
+    live.driver_status[17].blades = {1127, 1128, 0};
+    live.driver_status[19].blades = {1131, 1132, 0};
+    for (uint16_t bid : {uint16_t(1127), uint16_t(1128), uint16_t(1129), uint16_t(1130), uint16_t(1131), uint16_t(1132)}) {
+        live.blade_status[bid].state = 1;
+        live.blade_status[bid].element = 1;
+        live.blade_status[bid].weapon_type = 1;
+    }
+    EXPECT_TRUE(live.roster.editable());
+
+    // 3. Verify formation::prepare() permutes 6-byte Torna squads at req+200 and writes new vanguard leader at req+0x104.
+    {
+        formation::Plan join_hugo{99, live.roster, 3, 2}; // Join Active: Hugo slot 3 -> slot 2
+        EXPECT_TRUE(join_hugo.valid());
+        std::array<uint8_t, 0x240> req{};
+        auto put_squad = [&](size_t s, uint16_t v, uint16_t r1, uint16_t r2) {
+            std::memcpy(req.data() + 200 + s * 6 + 0, &v, 2);
+            std::memcpy(req.data() + 200 + s * 6 + 2, &r1, 2);
+            std::memcpy(req.data() + 200 + s * 6 + 4, &r2, 2);
+        };
+        put_squad(0, 22, 18, 23);
+        put_squad(1, 17, 20, 21);
+        put_squad(3, 19, 24, 25);
+        EXPECT_TRUE(formation::prepare(req.data(), join_hugo));
+        uint16_t s2v = 0, s2r1 = 0, s2r2 = 0, s3v = 1;
+        std::memcpy(&s2v, req.data() + 200 + 2 * 6 + 0, 2);
+        std::memcpy(&s2r1, req.data() + 200 + 2 * 6 + 2, 2);
+        std::memcpy(&s2r2, req.data() + 200 + 2 * 6 + 4, 2);
+        std::memcpy(&s3v, req.data() + 200 + 3 * 6 + 0, 2);
+        EXPECT_EQ(s2v, 19u);
+        EXPECT_EQ(s2r1, 24u);
+        EXPECT_EQ(s2r2, 25u);
+        EXPECT_EQ(s3v, 0u);
+        uint32_t lk = 0, lid = 0;
+        std::memcpy(&lk, req.data() + 0x104, 4);
+        std::memcpy(&lid, req.data() + 0x108, 4);
+        EXPECT_EQ(lk, 3u);
+        EXPECT_EQ(lid, 22u); // Preserves Mythra vanguard as slot 0 leader!
+    }
+
+    // 4. Saved Torna preset (including legacy leaderKind=0) with 3 active squads [17, 18, 19] MUST restore cleanly!
+    auto target_live = live;
+    target_live.roster.members = {17, 18, 19, 0, 0, 0, 0, 0, 0, 0};
+    target_live.roster.torna_vanguards = {17, 22, 19, 0, 0, 0, 0, 0, 0, 0};
+    target_live.roster.leader_id = 17;
+    auto preset = party_presets::capture(target_live, {}, "Torna 3 Squads");
+    EXPECT_TRUE(preset.has_value());
+    preset->leader_kind = 0; // Simulate preset saved before Torna leader_kind parsing
+    preset->leader_id = 0;
+
+    guide::world::Index db{};
+    auto plan = party_presets::scoped_restore(*preset, live, db, 101, false, {true, true, false, false});
+    EXPECT_EQ(static_cast<int>(plan.issue), static_cast<int>(party_presets::Issue::None));
+    EXPECT_TRUE(plan.is_torna);
+    EXPECT_TRUE(plan.skipped.empty());
+    EXPECT_EQ(plan.edits.size(), 2u); // Step 1: Join Hugo (3->2), Step 2: Swap leader (0<->1)
+    EXPECT_TRUE(plan.target.members == preset->members);
+    auto proj = live.roster;
+    for (size_t i = 0; i < plan.edits.size(); ++i) {
+        const auto& step = plan.edits[i];
+        EXPECT_TRUE(step.before.same_state(proj) && step.valid());
+        proj = step.projected();
+        EXPECT_TRUE(step.matches(proj));
+        auto sim_live = live;
+        sim_live.roster = proj;
+        sim_live.roster.control[1] = 3;
+        sim_live.roster.control[2] = 5;
+        sim_live.roster.secondary_kind = 3;
+        EXPECT_TRUE(plan.matches(sim_live, i + 1));
+    }
+    EXPECT_TRUE(proj.members == preset->members);
+}
+
 }  // namespace
 
 int main() {
@@ -412,6 +507,7 @@ int main() {
     test_team_loadout_diff_confirm_and_undo();
     test_fixed_17_slots_tags_lock_auto_backup_and_chained_consumables();
     test_variable_active_party_size_presets();
+    test_torna_formation_and_presets();
     if (g_failures == 0) {
         std::printf("test_alvis_presets_logic: ALL PASS\n");
     }

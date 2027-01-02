@@ -724,23 +724,34 @@ inline void draw_party_presets_view(const nxrt::gfx::CanvasBuildCtx& c, const Re
         theme::fill_rect(c, va, 0x071526C8u, 0x050E1AD4u, alpha, theme::kHairline, 8.f * sc, 1.0f * sc);
         c.text(va.x + 14.f * sc, va.y + 14.f * sc, 14.f * sc, theme::with_alpha(theme::kCyan, alpha),
                english ? "Current Live Party (Ready to Capture):" : "当前大地图实时队伍预览：");
-        if (live.valid && live.in_game && !live.is_torna) {
+        if (live.valid && live.in_game) {
             draw_live_strip(c, {va.x + 14.f * sc, va.y + 48.f * sc, va.w - 28.f * sc, 64.f * sc},
                             sc, alpha, live, true, face, mnu_face);
             char stat_buf[160]{};
-            std::snprintf(stat_buf, sizeof stat_buf,
-                          english ? "Chapter %u%s · Equipment Slots: %zu · Save-Root Isolated"
-                                  : "当前进度：第 %u 章%s · 全队装备记录：%zu 槽 · 已绑定当前存档根",
-                          live.chapter, live.ng_plus ? (english ? " (NG+)" : "（二周目）") : "",
-                          live.equipment.size());
+            if (live.is_torna) {
+                std::snprintf(stat_buf, sizeof stat_buf,
+                              english ? "Torna DLC%s · Equipment Slots: %zu · Torna-Isolated Library"
+                                      : "黄金之国伊拉%s · 全队装备记录：%zu 槽 · 伊拉独立预设库",
+                              live.ng_plus ? (english ? " (NG+)" : "（二周目）") : "",
+                              live.equipment.size());
+            } else {
+                std::snprintf(stat_buf, sizeof stat_buf,
+                              english ? "Chapter %u%s · Equipment Slots: %zu · Save-Root Isolated"
+                                      : "当前进度：第 %u 章%s · 全队装备记录：%zu 槽 · 已绑定当前存档根",
+                              live.chapter, live.ng_plus ? (english ? " (NG+)" : "（二周目）") : "",
+                              live.equipment.size());
+            }
             c.text(va.x + 14.f * sc, va.y + 128.f * sc, 13.f * sc, theme::with_alpha(theme::kWhite, alpha), stat_buf);
             c.text(va.x + 14.f * sc, va.y + 156.f * sc, 12.5f * sc, theme::with_alpha(theme::kMuted, alpha),
-                   english ? "Tip: Includes Active/Reserve Drivers, Blades, Arts, Accessories, Aux Cores, Outfits & Pouch items."
-                           : "将完整记录：出战与待命御刃者、异刃、武技、饰品、辅助核心、试衣外观与收纳包。");
+                   live.is_torna
+                       ? (english ? "Tip: Includes Torna Squads, Accessories, Vanguard Charms, Aux Cores, Arts, Core Chips & Pouch items."
+                                  : "将完整记录：伊拉小队、饰品、武器护符、辅助核心、武技、核心晶片与收纳包。")
+                       : (english ? "Tip: Includes Active/Reserve Drivers, Blades, Arts, Accessories, Aux Cores, Outfits & Pouch items."
+                                  : "将完整记录：出战与待命御刃者、异刃、武技、饰品、辅助核心、试衣外观与收纳包。"));
         } else {
             c.text(va.x + 14.f * sc, va.y + 52.f * sc, 14.f * sc, theme::with_alpha(theme::kAmber, alpha),
-                   english ? "Enter base-game field exploration to capture a party snapshot."
-                           : "进入本篇大地图自由探索状态后即可保存队伍快照。");
+                   english ? "Enter live field exploration to capture a party snapshot."
+                           : "进入大地图自由探索状态后即可保存队伍快照。");
         }
 
         if (!is_auto) {

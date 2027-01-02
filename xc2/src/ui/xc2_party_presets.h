@@ -45,7 +45,12 @@ inline const codex::LiveCommonBlade *common(const codex::LiveProgressSnapshot &l
     return nullptr;
 }
 inline bool identifiable(const codex::LiveProgressSnapshot &live, const Blade &b) {
-    if (!live.valid || !live.in_game || live.is_torna) return false;
+    if (!live.valid || !live.in_game) return false;
+    if (live.is_torna) {
+        if (b.id < 1127u || b.id > 1132u) return false;
+        auto it = live.blade_status.find(b.id);
+        return it != live.blade_status.end() && !it->second.duplicate;
+    }
     auto it = live.blade_status.find(b.id);
     if (it == live.blade_status.end() || it->second.duplicate) return false;
     if (b.id < 1197) return true;
@@ -58,7 +63,8 @@ inline bool identifiable(const codex::LiveProgressSnapshot &live, const Blade &b
 inline std::optional<Preset> capture(const codex::LiveProgressSnapshot &live, codex::TeamLook look,
                                      std::string name) {
     const auto &r = live.roster;
-    if (!live.valid || !live.in_game || live.is_torna || !r.members[0] || name.empty()) return {};
+    if (!live.valid || !live.in_game || !r.members[0] || name.empty()) return {};
+    if (live.is_torna ? (r.members[0] < 17u || r.members[0] > 19u) : (r.members[0] > 16u)) return {};
     Preset p;
     p.name = std::move(name);
     p.members = r.members;
@@ -80,13 +86,13 @@ inline std::optional<Preset> capture(const codex::LiveProgressSnapshot &live, co
         const auto &ds = it->second;
         Driver d;
         d.id = id;
-        if (id < r.gear.size()) {
+        if (!live.is_torna && id < r.gear.size()) {
             d.lead = r.gear[id].slot;
             d.blades = r.gear[id].blades;
         } else {
             std::copy(ds.blades.begin(), ds.blades.end(), d.blades.begin());
             auto pos = std::find(ds.blades.begin(), ds.blades.end(), ds.lead_blade);
-            d.lead = uint16_t(pos - ds.blades.begin());
+            d.lead = pos != ds.blades.end() ? uint16_t(pos - ds.blades.begin()) : 0u;
         }
         for (size_t i = 0; i < ds.pouch.size(); ++i)
             if (ds.pouch[i].unlocked) d.pouch[i] = ds.pouch[i].item_id;
@@ -157,7 +163,7 @@ template<class A, class T> bool value(A &a, T &v) {
     else if constexpr (std::is_same_v<U, Slot>) {
         auto kind = uint8_t(v.kind);
         if (!row(a, v.owner_id, kind, v.slot_index, v.item_id, v.serial) ||
-            (kind != 2 && kind != 3) || v.slot_index >= 3) return false;
+            (kind != 2 && kind != 3 && kind != 4) || v.slot_index >= 3) return false;
         if constexpr (reading) v.kind = ::alvis::loadout::SlotKind(kind);
         return true;
     } else if constexpr (std::is_same_v<U, ArtSet>) return row(a, v.weapon, v.slots);

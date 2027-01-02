@@ -151,11 +151,12 @@ std::filesystem::path current_save_root_path() {
     return root.empty() ? std::filesystem::path{} : saves::logic::u8_to_path(root);
 }
 
-std::filesystem::path current_party_presets_path() {
+std::filesystem::path current_party_presets_path(bool is_torna) {
+    const char* fname = is_torna ? "alvis_party_presets_ira.json" : "alvis_party_presets.json";
     const auto codex_dir = xc2::inventory::shell_save_codex_dir();
-    if (!codex_dir.empty()) return codex_dir / "alvis_party_presets.json";
+    if (!codex_dir.empty()) return codex_dir / fname;
     const auto root = current_save_root_path();
-    return root.empty() ? std::filesystem::path{} : (codex::codex_root_for(root) / "alvis_party_presets.json");
+    return root.empty() ? std::filesystem::path{} : (codex::codex_root_for(root) / fname);
 }
 
 logos_ui::LogosGateState map_logos_gate(logos::Gate g) {
@@ -222,7 +223,7 @@ void rebuild_blades_and_field_locked(ShellModuleState& s, const guide::CodexStor
 
     s.blade_rows.clear();
     s.blade_actions.clear();
-    if (store.loaded && drv && s.live_snap.valid && !s.live_snap.is_torna) {
+    if (store.loaded && drv && s.live_snap.valid) {
         auto all = guide::blades::collect(store.index, s.live_snap, drv);
         const auto& flt = s.blade_edit.filter();
         for (auto& r : all) {
@@ -239,7 +240,7 @@ void rebuild_blades_and_field_locked(ShellModuleState& s, const guide::CodexStor
 
     s.field_skill_ids.clear();
     s.field_links.clear();
-    if (store.loaded && s.live_snap.valid && !s.live_snap.is_torna) {
+    if (store.loaded && s.live_snap.valid) {
         s.field_report = guide::field::analyze(store.index, s.live_snap);
         s.field_skill_ids = blades_ui::collect_field_skill_ids(s.field_report, s.field_state.mode);
         if (!s.field_skill_ids.empty()) {
@@ -248,7 +249,8 @@ void rebuild_blades_and_field_locked(ShellModuleState& s, const guide::CodexStor
             const auto& sk = s.field_report.skills.at(sid);
             for (const auto& src : sk.sources) {
                 for (const auto& bl : store.index.showcase.blades) {
-                    if (bl.id != src.blade || bl.torna || bl.group == guide::world::BladeGroup::Common) continue;
+                    if (bl.id != src.blade || (!s.live_snap.is_torna && bl.torna) ||
+                        bl.group == guide::world::BladeGroup::Common) continue;
                     if (store.blade_unlock(bl).unlocked && store.index.affinity.by_blade.contains(bl.id)) {
                         s.field_links.push_back({guide::FieldLinkKind::Blade, bl.id});
                     }
@@ -382,15 +384,22 @@ void rebuild_character_data_locked(ShellModuleState& s, const guide::CodexStore&
         d.lead_blade_slot = static_cast<uint8_t>(s.live_snap.roster.normal_lead(d.driver_id));
     }
 
-    // Accessories 0..2 from shared gear snapshot & live unlocked count (+0x55f)
+    // Accessories 0..2 from shared gear snapshot & live unlocked count (+0x55f / Torna +0x573 + Charm +0x5a0)
     for (size_t i = 0; i < 3; ++i) {
         d.accessories[i] = {};
-        d.accessories[i].unlocked = (i < real_acc_unlocked);
+        d.accessories[i].unlocked = s.live_snap.is_torna ? (i < real_acc_unlocked || i == 2u) : (i < real_acc_unlocked);
     }
     if (s.gear_snap.equipped_slots) {
         for (const auto& es : *s.gear_snap.equipped_slots) {
-            if (es.owner_id == d.driver_id && es.kind == ::alvis::loadout::SlotKind::Accessory && es.slot_index < 3) {
-                auto& dst = d.accessories[es.slot_index];
+            if (es.owner_id != d.driver_id) continue;
+            size_t slot_dst = 99u;
+            if (es.kind == ::alvis::loadout::SlotKind::Accessory && es.slot_index < (s.live_snap.is_torna ? 2u : 3u)) {
+                slot_dst = es.slot_index;
+            } else if (s.live_snap.is_torna && es.kind == ::alvis::loadout::SlotKind::Charm && es.slot_index == 0u) {
+                slot_dst = 2u;
+            }
+            if (slot_dst < 3u) {
+                auto& dst = d.accessories[slot_dst];
                 dst.unlocked = true;
                 dst.item_id = es.item_id;
                 dst.icon_cell = es.item_id ? theme::all_item_cell(2u, 0u) : -1;
@@ -528,8 +537,9 @@ void rebuild_character_data_locked(ShellModuleState& s, const guide::CodexStore&
 
         if (is_drv && character_ui::driver_accessory_slot_index(s.char_ctrl.driver_slot()) >= 0) {
             const int si = character_ui::driver_accessory_slot_index(s.char_ctrl.driver_slot());
-            slot_zh = "饰品 0" + std::to_string(si + 1);
-            slot_en = "Accessory 0" + std::to_string(si + 1);
+            const bool is_charm = s.live_snap.is_torna && si == 2;
+            slot_zh = is_charm ? "武器护符" : ("饰品 0" + std::to_string(si + 1));
+            slot_en = is_charm ? "Vanguard Charm" : ("Accessory 0" + std::to_string(si + 1));
             const auto& eq = d.accessories[static_cast<size_t>(si)];
             current.item_id = eq.item_id;
             current.name_zh = eq.name_zh; current.name_en = eq.name_en;
@@ -541,7 +551,7 @@ void rebuild_character_data_locked(ShellModuleState& s, const guide::CodexStore&
                 current.stat_is_percent = pct;
                 current.stat_value = it.has_effect_value ? static_cast<int32_t>(std::lround(it.effect_value)) : 0;
             }
-            if (eq.item_id) {
+            if (eq.item_id && !is_charm) {
                 character_ui::CandidateEntry un{};
                 un.kind = character_ui::CandidateActionKind::EquipGearSlot;
                 un.item_id = 0;
@@ -560,6 +570,12 @@ void rebuild_character_data_locked(ShellModuleState& s, const guide::CodexStore&
                 const auto ids = ::alvis::bag::search(*s.gear_snap.catalog, *s.gear_snap.stock, q, {}, {});
                 for (uint32_t iid : ids) {
                     const auto& it = s.gear_snap.catalog->at(iid);
+                    if (is_charm) {
+                        if (it.armor_type != 2u) continue;
+                        if (it.equip_driver && it.equip_driver != d.driver_id) continue;
+                    } else if (it.armor_type == 2u) {
+                        continue;
+                    }
                     const auto& st = ::alvis::bag::lookup(*s.gear_snap.stock, iid);
                     character_ui::CandidateEntry ce{};
                     ce.kind = character_ui::CandidateActionKind::EquipGearSlot;
@@ -706,9 +722,17 @@ void rebuild_character_data_locked(ShellModuleState& s, const guide::CodexStore&
                 }
                 for (uint16_t bid : d.engaged_blades) {
                     if (!bid) continue;
+                    Match m = Match::None;
                     if (auto bs = s.live_snap.blade_status.find(bid); bs != s.live_snap.blade_status.end()) {
-                        add_match(bid, false, bs->second.preferences.match(pit));
+                        m = bs->second.preferences.match(pit);
                     }
+                    if (m == Match::None && s.live_snap.is_torna) {
+                        const uint16_t hid = codex::torna_blade_to_hero_id(bid);
+                        if (hid && store.index.driver_preferences.contains(hid)) {
+                            m = store.index.driver_preferences.at(hid).match(pit);
+                        }
+                    }
+                    add_match(bid, false, m);
                 }
             };
             if (store.loaded) {
@@ -1102,7 +1126,7 @@ void refresh_party_locked(ShellModuleState& s, bool force = false) {
 
     // Presets Center (Unified 17-Slot F2-Style Party Snapshots)
     if (sec == shell::Section::Presets || s.party_presets_ctrl.is_running()) {
-        s.party_presets_ctrl.sync_library_path(current_party_presets_path());
+        s.party_presets_ctrl.sync_library_path(current_party_presets_path(s.live_snap.is_torna));
         s.party_presets_gate.in_game = s.live_gate.in_game;
         s.party_presets_gate.is_torna = s.live_gate.is_torna;
         s.party_presets_gate.menu_open = menu_open;

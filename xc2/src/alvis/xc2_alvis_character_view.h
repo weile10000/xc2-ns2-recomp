@@ -1013,16 +1013,20 @@ inline void draw_character_workspace(const nxrt::gfx::CanvasBuildCtx& c, const R
         theme::draw_card(c, L.left_col, sc, alpha, true);
         const float lx = L.left_col.x + pad;
         c.text(lx, L.left_col.y + (compact ? 14.f : 16.f) * sc, 14.f * sc, theme::with_alpha(theme::kCyan, alpha),
-               en ? "/ ACCESSORIES" : "/ 饰品槽位");
+               snap.is_torna ? (en ? "/ ACCESSORIES & CHARM" : "/ 饰品与武器护符")
+                             : (en ? "/ ACCESSORIES" : "/ 饰品槽位"));
         for (int i = 0; i < 3; ++i) {
             const auto slot_enum = static_cast<DriverRingSlot>(static_cast<int>(DriverRingSlot::Accessory0) + i);
             const auto& eq = data.accessories[static_cast<size_t>(i)];
             const bool sel = (ctrl.driver_slot() == slot_enum);
+            const bool is_charm = snap.is_torna && i == 2;
             char tag[8];
-            std::snprintf(tag, sizeof(tag), "0%d", i + 1);
+            if (is_charm) std::snprintf(tag, sizeof(tag), "%s", en ? "CHM" : "护");
+            else std::snprintf(tag, sizeof(tag), "0%d", i + 1);
             const std::string title = !eq.unlocked ? (en ? "Locked (NG+)" : "未解锁（二周目）")
                                       : eq.item_id ? eq.name(en)
-                                                   : (en ? "(Empty Slot)" : "（空位）");
+                                                   : (is_charm ? (en ? "(No Charm)" : "（无武器护符）")
+                                                               : (en ? "(Empty Slot)" : "（空位）"));
             detail::draw_ring_slot_row(c, L.acc_slots[static_cast<size_t>(i)], sc, alpha, tag, title,
                                        eq.unlocked ? eq.sub(en) : "", eq.unlocked, sel && content_focus, sel,
                                        acc_atlas, eq.item_id ? eq.icon_cell : -1, i < 2);
@@ -1143,7 +1147,9 @@ inline void draw_character_workspace(const nxrt::gfx::CanvasBuildCtx& c, const R
             }
             const float tx = bid ? (bc.x + psz + 14.f * sc) : (bc.x + 12.f * sc);
             const std::string bnm = bid ? blades_ui::detail::resolve_blade_name(db, snap, bid, en)
-                                        : (unlocked ? (en ? "Empty" : "空位") : (en ? "Locked" : "未解锁"));
+                                        : (snap.is_torna && i == 2 ? (en ? "Torna: 2 Blades" : "伊拉限 2 异刃")
+                                                                   : (unlocked ? (en ? "Empty" : "空位")
+                                                                               : (en ? "Locked" : "未解锁")));
             const std::string fit_nm = ui::sdf::truncate_text(bnm, bc.x + bc.w - tx - 8.f * sc,
                                                               [&](const std::string& s) { return ui::sdf::text_width(c, 15.f * sc, s.c_str()); });
             c.text(tx, bc.y + 10.f * sc, 15.f * sc,
@@ -1160,11 +1166,14 @@ inline void draw_character_workspace(const nxrt::gfx::CanvasBuildCtx& c, const R
             }
             c.text(tx, bc.y + 32.f * sc, 12.f * sc, theme::with_alpha(lead ? theme::kCyan : theme::kDim, alpha), slot_sub);
 
-            // Explicit separate [X] Swap Blade pill inside card bottom
+            // Explicit separate [X] Swap Blade pill inside card bottom (Torna Blades are fixed to squad)
             theme::fill_rect(c, sb, gold ? 0x164166D8u : 0x0A1C32C0u, 0x071324CCu, alpha,
                              gold ? theme::kCyan : 0x3D638066u, 5.f * sc, 1.0f * sc);
             char sw_lbl[64];
-            if (bid) {
+            if (snap.is_torna) {
+                if (bid) std::snprintf(sw_lbl, sizeof(sw_lbl), "[%s] %s", pl.confirm, en ? "Blade Detail" : "查看异刃");
+                else std::snprintf(sw_lbl, sizeof(sw_lbl), "%s", en ? "Squad Fixed (2)" : "小队固定 2 异刃");
+            } else if (bid) {
                 std::snprintf(sw_lbl, sizeof(sw_lbl), "[%s] %s", pl.x, en ? "Swap Blade" : "更换异刃");
             } else {
                 std::snprintf(sw_lbl, sizeof(sw_lbl), "[%s/%s] %s", pl.confirm, pl.x, en ? "Engage" : "装备异刃");

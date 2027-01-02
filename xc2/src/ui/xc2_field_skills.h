@@ -32,11 +32,13 @@ struct Report {
 
 inline Report analyze(const world::Index &db, const codex::LiveProgressSnapshot &live) {
     Report r;
-    if (!live.valid || !live.in_game || live.is_torna) return r;
+    if (!live.valid || !live.in_game) return r;
     const auto &roster = live.roster;
     std::unordered_set<uint16_t> seen;
     auto include = [&](uint16_t id, uint16_t driver, Origin origin) {
-        if (!id || blades::placeholder(id) || (id >= 1124 && id <= 1132) ||
+        if (!id || blades::placeholder(id) ||
+            (!live.is_torna && (id >= 1124 && id <= 1132)) ||
+            (live.is_torna && (id < 1127 || id > 1132)) ||
             id < 1001 || id > 1422 || !seen.insert(id).second) return;
         const auto it = live.blade_status.find(id);
         if (it == live.blade_status.end()) { r.uncertain = true; return; }
@@ -76,29 +78,50 @@ inline Report analyze(const world::Index &db, const codex::LiveProgressSnapshot 
         }
         if (special) contribute(33, 5, 0);
     };
-    for (size_t pos = 0; pos < 8; ++pos) {
-        const auto did = roster.members[pos];
-        if (!did) continue;
-        const auto d = live.driver_status.find(did);
-        if (d == live.driver_status.end()) { r.uncertain = true; continue; }
-        const auto origin = pos < 3 ? Origin::Active : Origin::Reserve;
-        for (auto id : d->second.blades) {
-            include(id, did, origin);
-            if (id == 1113 || id == 1114) {
-                const auto peer = uint16_t(id == 1113 ? 1114 : 1113);
-                if (live.blade_status.contains(peer)) include(peer, did, origin);
-                r.uncertain = true;
-            }
+    if (live.is_torna) {
+        for (size_t pos = 0; pos < roster.members.size(); ++pos) {
+            const uint16_t did = roster.members[pos];
+            if (did < 17u || did > 19u) continue;
+            const auto d = live.driver_status.find(did);
+            if (d == live.driver_status.end()) { r.uncertain = true; continue; }
+            const auto origin = pos < 3u ? Origin::Active : Origin::Reserve;
+            for (uint16_t bid : d->second.blades) include(bid, did, origin);
         }
-        if (did == 1) for (int i : {3, 4}) include(roster.gear[1].blades[i], did, origin);
+    } else {
+        for (size_t pos = 0; pos < 8; ++pos) {
+            const auto did = roster.members[pos];
+            if (!did) continue;
+            const auto d = live.driver_status.find(did);
+            if (d == live.driver_status.end()) { r.uncertain = true; continue; }
+            const auto origin = pos < 3 ? Origin::Active : Origin::Reserve;
+            for (auto id : d->second.blades) {
+                include(id, did, origin);
+                if (id == 1113 || id == 1114) {
+                    const auto peer = uint16_t(id == 1113 ? 1114 : 1113);
+                    if (live.blade_status.contains(peer)) include(peer, did, origin);
+                    r.uncertain = true;
+                }
+            }
+            if (did == 1) for (int i : {3, 4}) include(roster.gear[1].blades[i], did, origin);
+        }
     }
     for (const auto &[id, b] : live.blade_status) include(id, 0, Origin::Other);
+    if (live.is_torna && r.skills.empty()) return r;
     for (const auto &check : db.field_checks) {
+        if (live.is_torna) {
+            bool any_relevant = false;
+            for (auto need : check.needs)
+                if (need.skill && r.skills.contains(need.skill)) any_relevant = true;
+            if (!any_relevant) continue;
+        }
         for (auto need : check.needs)
             if (need.skill) r.skills[need.skill].thresholds.push_back(need.level);
         if (r.meets(check)) ++r.passed;
     }
-    for (auto need : db.field_individual) r.skills[need.skill].singles.push_back(need.level);
+    for (auto need : db.field_individual) {
+        if (live.is_torna && !r.skills.contains(need.skill)) continue;
+        r.skills[need.skill].singles.push_back(need.level);
+    }
     auto next = [](auto &levels, unsigned current) {
         std::sort(levels.begin(), levels.end());
         levels.erase(std::unique(levels.begin(), levels.end()), levels.end());

@@ -350,9 +350,17 @@ inline void draw_inventory_workspace(const nxrt::gfx::CanvasBuildCtx& c, const R
                     if (auto ds = live.driver_status.find(did); ds != live.driver_status.end()) {
                         for (uint16_t bid : ds->second.blades) {
                             if (!bid) continue;
+                            Match m = Match::None;
                             if (auto bs = live.blade_status.find(bid); bs != live.blade_status.end()) {
-                                append_match(bid, bs->second.preferences.match(pit->second));
+                                m = bs->second.preferences.match(pit->second);
                             }
+                            if (m == Match::None && live.is_torna) {
+                                const uint16_t hid = codex::torna_blade_to_hero_id(bid);
+                                if (hid && db->driver_preferences.contains(hid)) {
+                                    m = db->driver_preferences.at(hid).match(pit->second);
+                                }
+                            }
+                            append_match(bid, m);
                         }
                     }
                 }

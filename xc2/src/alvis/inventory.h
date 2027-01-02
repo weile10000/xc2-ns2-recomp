@@ -23,7 +23,9 @@ struct Item {
     double effect_value{};
     bool has_effect_value{};
     bool no_sell{};
-    uint16_t icon_id{};  // BDAT native subtype/icon index (PcEquip.Icon, FavoriteList/CollectionList/etc. Category, HanaAtr.Atr)
+    uint16_t icon_id{};       // BDAT native subtype/icon index (PcEquip.Icon, FavoriteList/CollectionList/etc. Category, HanaAtr.Atr)
+    uint8_t armor_type{};     // ITM_PcEquip ArmorType (0=normal accessory, 2=Torna Vanguard Charm/Weapon Attachment)
+    uint16_t equip_driver{};  // Torna Charm exclusive driver: 17=Lora (Flag 1024), 18=Addam (2048), 19=Hugo (4096), 0=any
 };
 struct Stock {
     uint32_t count{}, equipped{}, copies{};

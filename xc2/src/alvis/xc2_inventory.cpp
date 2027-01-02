@@ -276,8 +276,16 @@ Data load() {
                 names.en = (id == 25046u) ? "Fuse Valve" : std::string{};
             auto cat = group->code;
             Item it{id, cat, data.number(i, "Rarity"), data.number(i, "Price"), names};
-            if (cat == 2) it.icon_id = static_cast<uint16_t>(data.number(i, "Icon"));
-            else if (cat == 6 || cat == 7 || cat == 8 || cat == 10 || cat == 12)
+            if (cat == 2) {
+                it.icon_id = static_cast<uint16_t>(data.number(i, "Icon"));
+                it.armor_type = static_cast<uint8_t>(data.number(i, "ArmorType"));
+                if (it.armor_type == 2u) {
+                    const uint32_t fl = data.number(i, "Flag");
+                    if (fl == 1024u) it.equip_driver = 17u;
+                    else if (fl == 2048u) it.equip_driver = 18u;
+                    else if (fl == 4096u) it.equip_driver = 19u;
+                }
+            } else if (cat == 6 || cat == 7 || cat == 8 || cat == 10 || cat == 12)
                 it.icon_id = static_cast<uint16_t>(data.number(i, "Category"));
             else if (cat == 17) it.icon_id = static_cast<uint16_t>(data.number(i, "Atr"));
             it.stack = stackable(cat, id);
@@ -320,6 +328,14 @@ Data load() {
     read("ITM_PreciousListIra", "itm_precious", &category(6));
     read("CHR_Dr", "chr_dr_ms", nullptr);
     read("CHR_Bl", "chr_bl_ms", nullptr);
+    // CHR_Bl 1124..1132 carry Japanese dummy name "ウツロ" in raw chr_bl_ms; mirror CHR_Dr 17..25 names.
+    for (uint32_t k = 0; k < 9u; ++k) {
+        if (const auto it = db.owners.find(17u + k); it != db.owners.end()) {
+            const uint32_t bid = 1124u + k;
+            db.owners[bid] = it->second;
+            db.owner_names[bid] = db.owner_names[17u + k];
+        }
+    }
     return db;
 }
 
@@ -336,7 +352,7 @@ struct Snapshot {
     Selection party_owners;
     uint32_t gold = 0;
 };
-Snapshot inspect(const uint8_t *bytes) {
+Snapshot inspect(const uint8_t *bytes, const uint8_t *ira = nullptr) {
     Snapshot out;
     auto get = [&](size_t off) {
         uint32_t v;
@@ -351,7 +367,10 @@ Snapshot inspect(const uint8_t *bytes) {
         return v;
     };
     std::unordered_map<uint32_t, uint32_t> owners;
-    codex::read_equipment(bytes, out.equipped_slots, &owners);
+    if (ira)
+        codex::read_ira_equipment(bytes, ira, codex::kIraSaveExtent, out.equipped_slots, &owners);
+    else
+        codex::read_equipment(bytes, out.equipped_slots, &owners);
     for (size_t i = 0; i < slots; i++) {
         auto off = codex::kBaseOffItemBox + i * sizeof(Slot);
         auto word = get(off), cat = (word >> 13) & 63, lid = word & 8191, count = (word >> 19) & 1023;
@@ -378,16 +397,47 @@ Snapshot inspect(const uint8_t *bytes) {
         }
         out.positions[id] = off;
     }
+    // Reconcile equipped_slots against stock when a save-edited ItemBox copy lacks bit 30.
+    std::unordered_map<uint32_t, std::vector<uint32_t>> eq_by_item;
+    for (const auto &es : out.equipped_slots) {
+        if (es.item_id) eq_by_item[es.item_id].push_back(es.owner_id);
+    }
+    for (const auto &[iid, ows] : eq_by_item) {
+        auto sit = out.stock.find(iid);
+        if (sit == out.stock.end()) continue;
+        auto &s = sit->second;
+        const uint32_t wear_n = (std::min<uint32_t>)(s.copies ? s.copies : s.count, static_cast<uint32_t>(ows.size()));
+        if (s.equipped < wear_n) s.equipped = wear_n;
+        if (s.owners.size() < ows.size()) {
+            for (uint32_t ow : ows) {
+                if (std::find(s.owners.begin(), s.owners.end(), ow) == s.owners.end())
+                    s.owners.push_back(ow);
+            }
+        }
+    }
     // Record active party Drivers and their engaged Blades so loadout displays can prioritize active party.
-    for (unsigned s = 0; s < 3; ++s) {
-        const uint16_t did = get16(codex::kBaseOffPartyVanguard + s * codex::kPartySlotStride);
-        if (did && did <= 16) {
-            out.party_owners.insert(did);
-            const size_t boff = codex::kBaseOffDrivers + size_t(did - 1u) * codex::kDriverStride + codex::kDriverOffBlades;
-            for (unsigned b = 0; b < 3; ++b) {
-                const uint16_t bid = get16(boff + b * 2u);
-                if (bid)
-                    out.party_owners.insert(bid);
+    if (ira) {
+        for (unsigned s = 0; s < 3; ++s) {
+            uint16_t v = get16(codex::kBaseOffPartyVanguard + s * codex::kPartySlotStride);
+            uint16_t r1 = 0, r2 = 0;
+            std::memcpy(&r1, ira + codex::kIraOffPartyRear1 + s * codex::kPartySlotStride, 2);
+            std::memcpy(&r2, ira + codex::kIraOffPartyRear2 + s * codex::kPartySlotStride, 2);
+            for (uint16_t h : {v, r1, r2}) {
+                if (h >= 17u && h <= 19u) out.party_owners.insert(h);
+                else if (const uint16_t bid = codex::torna_hero_to_blade_id(h); bid != 0u) out.party_owners.insert(bid);
+            }
+        }
+    } else {
+        for (unsigned s = 0; s < 3; ++s) {
+            const uint16_t did = get16(codex::kBaseOffPartyVanguard + s * codex::kPartySlotStride);
+            if (did && did <= 16) {
+                out.party_owners.insert(did);
+                const size_t boff = codex::kBaseOffDrivers + size_t(did - 1u) * codex::kDriverStride + codex::kDriverOffBlades;
+                for (unsigned b = 0; b < 3; ++b) {
+                    const uint16_t bid = get16(boff + b * 2u);
+                    if (bid)
+                        out.party_owners.insert(bid);
+                }
             }
         }
     }
@@ -400,6 +450,7 @@ struct Native {
     Ctx *ctx;
     uint64_t mb;
     uint8_t *base;
+    uint8_t *ira = nullptr;
     uint32_t call(uint32_t rva, uint32_t id, uint32_t arg = 0) const {
         const auto saved = *ctx;
         ctx->x[0] = id;
@@ -444,12 +495,26 @@ struct Native {
             call(0x360ab0, p.owner, p.item);
             applied = u16(off + 0x82c) == p.after && call(0x287810, p.owner) == p.after;
         } else {
-            if (p.owner > 16 || p.slot >= 3 || p.item < 40001 || p.item > 40500 ||
-                p.after != p.item || !available({0x362d40, 0x362ef0, 0x362da0})) return no;
-            const auto off = codex::kBaseOffDrivers + (p.owner - 1) * codex::kDriverStride;
-            const auto slot = off + 0x570 + p.slot * 8;
-            if (!u16(off + 12) || u16(off + 14) != p.owner || !base[slot + 6] ||
-                u16(slot + 4) != p.before || count(p.item) != p.count) return no;
+            const bool is_ira_drv = (p.owner >= 17u && p.owner <= 25u);
+            if ((p.owner > 16 && !is_ira_drv) || (is_ira_drv && !ira) || p.slot >= 3 ||
+                p.item < 40001 || p.item > 40500 || p.after != p.item ||
+                !available({0x362d40, 0x362ef0, 0x362da0})) return no;
+            uint8_t *slot_ptr = nullptr;
+            uint16_t joined = 0, stored_id = 0, cur_id = 0;
+            if (is_ira_drv) {
+                const size_t off = (p.owner - 17u) * codex::kIraDriverStride;
+                std::memcpy(&joined, ira + off + 0x20u, 2);
+                std::memcpy(&stored_id, ira + off + 0x22u, 2);
+                slot_ptr = ira + off + 0x584u + p.slot * 8u;
+            } else {
+                const size_t off = codex::kBaseOffDrivers + (p.owner - 1u) * codex::kDriverStride;
+                std::memcpy(&joined, base + off + 12u, 2);
+                std::memcpy(&stored_id, base + off + 14u, 2);
+                slot_ptr = base + off + 0x570u + p.slot * 8u;
+            }
+            std::memcpy(&cur_id, slot_ptr + 4u, 2);
+            if (!joined || stored_id != p.owner || !slot_ptr[6] ||
+                cur_id != p.before || count(p.item) != p.count) return no;
             const auto saved = *ctx;
             auto invoke = [&](uint32_t fn, uint64_t arg) {
                 *ctx = saved;
@@ -465,11 +530,11 @@ struct Native {
             // Reserve guest stack space above the callee's frame.
             const auto scratch = (saved.x[31] & ~0xfull) - 16;
             if (!nxrt::mem::is_mapped(scratch, 16) ||
-                invoke(0x362d40, 0) != reinterpret_cast<uint64_t>(base + slot) ||
+                invoke(0x362d40, 0) != reinterpret_cast<uint64_t>(slot_ptr) ||
                 !(invoke(0x362ef0, p.item) & 1)) return no;
             auto *buf = reinterpret_cast<uint8_t *>(scratch);
             const uint16_t id = uint16_t(p.item);
-            std::memcpy(buf, base + slot, 8);
+            std::memcpy(buf, slot_ptr, 8);
             std::memcpy(buf + 4, &id, 2);
             ctx->x[31] = scratch;
             ctx->x[0] = p.owner;
@@ -478,8 +543,10 @@ struct Native {
             nxrt::dispatch_call(ctx, mb + 0x362da0);
             *ctx = saved;
             float seconds;
-            std::memcpy(&seconds, base + slot, 4);
-            applied = u16(slot + 4) == id && base[slot + 6] && std::isfinite(seconds) && seconds > 0;
+            uint16_t after_id = 0;
+            std::memcpy(&seconds, slot_ptr, 4);
+            std::memcpy(&after_id, slot_ptr + 4u, 2);
+            applied = after_id == id && slot_ptr[6] && std::isfinite(seconds) && seconds > 0;
         }
         return applied && count(p.item) == p.count - 1 ? ReplaceResult::Applied : ReplaceResult::Mismatch;
     }
@@ -488,12 +555,18 @@ struct Native {
         if (!p.valid()) return no;
         for (auto fn : {0x296480, 0x52e6e0, 0x290db0, 0x296600, 0x296720, 0x296af0, 0x2965c0, 0x33d5e0})
             if (!nxrt::fn_lookup(mb + fn)) return no;
-        const auto offset = arts::table(p.owner, p.weapon_type);
-        const auto lv = arts::level(p.owner, p.art);
-        if ((offset >= arts::Extra || lv >= arts::Extra) &&
+        const bool is_ira_drv = arts::is_ira_driver(p.owner);
+        if (is_ira_drv && (!ira || !nxrt::mem::is_mapped(uint64_t(ira), codex::kIraSaveExtent))) return no;
+        uint8_t *art_root = is_ira_drv ? ira : base;
+        const auto offset = is_ira_drv ? arts::ira_table(p.owner, p.weapon_type) : arts::table(p.owner, p.weapon_type);
+        const auto lv = is_ira_drv ? arts::ira_level(p.owner, p.art) : arts::level(p.owner, p.art);
+        if (!is_ira_drv && (offset >= arts::Extra || lv >= arts::Extra) &&
             !nxrt::mem::is_mapped(uint64_t(base), arts::Extent)) return no;
         uint32_t identity{};
-        std::memcpy(&identity, base + codex::kBaseOffDrivers + (p.owner - 1)*codex::kDriverStride + 12, 4);
+        if (is_ira_drv)
+            std::memcpy(&identity, ira + (p.owner - 17u) * codex::kIraDriverStride + 0x20u, 4);
+        else
+            std::memcpy(&identity, base + codex::kBaseOffDrivers + (p.owner - 1) * codex::kDriverStride + 12, 4);
         if (!(identity & 0xffff) || identity >> 16 != p.owner) return no;
         const auto saved = *ctx;
         const auto sp = (saved.x[31] & ~0xfull) - 32;
@@ -512,13 +585,13 @@ struct Native {
         };
         auto slots = [&] {
             arts::Slots ids{};
-            std::memcpy(ids.data(), base + offset, sizeof ids);
+            std::memcpy(ids.data(), art_root + offset, sizeof ids);
             return ids;
         };
         auto wp = [&] { return uint32_t(invoke(0x296720, p.owner, p.weapon_type, 0)); };
         auto rank = [&] { return call(0x290db0, p.owner, p.art); };
-        if (invoke(0x296480, p.owner, p.weapon_type, 0) != uint64_t(base) + offset ||
-            slots() != p.before || wp() != p.wp || base[lv] != p.rank || rank() != p.rank) return no;
+        if (invoke(0x296480, p.owner, p.weapon_type, 0) != uint64_t(art_root) + offset ||
+            slots() != p.before || wp() != p.wp || art_root[lv] != p.rank || rank() != p.rank) return no;
 
         // Retail menu roster: three current slots and at most one learned reserve.
         // Rebuild it in guest stack storage so stale or foreign art IDs cannot enter either mutator.
@@ -539,7 +612,7 @@ struct Native {
             invoke(0x2965c0, p.owner, p.weapon_type, sp);
         }
         const auto expected = p.rank + unsigned(p.upgrade());
-        return slots() == after && base[lv] == expected && rank() == expected && wp() == p.wp - p.cost
+        return slots() == after && art_root[lv] == expected && rank() == expected && wp() == p.wp - p.cost
              ? ReplaceResult::Applied : ReplaceResult::Mismatch;
     }
     uint32_t cap(uint32_t id) const {
@@ -554,9 +627,14 @@ struct Native {
         return true;
     }
     bool equip_ready() const {
-        return nxrt::fn_lookup(mb + 0x360b60) && nxrt::fn_lookup(mb + 0x361100);
+        return nxrt::fn_lookup(mb + 0x360b60) && nxrt::fn_lookup(mb + 0x361100) &&
+               (!ira || nxrt::fn_lookup(mb + 0x3615a0));
     }
     bool call_equip(const alvis::loadout::ApplyStep &step, uint32_t handle) const {
+        if (step.kind == alvis::loadout::SlotKind::Charm && step.item_id == 0u) {
+            // Retail f_71003615a0 swaps Charms directly (old unequipped automatically); never clear to 0.
+            return true;
+        }
         const uint64_t scratch = (ctx->x[31] & ~0xfull) - 0x40ull;
         if (!nxrt::mem::is_mapped(scratch, 16))
             return false;
@@ -570,6 +648,12 @@ struct Native {
             ctx->x[2] = step.item_id;
             ctx->x[3] = scratch;
             nxrt::dispatch_call(ctx, mb + 0x360b60);
+        } else if (step.kind == alvis::loadout::SlotKind::Charm) {
+            // Retail 3.0.1 f_71003615a0(driver_id, item_id, &handle)
+            ctx->x[0] = step.owner_id;
+            ctx->x[1] = step.item_id;
+            ctx->x[2] = scratch;
+            nxrt::dispatch_call(ctx, mb + 0x3615a0);
         } else {
             // Retail 3.0.1 f_7100361100(blade_id, item_id, slot_idx, &handle)
             ctx->x[0] = step.owner_id;
@@ -587,14 +671,14 @@ struct Native {
             if (!call_equip(u, 0u))
                 return false;
         }
-        auto fresh = inspect(base);
+        auto fresh = inspect(base, ira);
         for (const auto &e : plan.equip_steps) {
             // Prefer saved serial if it still exists and is unequipped; otherwise pass 0 so native picks a spare.
             uint32_t handle = 0u;
             if (e.serial) {
                 const auto &st = lookup(fresh.stock, e.item_id);
                 if (std::find(st.serials.begin(), st.serials.end(), e.serial) != st.serials.end()) {
-                    const uint32_t cat = static_cast<uint32_t>(e.kind);
+                    const uint32_t cat = (e.kind == alvis::loadout::SlotKind::AuxCore) ? 3u : 2u;
                     bool already_worn = false;
                     for (const auto &es : fresh.equipped_slots)
                         if (es.item_id == e.item_id && es.serial == e.serial)
@@ -605,7 +689,7 @@ struct Native {
             }
             if (!call_equip(e, handle))
                 return false;
-            fresh = inspect(base);
+            fresh = inspect(base, ira);
         }
         return true;
     }
@@ -619,7 +703,7 @@ struct Native {
                 // Ask it to allocate one unit, then restore quantity on its fresh slot.
                 if (!(call(0x35eb30, id, 1) & 1u) || !(call(0x35dfc0, id, 1) & 1u))
                     return false;
-                auto fresh = inspect(base);
+                auto fresh = inspect(base, ira);
                 if (lookup(fresh.stock, id).copies != 1 || lookup(fresh.stock, id).count != 1)
                     return false;
                 return change({id, 1, n, limit}, fresh);
@@ -771,7 +855,11 @@ void update(const Native &native, uint64_t visit, bool safe, bool supported, boo
     b.next = now + std::chrono::milliseconds(250);
     uint32_t mode = 0;
     auto obj = supported && visit && native.base ? game::deref_ptr(native.mb + 0xf26a78ull) : 0;
-    const bool live = obj && game::read_guest(obj + 8, mode) && mode == 0 && !(uint64_t(native.base) & 3) &&
+    const bool mode_ok = obj && game::read_guest(obj + 8, mode) &&
+                         (mode == 0u || (mode == 1u && native.ira &&
+                                         nxrt::mem::is_mapped(uint64_t(native.ira), codex::kIraSaveExtent)));
+    const bool is_ira = mode_ok && mode == 1u;
+    const bool live = mode_ok && !(uint64_t(native.base) & 3) &&
                       nxrt::mem::is_mapped(uint64_t(native.base), extent);
     auto key = live ? uint64_t(native.base) : 0;
     if (b.lastVisit != visit || b.lastBase != key) {
@@ -807,19 +895,33 @@ void update(const Native &native, uint64_t visit, bool safe, bool supported, boo
             return;
         }
         codex::LiveProgressSnapshot current;
-        size_t length = nxrt::mem::is_mapped(key,arts::Extent) ? arts::Extent : codex::kFormationExtent;
+        size_t length = !is_ira && nxrt::mem::is_mapped(key,arts::Extent) ? arts::Extent : codex::kFormationExtent;
         if (!native.ctx || !nxrt::mem::is_mapped(key,length) ||
-            !codex::parse_base_progress(native.base,length,current,codex::ProgressSource::Live) ||
-            !work.matches(current,index)) {
+            !codex::parse_base_progress(native.base,length,current,codex::ProgressSource::Live,is_ira)) {
+            b.stop_restore(R::Mismatch);
+            return;
+        }
+        if (is_ira) {
+            codex::parse_ira_progress(native.base,length,native.ira,codex::kIraSaveExtent,current);
+        }
+        if (!work.matches(current,index)) {
             b.stop_restore(R::Mismatch);
             return;
         }
         if (index == work.size()) { b.stop_restore(R::Applied); return; }
-        // Wait for XC2's outer native actor tasks (0x641520) from the previous step to drain cleanly
-        // before admitting the next step; otherwise enqueue_formation hits R::Busy and aborts mid-restore.
+        // Wait for XC2's outer native actor tasks (0x641520) and control-actor respawn from the previous step
+        // to settle cleanly before admitting the next step; otherwise enqueue_formation hits R::Busy or
+        // R::NoPosition (~25-35ms after step 1 finishes) and aborts mid-restore.
         if (nxrt::fn_lookup(native.mb + 0x641520) && (native.call(0x641520, 0) & 1)) {
             b.gate = Gate::Busy;
             return;
+        }
+        if (index < work.edits.size() && !work.edits[index].direct()) {
+            std::array<float, 3> pos{};
+            if (!party::formation_position(native.ctx, native.mb, pos)) {
+                b.gate = Gate::Busy;
+                return;
+            }
         }
         if (!work.gear.empty() && !native.equip_ready()) { b.stop_restore(R::Refused); return; }
         if (!work.uses.empty()) {
@@ -835,7 +937,8 @@ void update(const Native &native, uint64_t visit, bool safe, bool supported, boo
                 return;
             }
             std::vector<party_presets::Slot> slots;
-            codex::read_equipment(native.base,slots);
+            if (is_ira) codex::read_ira_equipment(native.base, native.ira, codex::kIraSaveExtent, slots);
+            else codex::read_equipment(native.base, slots);
             for (auto &[from,to] : work.gear) {
                 auto *actual=party_presets::slot_at(slots,to);
                 if (!actual || actual->item_id!=to.item_id) { b.stop_restore(R::Mismatch); return; }
@@ -846,6 +949,7 @@ void update(const Native &native, uint64_t visit, bool safe, bool supported, boo
         if (index < work.edits.size()) {
             b.lineup = work.edits[index];
             b.ticket = ~uint64_t{};
+            b.lineup_result = R::Pending;
             b.lineup_until = now + std::chrono::seconds(6);
         } else {
             const auto &a = work.assignments[index-work.edits.size()];
@@ -860,6 +964,10 @@ void update(const Native &native, uint64_t visit, bool safe, bool supported, boo
     if (b.lineup) {
         using R = formation::Result;
         const auto &p = *b.lineup;
+        auto read_live_party = [&]() {
+            return is_ira ? codex::read_party_ira(native.base, native.ira, codex::kIraSaveExtent)
+                          : codex::read_party(native.base);
+        };
         const bool same = live && p.epoch == b.epoch && native.ctx &&
                           nxrt::mem::is_mapped(key, codex::kFormationExtent);
         if (b.tracking) {
@@ -869,13 +977,13 @@ void update(const Native &native, uint64_t visit, bool safe, bool supported, boo
                                     : bool(native.call(0x641640,uint32_t(b.ticket)) & 1))) {
                 // The slots may already be correct while field actors are still being recreated.
                 // Only poll for the actor. Never resubmit a completed party change.
-                auto after = codex::read_party(native.base);
+                auto after = read_live_party();
                 // The retail menu marks ordinary Rex loans outside the party request.
                 // Wait for both endpoints to match, so a rejected task cannot leave a marker.
                 if (p.borrowing() && !b.marker_checked && p.matches(after, true)) {
                     b.marker_checked = true;
                     native.call(0x27cc00, p.incoming, 1);
-                    after = codex::read_party(native.base);
+                    after = read_live_party();
                     NXLOG_I("party", "Rex loan id=%u bond=%u marker=%u", unsigned(p.incoming),
                             unsigned(p.input()->bond), native.call(0x27cba0,p.incoming) & 1);
                 }
@@ -901,22 +1009,25 @@ void update(const Native &native, uint64_t visit, bool safe, bool supported, boo
             const bool ready = same && b.status_open && b.gate == Gate::Ready && now <= b.lineup_until &&
                                !b.request && !b.sell_request && !b.loadout_request && !b.replacement &&
                                (!p.replacing() || p.native_relaxed == b.relaxed) &&
-                               codex::read_party(native.base).same_state(p.before);
+                               read_live_party().same_state(p.before);
             if (b.menu_open) b.lineup_result = R::MenuOpen;
             else if (b.restore && ready && nxrt::fn_lookup(native.mb + 0x641520) &&
                      (native.call(0x641520, 0) & 1)) {
                 // Native outer tasks still draining between multi-step restore edits; wait until lineup_until.
+                b.lineup_result = R::Pending;
                 b.gate = Gate::Busy;
                 return;
             } else {
                 b.lineup_result = ready ? party::enqueue_formation(native.ctx, native.mb, p, b.ticket,
                                                                    b.lineup_position) : R::Refused;
-                if (b.restore && b.lineup_result == R::Busy && now < b.lineup_until) {
+                if (ready && (b.lineup_result == R::Busy || b.lineup_result == R::NoPosition) &&
+                    now < b.lineup_until) {
+                    b.lineup_result = R::Pending;
                     b.gate = Gate::Busy;
                     return;
                 }
             }
-            if (p.direct() && b.lineup_result == R::Applied && !p.matches(codex::read_party(native.base)))
+            if (p.direct() && b.lineup_result == R::Applied && !p.matches(read_live_party()))
                 b.lineup_result = R::Mismatch;
             if (b.lineup_result == R::Pending) {
                 b.tracking = true;
@@ -956,7 +1067,7 @@ void update(const Native &native, uint64_t visit, bool safe, bool supported, boo
         }, p);
     }
     if (!b.open && !b.gear_open) return;
-    auto snap = live ? inspect(native.base) : Snapshot{};
+    auto snap = live ? inspect(native.base, is_ira ? native.ira : nullptr) : Snapshot{};
     if (b.gate == Gate::Ready)
         for (auto id : b.interest)
             b.limits[id] = native.cap(id);
@@ -997,9 +1108,9 @@ void update(const Native &native, uint64_t visit, bool safe, bool supported, boo
                     break;
                 ++done;
                 if (!l.before || !l.after)
-                    snap = inspect(native.base);
+                    snap = inspect(native.base, is_ira ? native.ira : nullptr);
             }
-            snap = inspect(native.base);
+            snap = inspect(native.base, is_ira ? native.ira : nullptr);
             b.result = done == plan.lines.size() ? (b.undo ? Message::Undone : Message::Saved)
                        : done                    ? Message::Partial
                                                  : Message::Failed;
@@ -1015,7 +1126,7 @@ void update(const Native &native, uint64_t visit, bool safe, bool supported, boo
             const bool ok = native.apply_loadout(plan);
             NXLOG_I("alvis", "loadout %s: unequip=%zu equip=%zu (%s)", b.loadout_undo ? "undo" : "apply",
                     plan.unequip_steps.size(), plan.equip_steps.size(), ok ? "ok" : "failed");
-            snap = inspect(native.base);
+            snap = inspect(native.base, is_ira ? native.ira : nullptr);
             b.result = ok ? (b.loadout_undo ? Message::SnapUndone : Message::SnapApplied) : Message::Failed;
         }
     }
@@ -1047,7 +1158,7 @@ void update(const Native &native, uint64_t visit, bool safe, bool supported, boo
             const bool ok = native.sell_batch(plan, sold_lines, gold_added);
             NXLOG_I("alvis", "bulk sell: lines=%zu/%zu gold=+%llu (%s)", sold_lines, plan.lines.size(),
                     static_cast<unsigned long long>(gold_added), ok ? "ok" : "partial/failed");
-            snap = inspect(native.base);
+            snap = inspect(native.base, is_ira ? native.ira : nullptr);
             b.result = ok ? Message::Sold : (sold_lines > 0 ? Message::Partial : Message::Failed);
         }
     }
@@ -2468,10 +2579,14 @@ struct Browser {
             return false;
         }
         alvis::loadout::Preset one{"Single", alvis::Title::XC2, *equipped_slots};
-        const auto want = is_driver ? alvis::loadout::SlotKind::Accessory : alvis::loadout::SlotKind::AuxCore;
+        const bool is_charm = is_driver && slot_idx == 3u;
+        const auto want = is_charm ? alvis::loadout::SlotKind::Charm
+                        : is_driver ? alvis::loadout::SlotKind::Accessory
+                                    : alvis::loadout::SlotKind::AuxCore;
+        const uint8_t eff_slot = is_charm ? 0u : slot_idx;
         bool found = false;
         for (auto &es : one.slots) {
-            if (es.owner_id == owner_id && es.kind == want && es.slot_index == slot_idx) {
+            if (es.owner_id == owner_id && es.kind == want && es.slot_index == eff_slot) {
                 es.item_id = target_item_id;
                 es.serial = 0u;
                 found = true;
@@ -2479,7 +2594,7 @@ struct Browser {
             }
         }
         if (!found)
-            one.slots.push_back({owner_id, want, slot_idx, target_item_id, 0u});
+            one.slots.push_back({owner_id, want, eff_slot, target_item_id, 0u});
         auto p = alvis::loadout::build_apply_plan(alvis::Title::XC2, epoch, one, *equipped_slots, *stock);
         if (!p.valid(alvis::Title::XC2, epoch)) {
             msg = Message::Refused;
@@ -3014,8 +3129,10 @@ std::mutex browser_mutex;
 bool active() {
     return bridge.open.load() || bridge.gear_open.load() || bridge.status_open.load() || bridge.tracking.load();
 }
-void sample(Ctx *c, uint64_t mb, uint64_t visit, uint64_t base, bool safe, bool supported, bool logos_enabled) {
-    update({c, mb, reinterpret_cast<uint8_t *>(base)}, visit, safe, supported, logos_enabled);
+void sample(Ctx *c, uint64_t mb, uint64_t visit, uint64_t base, bool safe, bool supported, bool logos_enabled,
+            uint64_t ira) {
+    update({c, mb, reinterpret_cast<uint8_t *>(base), reinterpret_cast<uint8_t *>(ira)}, visit, safe, supported,
+           logos_enabled);
 }
 template <class Down> static void poll_search_keys(ui::RawHubPoll &hp, Down down) {
     if (!bridge.typing)

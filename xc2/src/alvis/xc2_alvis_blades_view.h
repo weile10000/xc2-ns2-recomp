@@ -177,14 +177,24 @@ inline void draw_blades_subview(const nxrt::gfx::CanvasBuildCtx& c, const Rect2D
         }
     }
 
-    // 3 Blade Slots strip (Cyan marks active/pickable slot).
-    const auto& g = did < gate.roster.gear.size() ? gate.roster.gear[did] : formation::Equipped{};
+    // 3 Blade Slots strip (Cyan marks active/pickable slot; Torna squads have 2 fixed Blades).
+    std::array<uint16_t, 3> drv_blades{};
+    unsigned lead_slot = 0u;
+    if (snap.is_torna) {
+        if (const auto dit = snap.driver_status.find(did); dit != snap.driver_status.end()) {
+            drv_blades = dit->second.blades;
+            if (dit->second.lead_blade == drv_blades[1]) lead_slot = 1u;
+        }
+    } else if (did < gate.roster.gear.size()) {
+        for (size_t k = 0; k < 3u; ++k) drv_blades[k] = gate.roster.gear[did].blades[k];
+        lead_slot = gate.roster.normal_lead(did);
+    }
     for (int i = 0; i < 3; ++i) {
         const auto& sr = B.slot_pills[static_cast<size_t>(i)];
-        const uint16_t bid = g.blades[static_cast<size_t>(i)];
-        const uint16_t vis_id = (did == 1 && bid == 1001 && gate.roster.aegis_form) ? uint16_t(1002) : bid;
-        const bool is_lead = bid && (static_cast<unsigned>(i) == gate.roster.normal_lead(did));
-        const bool locked = !bid && (i >= static_cast<int>(snap.unlocked_slots ? snap.unlocked_slots : 1));
+        const uint16_t bid = drv_blades[static_cast<size_t>(i)];
+        const uint16_t vis_id = (!snap.is_torna && did == 1 && bid == 1001 && gate.roster.aegis_form) ? uint16_t(1002) : bid;
+        const bool is_lead = bid && (static_cast<unsigned>(i) == lead_slot);
+        const bool locked = snap.is_torna ? (i >= 2) : (!bid && (i >= static_cast<int>(snap.unlocked_slots ? snap.unlocked_slots : 1)));
         bool pick_valid = false;
         if (picking) {
             auto cand = *edit.staged_plan();
@@ -206,7 +216,9 @@ inline void draw_blades_subview(const nxrt::gfx::CanvasBuildCtx& c, const Rect2D
         }
         char sbuf[96];
         const std::string bname = vis_id ? detail::resolve_blade_name(db, snap, vis_id, en)
-                                         : (locked ? (en ? "Locked" : "未解锁") : (en ? "Empty" : "空位"));
+                                         : (locked ? (snap.is_torna ? (en ? "Torna: 2 Blades" : "伊拉限 2 异刃")
+                                                                    : (en ? "Locked" : "未解锁"))
+                                                   : (en ? "Empty" : "空位"));
         std::snprintf(sbuf, sizeof(sbuf), "0%d %s%s", i + 1, bname.c_str(),
                       is_lead ? (en ? " · Lead" : " · 首发") : "");
         const float tx = vis_id ? (sr.x + psz + 14.f * sc) : (sr.x + 12.f * sc);
@@ -371,7 +383,7 @@ inline void draw_blades_subview(const nxrt::gfx::CanvasBuildCtx& c, const Rect2D
             cand.to = i;
             const bool ok = cand.valid();
             const std::string line =
-                "0" + std::to_string(i + 1) + "  " + detail::resolve_blade_name(db, snap, g.blades[i], en) +
+                "0" + std::to_string(i + 1) + "  " + detail::resolve_blade_name(db, snap, drv_blades[i], en) +
                 "  ·  " + block_reason_label(cand.check(), en);
             c.text(B.right_card.x + pad, iy + (20.f + i * 32.f) * sc, 15.f * sc,
                    theme::with_alpha(ok ? theme::kMint : theme::kDim, alpha), line.c_str());
@@ -549,10 +561,10 @@ inline void draw_synergy_subview(const nxrt::gfx::CanvasBuildCtx& c, const Rect2
     c.text(split.right.x + pad, split.right.y + pad, 20.f * sc, theme::with_alpha(theme::kWhite, alpha),
            en ? "/ Elemental Coverage & Blade Routes" : "/ 属性覆盖与异刃连击路线");
 
-    if (!db || !snap.valid || !snap.in_game || snap.is_torna) {
+    if (!db || !snap.valid || !snap.in_game) {
         c.text(split.left.x + pad, split.left.y + pad + 44.f * sc, 15.f * sc, theme::with_alpha(theme::kAmber, alpha),
-               en ? "Base-game live party and Codex index required. Unknown data is never counted as zero."
-                  : "需要本篇实时队伍与图鉴数据。未读全或缺失项将标明未确认，绝不计作零。");
+               en ? "Live party and Codex index required. Unknown data is never counted as zero."
+                  : "需要实时队伍与图鉴数据。未读全或缺失项将标明未确认，绝不计作零。");
         return;
     }
 
@@ -592,7 +604,9 @@ inline void draw_synergy_subview(const nxrt::gfx::CanvasBuildCtx& c, const Rect2
         std::string prov;
         for (const auto& src : srcs) {
             if (!prov.empty()) prov += "   |   ";
-            prov += detail::resolve_driver_name(src.driver, en) + "/" + detail::resolve_blade_name(db, snap, src.blade, en);
+            prov += src.blade
+                        ? (detail::resolve_driver_name(src.driver, en) + "/" + detail::resolve_blade_name(db, snap, src.blade, en))
+                        : detail::resolve_driver_name(src.driver, en);
         }
         if (prov.empty()) {
             prov = rep.alternatives[static_cast<size_t>(st)].empty()

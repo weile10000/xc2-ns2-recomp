@@ -37,6 +37,8 @@ struct Engagement {
 
 struct Roster {
     std::array<uint16_t, 10> members{};
+    std::array<uint16_t, 10> torna_vanguards{}; // Torna slot vanguard hero IDs (17..25) matching req+200+6*i.
+    bool is_torna{};
     uint32_t leader_kind{}, leader_id{}, secondary_kind{}, secondary_id{};
     std::array<Equipped, 7> gear{}; // Indexed by permanent Driver ID, independent of position.
     std::array<uint16_t, 3> control{};
@@ -92,13 +94,28 @@ struct Roster {
         auto b = o;
         a.control[1] = a.control[2] = 0;
         b.control[1] = b.control[2] = 0;
+        if (a.is_torna && b.is_torna && !a.secondary_id && !b.secondary_id) {
+            a.secondary_kind = b.secondary_kind = 0;
+        }
         return a == b;
     }
 
     bool editable() const {
         if (irregular || !scenario || leader_kind != 3 || !members[0] ||
-            (leader_id && leader_id != members[0]) || (secondary_kind && secondary_kind != 3) ||
-            secondary_id || control[0] != 1) return false;
+            (secondary_kind && secondary_kind != 3) || secondary_id || control[0] != 1) return false;
+        if (is_torna) {
+            if (leader_id && leader_id != members[0] && leader_id != torna_vanguards[0]) return false;
+            unsigned seen = 0;
+            for (unsigned i = 0; i < members.size(); ++i) {
+                const auto id = members[i];
+                if (!id) continue;
+                if ((i && i != 3 && !members[i-1]) || id < 17 || id > 19 ||
+                    (seen & (1u << (id - 17))) || !torna_vanguards[i]) return false;
+                seen |= 1u << (id - 17);
+            }
+            return true;
+        }
+        if (leader_id && leader_id != members[0]) return false;
         unsigned seen = 0;
         std::array<bool, 422> equipped{};
         for (unsigned i = 0; i < members.size(); ++i) {
@@ -332,7 +349,7 @@ struct Plan {
         return before.overdrives ? Block::None : Block::NoProtocol;
     }
     bool locked() const {
-        if (change != Change::Members) return false;
+        if (change != Change::Members || before.is_torna) return false;
         const bool touches_leader = (!from || !to);
         return touches_leader && before.scenario >= 1001 && before.scenario <= 1031;
     }
@@ -369,6 +386,7 @@ struct Plan {
             }
             return B::Invalid;
         }
+        if (before.is_torna) return B::Invalid;
         if (direct()) return check_direct();
         if (identity()) return check_identity();
         if (!driver || driver >= before.gear.size() || to >= 3 ||
@@ -431,6 +449,25 @@ struct Plan {
                 ids[to] = moved;
             } else if (from < 3 && to >= 3) {
                 // Move to reserve: append ids[from] at reserve tail `to`, compact active [0..2] left.
+                const uint16_t moved = ids[from];
+                for (unsigned i = from; i + 1 < 3; ++i) ids[i] = ids[i + 1];
+                ids[2] = 0;
+                ids[to] = moved;
+            }
+        }
+        return ids;
+    }
+    auto target_vanguards() const {
+        auto ids = before.torna_vanguards;
+        if (change == Change::Members && before.is_torna && valid()) {
+            if (before.members[to]) {
+                std::swap(ids[from], ids[to]);
+            } else if (from >= 3 && to < 3) {
+                const uint16_t moved = ids[from];
+                for (unsigned i = from; i + 1 < ids.size(); ++i) ids[i] = ids[i + 1];
+                ids[ids.size() - 1] = 0;
+                ids[to] = moved;
+            } else if (from < 3 && to >= 3) {
                 const uint16_t moved = ids[from];
                 for (unsigned i = from; i + 1 < 3; ++i) ids[i] = ids[i + 1];
                 ids[2] = 0;
@@ -539,7 +576,13 @@ struct Plan {
         auto expected = before;
         if (change == Change::Members) {
             expected.members = target();
-            expected.leader_id = expected.members[0];
+            if (before.is_torna) {
+                expected.torna_vanguards = target_vanguards();
+                expected.leader_id = expected.torna_vanguards[0] ? expected.torna_vanguards[0] : expected.members[0];
+                expected.secondary_kind = 3;
+            } else {
+                expected.leader_id = expected.members[0];
+            }
             return expected;
         }
         expected.gear[driver] = blade_target();
@@ -620,7 +663,14 @@ struct Plan {
             return after == projected(before_loan_marker);
         }
         const auto ids = target();
-        return valid() && after.editable() && after.members == ids && after.leader_id == ids[0] &&
+        if (before.is_torna) {
+            const auto vgs = target_vanguards();
+            return valid() && after.is_torna && after.editable() && after.members == ids &&
+                   after.torna_vanguards == vgs &&
+                   (after.leader_id == vgs[0] || after.leader_id == ids[0]) &&
+                   after.scenario == before.scenario;
+        }
+        return valid() && !after.is_torna && after.editable() && after.members == ids && after.leader_id == ids[0] &&
                after.gear == before.gear && after.scenario == before.scenario;
     }
 };
@@ -628,6 +678,43 @@ struct Plan {
 // Reorder whole native records in a private scratch request. Never patch live party memory.
 inline bool prepare(uint8_t *req, const Plan &p) {
     if (!req || !p.valid()) return false;
+    if (p.before.is_torna) {
+        if (p.change != Change::Members) return false;
+        // Retail Torna f_7100319500 / f_710031a200 stores 10 squad tuples of 6 bytes ({V, R1, R2}) at req + 200.
+        constexpr unsigned base_off = 200;
+        constexpr unsigned stride = 6;
+        for (unsigned i = 0; i < p.before.members.size(); ++i) {
+            uint16_t v = 0;
+            std::memcpy(&v, req + base_off + i * stride, 2);
+            if (v != p.before.torna_vanguards[i]) return false;
+        }
+        uint8_t *slots = req + base_off;
+        if (p.before.members[p.to]) {
+            std::swap_ranges(slots + p.from * stride, slots + (p.from + 1) * stride, slots + p.to * stride);
+        } else if (p.from >= 3 && p.to < 3) {
+            uint8_t moved[stride];
+            std::memcpy(moved, slots + p.from * stride, stride);
+            for (unsigned i = p.from; i + 1 < p.before.members.size(); ++i) {
+                std::memcpy(slots + i * stride, slots + (i + 1) * stride, stride);
+            }
+            std::memset(slots + (p.before.members.size() - 1) * stride, 0, stride);
+            std::memcpy(slots + p.to * stride, moved, stride);
+        } else if (p.from < 3 && p.to >= 3) {
+            uint8_t moved[stride];
+            std::memcpy(moved, slots + p.from * stride, stride);
+            for (unsigned i = p.from; i + 1 < 3; ++i) {
+                std::memcpy(slots + i * stride, slots + (i + 1) * stride, stride);
+            }
+            std::memset(slots + 2 * stride, 0, stride);
+            std::memcpy(slots + p.to * stride, moved, stride);
+        }
+        uint16_t new_leader = 0;
+        std::memcpy(&new_leader, slots, 2);
+        const uint32_t leaders[] = {3, new_leader, 0, 0};
+        std::memcpy(req + 0x104, leaders, sizeof leaders);
+        req[0x114] = 0;
+        return new_leader != 0;
+    }
     constexpr unsigned stride = 20;
     for (unsigned i = 0; i < p.before.members.size(); ++i) {
         const auto *entry = req + i*stride;

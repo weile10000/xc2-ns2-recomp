@@ -54,10 +54,16 @@ int main() {
     p.open({});
     tick(); apply(); // unsupported build
     p.supported = true;
-    mode[2] = 1; tick(); apply(); // Torna
+    mode[2] = 2; tick(); apply(); // unknown mode rejected
     mode[2] = 0; cheats = 1; tick(); apply();
     cheats = 0; tick(false); apply();
     assert(!backups && wallet[0] == 50);
+    // Torna mode (mode[2] == 1) edits and undoes gold cleanly with rolling backup.
+    mode[2] = 1; tick(); apply();
+    assert(backups == 1 && wallet[0] > 50 && wallet[1] == 123);
+    send({.action_x=true}); confirm(); tick();
+    assert(wallet[0] == 50 && backups == 1);
+    mode[2] = 0; backups = 0; tick();
     propose(); send({.cancel=true}); tick();
     assert(!backups && wallet[0] == 50);
     ok = false; apply();

@@ -2245,7 +2245,139 @@ static void test_party_presets() {
     assert(fs::remove(file.parent_path()));
 }
 
+static void test_torna_alvis_pipeline() {
+    using namespace xc2::codex;
+    using namespace xc2::party_presets;
+    using K = alvis::loadout::SlotKind;
+
+    // Build synthetic base_sd + ira_sd matching retail 3.0.1 Torna offsets.
+    std::vector<uint8_t> base(0x10b000u, 0);
+    std::vector<uint8_t> ira(kIraSaveExtent, 0);
+    auto put16 = [](std::vector<uint8_t>& buf, size_t off, uint16_t v) { std::memcpy(buf.data() + off, &v, 2); };
+    auto put32 = [](std::vector<uint8_t>& buf, size_t off, uint32_t v) { std::memcpy(buf.data() + off, &v, 4); };
+
+    // Scenario 11114, NG+ = 1
+    put16(base, kBaseOffScenarioFlag, 11114u);
+    base[kBaseOffNgPlus] = 1u;
+
+    // Squads: [Addam(18), Mythra(22), Minoth(23)], [Lora(17), Jin(20), Haze(21)], [Hugo(19), Brighid(24), Aegaeon(25)]
+    const uint16_t vangs[3] = {18, 17, 19};
+    const uint16_t r1s[3]   = {22, 20, 24};
+    const uint16_t r2s[3]   = {23, 21, 25};
+    const uint16_t ctrls[3] = {1, 3, 5};
+    for (size_t s = 0; s < 3; ++s) {
+        put16(base, kBaseOffPartyVanguard + s * kPartySlotStride, vangs[s]);
+        put16(base, kBaseOffPartyVanguard + s * kPartySlotStride + 2u, ctrls[s]);
+        put16(ira, kIraOffPartyRear1 + s * kPartySlotStride, r1s[s]);
+        put16(ira, kIraOffPartyRear2 + s * kPartySlotStride, r2s[s]);
+    }
+    put32(base, kBaseOffPartyVanguard + 0x3cu, 3u);  // leader_kind
+    put32(base, kBaseOffPartyVanguard + 0x40u, 18u); // leader_id
+    put32(base, kBaseOffPartyVanguard + 0x44u, 3u);  // secondary_kind
+    put32(base, kBaseOffPartyVanguard + 0x48u, 0u);  // secondary_id
+
+    // 9 Ira characters in ira_sd (stride 0x0dac)
+    for (size_t ch = 0; ch < 9; ++ch) {
+        const size_t o = ch * kIraDriverStride;
+        const uint16_t did = static_cast<uint16_t>(17 + ch);
+        put16(ira, o + 0x20u, 1u);
+        put16(ira, o + 0x22u, did);
+        put16(ira, o + 0x94u, 99u);
+        put16(ira, o + 0x96u, 7000u);
+        if (ch < 3) {
+            ira[o + 0x573u] = 1u; // 2 acc slots unlocked
+            put32(ira, o + 0x574u, (10u << 6) | 2u);
+            put16(ira, o + 0x578u, 524u);
+            put32(ira, o + 0x5a0u, (20u << 6) | 2u);
+            put16(ira, o + 0x5a4u, static_cast<uint16_t>(605u + ch * 21u));
+            ira[o + 0x584u + 6u] = 1u; // pouch 0 unlocked
+        }
+    }
+    // Lora (17) wt=28 arts (587, 585, 586), level 5, WP 500
+    const size_t lora_arts = xc2::arts::ira_table(17, 28);
+    put32(ira, lora_arts + 0, 587u);
+    put32(ira, lora_arts + 4, 585u);
+    put32(ira, lora_arts + 8, 586u);
+    put32(ira, lora_arts + 12, 500u);
+    for (uint32_t aid : {585u, 586u, 587u, 588u}) ira[xc2::arts::ira_level(17, aid)] = 5u;
+
+    // 6 Torna Blades (1127..1132) in base GfDataBlade table
+    const uint8_t elems[6] = {6, 3, 7, 8, 1, 2};
+    const uint8_t wtypes[6] = {18, 31, 1, 32, 7, 14};
+    for (size_t i = 0; i < 6; ++i) {
+        const size_t o = kBaseOffBladeTable + (133u + i) * kBladeSlotStride;
+        put16(base, o + 0u, 1u);
+        put16(base, o + 2u, static_cast<uint16_t>(20 + i));
+        put16(base, o + 6u, static_cast<uint16_t>(1127 + i));
+        base[o + 0x821u] = wtypes[i];
+        base[o + 0x822u] = 2u;
+        base[o + 0x823u] = elems[i];
+        put16(base, o + 0x82cu, static_cast<uint16_t>(5060 + i));
+        put16(base, o + 0xaeu, static_cast<uint16_t>(67 + i));
+        base[o + 0xaeu + 3u] = 3u;
+        put16(base, o + 0x678u, 17351u);
+        put32(base, o + 0x680u, (30u << 6) | 3u);
+    }
+
+    // ItemBox: 2x acc 524, 1x acc 551, 2x charm 605, 1x charm 604, 2x aux 17351, 1x pouch 40330
+    auto put_item = [&](size_t idx, uint32_t cat, uint32_t lid, uint32_t cnt, uint32_t serial) {
+        const size_t o = kBaseOffItemBox + idx * kItemSlotStride;
+        put32(base, o, (lid & 0x1FFFu) | ((cat & 0x3Fu) << 13u) | ((cnt & 0x3FFu) << 19u));
+        put32(base, o + 4u, 100u + static_cast<uint32_t>(idx));
+        put32(base, o + 8u, serial);
+    };
+    put_item(0, 2, 524, 1, 10);
+    put_item(1, 2, 524, 1, 11);
+    put_item(2, 2, 551, 1, 12);
+    put_item(3, 2, 605, 1, 20);
+    put_item(4, 2, 604, 1, 21);
+    put_item(5, 3, 17351 - 17000, 1, 30);
+    put_item(6, 10, 40330 - 40000, 5, 40);
+
+    LiveProgressSnapshot snap{};
+    assert(parse_base_progress(base.data(), base.size(), snap, ProgressSource::Live, true));
+    parse_ira_progress(base.data(), base.size(), ira.data(), ira.size(), snap);
+    assert(snap.valid && snap.in_game && snap.is_torna);
+    assert(snap.active_party_drivers == std::vector<uint16_t>({18, 17, 19}));
+    assert(snap.roster.members[0] == 18 && snap.roster.members[1] == 17 && snap.roster.members[2] == 19);
+    assert(snap.driver_status.at(17).level == 99 && snap.driver_status.at(17).acc_unlocked == 2);
+    assert((snap.driver_status.at(17).blades == std::array<uint16_t, 3>{1127, 1128, 0}));
+    assert((snap.driver_status.at(18).blades == std::array<uint16_t, 3>{1129, 1130, 0}));
+    assert(snap.driver_status.at(17).arts.at(28) == xc2::arts::Slots({587, 585, 586}));
+    assert(snap.blade_status.at(1129).element == 7 && snap.blade_status.at(1129).owner_driver == 18);
+    assert(snap.pouch_owned_count(40330) == 5);
+
+    // Torna field skills & blade roster & synergy
+    xc2::guide::world::Index db{};
+    db.weapon_roles[1] = 1; db.weapon_roles[7] = 2; db.weapon_roles[14] = 2;
+    db.weapon_roles[18] = 1; db.weapon_roles[31] = 3; db.weapon_roles[32] = 1;
+    db.arts_by_weapon[{17, 28}] = {585, 586, 587, 588};
+    db.art_details[587].combo_mask = 1u; // Break
+    const auto f_rep = xc2::guide::field::analyze(db, snap);
+    assert(f_rep.skills.at(67).total == 3 && f_rep.blades[0] == 6);
+    const auto b_rows = xc2::guide::blades::collect(db, snap, 18);
+    assert(b_rows.size() == 6);
+    const auto s_rep = xc2::guide::synergy::analyze(db, snap);
+    assert(s_rep.chain_depth == 1 && s_rep.elements[7] && s_rep.elements[8] && s_rep.slots.size() == 6);
+
+    // Torna presets capture, JSON round-trip (with SlotKind::Charm = 4), and scoped restore
+    const auto cap = capture(snap, {}, "torna-ng+");
+    assert(cap.has_value());
+    assert(cap->drivers.size() == 3 && cap->blades.size() == 6);
+    bool has_charm = false;
+    for (const auto& eq : cap->equipment) if (eq.kind == K::Charm && eq.owner_id == 17 && eq.item_id == 605) has_charm = true;
+    assert(has_charm);
+    auto target_p = *cap;
+    for (auto& eq : target_p.equipment) {
+        if (eq.kind == K::Accessory && eq.owner_id == 17 && eq.slot_index == 0) { eq.item_id = 551; eq.serial = 0; }
+        if (eq.kind == K::Charm && eq.owner_id == 17) { eq.item_id = 604; eq.serial = 0; }
+    }
+    const auto plan = scoped_restore(target_p, snap, db, 1, false, Scope{true, true, false, false});
+    assert(plan.issue == Issue::None && plan.is_torna && plan.gear.size() == 2 && plan.matches(snap, 0));
+}
+
 int main() {
+    test_torna_alvis_pipeline();
     test_party_restore();
     test_party_presets();
     test_fitting_status();

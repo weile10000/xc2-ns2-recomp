@@ -52,7 +52,7 @@ struct PartyLiveGate {
     formation::Roster roster{};
 
     bool editable() const {
-        return in_game && !is_torna && !menu_open && epoch != 0 && roster.editable();
+        return in_game && !menu_open && epoch != 0 && roster.editable();
     }
 };
 

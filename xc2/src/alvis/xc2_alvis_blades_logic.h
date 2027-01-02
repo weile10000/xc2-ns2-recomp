@@ -135,6 +135,10 @@ private:
 inline std::string resolve_blade_name(const guide::world::Index* db, const codex::LiveProgressSnapshot& snap,
                                       uint16_t bid, bool en) {
     if (!bid) return en ? "Empty" : "空位";
+    // CHR_Bl 1124..1132 carry Japanese dummy name "ウツロ" in raw chr_bl_ms; always use localized Torna names.
+    if (bid >= 1124u && bid <= 1132u) {
+        if (const char* known = shell::blade_name_fallback(bid, en)) return known;
+    }
     if (bid >= 1197u) {
         if (db) {
             for (const auto& cb : snap.live_common_blades) {

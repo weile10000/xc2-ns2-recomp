@@ -13,7 +13,7 @@
 
 namespace alvis::loadout {
 
-enum class SlotKind : uint8_t { Accessory = 2, AuxCore = 3 };
+enum class SlotKind : uint8_t { Accessory = 2, AuxCore = 3, Charm = 4 };
 
 struct EquippedSlot {
     uint32_t owner_id{};
@@ -314,7 +314,7 @@ inline std::vector<Preset> parse_presets(std::istream &in) {
             uint32_t owner = 0, item = 0, serial = 0;
             int kind = 0, slot_idx = 0;
             if ((ls >> owner >> kind >> slot_idx >> item >> serial) &&
-                (kind == int(SlotKind::Accessory) || kind == int(SlotKind::AuxCore)) &&
+                (kind == int(SlotKind::Accessory) || kind == int(SlotKind::AuxCore) || kind == int(SlotKind::Charm)) &&
                 slot_idx >= 0 && slot_idx < 8) {
                 cur.slots.push_back({owner, static_cast<SlotKind>(kind), static_cast<uint8_t>(slot_idx), item, serial});
             }

@@ -41,7 +41,7 @@ inline void draw_gold_subview(const nxrt::gfx::CanvasBuildCtx& c, const LogosLay
 
     const std::string live_val = g.live_epoch ? (std::to_string(g.live_gold) + " G") : "--";
     c.text(L.live_card.x + 12.f * sc, L.live_card.y + 7.f * sc, 12.f * sc, theme::with_alpha(theme::kCyan, alpha),
-           english ? "LIVE GOLD" : "本篇实时金币");
+           english ? "LIVE GOLD" : "实时金币");
     c.text(L.live_card.x + 12.f * sc, L.live_card.y + (compact ? 23.f : 27.f) * sc, (compact ? 17.5f : 20.f) * sc,
            theme::with_alpha(theme::kWhite, alpha), live_val.c_str());
     if (g.progress_valid) {

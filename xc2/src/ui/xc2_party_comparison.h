@@ -11,14 +11,33 @@ inline bool supported(const formation::Plan &p) {
 // An analysis input only. Never use the projection as an inventory or native task request.
 inline bool project(const codex::LiveProgressSnapshot &live, const formation::Plan &p,
                     codex::LiveProgressSnapshot &out) {
-    if (&out == &live || !live.valid || !live.in_game || live.is_torna || !supported(p) ||
+    if (&out == &live || !live.valid || !live.in_game || !supported(p) ||
         p.before != live.roster || !p.valid()) return false;
+    if (live.is_torna && p.change != formation::Change::Members) return false;
     out = live;
     auto &party = out.roster;
     using formation::Change;
     if (p.change == Change::Members) {
-        party.members = p.target();
-        party.leader_id = party.members[0];
+        party = p.projected();
+        if (live.is_torna) {
+            out.active_party_drivers.clear();
+            out.active_party_blades.clear();
+            for (size_t s = 0; s < 3u; ++s) {
+                const uint16_t did = party.members[s];
+                auto &team = out.torna_teams[s];
+                team = {};
+                if (!did) continue;
+                team.driver = did;
+                team.vanguard = party.torna_vanguards[s];
+                out.active_party_drivers.push_back(did);
+                if (auto dit = out.driver_status.find(did); dit != out.driver_status.end()) {
+                    team.blades = {dit->second.blades[0], dit->second.blades[1]};
+                    for (uint16_t bid : team.blades) {
+                        if (bid) out.active_party_blades.push_back(bid);
+                    }
+                }
+            }
+        }
         return true;
     }
     if (p.change == Change::Aegis) party.aegis_form ^= 1;

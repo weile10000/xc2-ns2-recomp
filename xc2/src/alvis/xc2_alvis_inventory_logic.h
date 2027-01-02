@@ -482,7 +482,7 @@ public:
                            const ::alvis::bag::Holdings& stock, const ::alvis::bag::Selection& favorites,
                            double now_sec) {
         if (!ready || !epoch) {
-            set_notice("需进入本篇大地图可编辑状态后方可清仓卖出", "Requires editable base-game field to sell.", true);
+            set_notice("需进入实时大地图可编辑状态后方可清仓卖出", "Requires editable live field to sell.", true);
             return false;
         }
         ::alvis::bag::SellPlan p{::alvis::Title::XC2, epoch, gold_before, {}};

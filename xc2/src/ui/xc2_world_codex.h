@@ -2970,7 +2970,7 @@ inline Index load_index() {
                 const auto id = t_dr_arts.first + i;
                 index.driver_arts[id] = pair_msg(m_dr_cn, m_dr_en, mid);
                 const auto driver = t_dr_arts.number(i, "Driver"), wt = t_dr_arts.number(i, "WpnType");
-                if (id > 770 || !driver || driver > 16 || !wt) continue;
+                if (id > 770 || !driver || driver > 25 || !wt) continue;
                 index.arts_by_weapon[{driver, wt}].push_back(id);
                 auto &art = index.art_details[id];
                 for (unsigned hit = 1; hit <= 16; ++hit) {

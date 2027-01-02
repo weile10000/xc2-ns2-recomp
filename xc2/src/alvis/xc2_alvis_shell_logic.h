@@ -566,6 +566,12 @@ inline const char* driver_name_fallback(uint16_t id, bool english) {
         case 17:         return english ? "Lora" : "劳拉";
         case 18:         return english ? "Addam" : "阿德尔";
         case 19:         return english ? "Hugo" : "尤格";
+        case 20:         return english ? "Jin" : "真";
+        case 21:         return english ? "Haze" : "霞";
+        case 22:         return english ? "Mythra" : "光";
+        case 23:         return english ? "Minoth" : "米诺奇";
+        case 24:         return english ? "Brighid" : "迦具土";
+        case 25:         return english ? "Aegaeon" : "绵津见";
         default:         return nullptr;
     }
 }
@@ -591,6 +597,15 @@ inline const char* blade_name_fallback(uint16_t id, bool english) {
         case 1108: case 1112: return english ? "Corvin" : "神八";
         case 1109:            return english ? "Crossette" : "火花的十字星";
         case 1111:            return english ? "Elma" : "艾尔玛";
+        case 1124:            return english ? "Lora" : "劳拉";
+        case 1125:            return english ? "Addam" : "阿德尔";
+        case 1126:            return english ? "Hugo" : "尤格";
+        case 1127:            return english ? "Jin" : "真";
+        case 1128:            return english ? "Haze" : "霞";
+        case 1129:            return english ? "Mythra" : "光";
+        case 1130:            return english ? "Minoth" : "米诺奇";
+        case 1131:            return english ? "Brighid" : "迦具土";
+        case 1132:            return english ? "Aegaeon" : "绵津见";
         default:              return nullptr;
     }
 }
@@ -691,7 +706,18 @@ inline PartyViewModel build_party_view_model_with_names(const codex::LiveProgres
         if (const char* en = driver_name_fallback(did, true)) row.name_en = en;
         else row.name_en = "Driver #" + std::to_string(did);
 
-        if (did < snap.roster.gear.size()) {
+        if (snap.is_torna) {
+            if (did < snap.party_slots.size()) {
+                row.blades = snap.party_slots[did];
+            } else if (const auto it = snap.driver_status.find(did); it != snap.driver_status.end()) {
+                row.blades = it->second.blades;
+            }
+            if (const auto it = snap.driver_status.find(did); it != snap.driver_status.end() && it->second.lead_blade) {
+                row.lead_blade_id = it->second.lead_blade;
+            } else {
+                row.lead_blade_id = row.blades[0];
+            }
+        } else if (did < snap.roster.gear.size()) {
             const auto& g = snap.roster.gear[did];
             for (size_t b = 0; b < 3; ++b) {
                 row.blades[b] = g.blades[b];

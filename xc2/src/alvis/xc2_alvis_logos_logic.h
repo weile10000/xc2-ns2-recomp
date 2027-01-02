@@ -72,12 +72,12 @@ enum class LogosGateState : uint8_t {
 inline const char* logos_gate_message(LogosGateState g, bool en) {
     switch (g) {
         case LogosGateState::Unsupported: return en ? "Requires supported 3.0.1 build" : "需要受支持的 3.0.1 版本";
-        case LogosGateState::NoField:     return en ? "Enter the base game field" : "请进入本篇大地图自由探索";
+        case LogosGateState::NoField:     return en ? "Enter the live game field" : "请进入大地图自由探索";
         case LogosGateState::Busy:        return en ? "Read-only during battle, events, travel or save/load"
                                                     : "战斗、事件、传送或存读档期间只读";
         case LogosGateState::Cheats:      return en ? "Disable runtime cheats to avoid conflicting writes"
                                                     : "请先关闭运行时金手指，避免重复写入冲突";
-        case LogosGateState::Ready:       return en ? "Base-game live field ready" : "本篇实时大地图已就绪";
+        case LogosGateState::Ready:       return en ? "Live field ready" : "实时大地图已就绪";
     }
     return "";
 }
@@ -529,7 +529,7 @@ public:
             return false;
         }
         if (!ready || !epoch) {
-            set_notice("需要本篇大地图实时就绪状态", "Requires live base-game field ready.", true);
+            set_notice("需要大地图实时就绪状态", "Requires live field ready.", true);
             return false;
         }
         const uint32_t id = selected_item_id();

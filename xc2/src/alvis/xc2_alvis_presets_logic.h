@@ -352,7 +352,7 @@ inline const char* issue_label(party_presets::Issue issue, bool english) {
         case I::Chip:     return english ? "Core Chip missing or incompatible" : "核心晶片缺货或不匹配";
         case I::Dispatch: return english ? "Blade on Merc Mission (recall separately)" : "异刃正在佣兵团派遣中";
         case I::Bond:     return english ? "Blade bonded to another Driver" : "异刃调谐归属不符";
-        case I::Field:    return english ? "Wait for an editable base-game field party" : "请在本篇大地图等待队伍可编辑";
+        case I::Field:    return english ? "Wait for an editable field party" : "请在大地图等待队伍可编辑";
         case I::Members:  return english ? "Party member not in current roster" : "角色尚未入队或出战人数不符";
         case I::Identity: return english ? "Change Nia's identity separately first" : "尼娅形态不同，请先单独切换";
         case I::Form:     return english ? "Special form mismatch" : "特殊形态不符";
@@ -368,7 +368,9 @@ namespace sidecar {
 
 inline std::filesystem::path meta_path_for(const std::filesystem::path& library_path) {
     if (library_path.empty()) return {};
-    return library_path.parent_path() / "alvis_party_slots.json";
+    const std::string fname = library_path.filename().string();
+    const bool is_ira = (fname.find("_ira") != std::string::npos);
+    return library_path.parent_path() / (is_ira ? "alvis_party_slots_ira.json" : "alvis_party_slots.json");
 }
 
 inline std::string serialize(const std::vector<SlotMeta>& metas) {
@@ -726,8 +728,8 @@ public:
             }
             auto captured = party_presets::capture(live, active_look, final_name);
             if (!captured) {
-                set_notice("需要完整的本篇大地图实时队伍才能保存",
-                           "A live base-game field party is required to capture.", true);
+                set_notice("需要完整的大地图实时队伍才能保存",
+                           "A live field party is required to capture.", true);
                 return false;
             }
             target.occupied = true;
@@ -879,7 +881,7 @@ public:
                                          const PartyPresetLiveGate& gate) const {
         LiveSlotPreview out{};
         const auto& e = selected_entry();
-        if (!e.occupied || !live.valid || !live.in_game || live.is_torna || !db) return out;
+        if (!e.occupied || !live.valid || !live.in_game || !db) return out;
         out.computed = true;
         if (e.meta.chapter > 0 && (e.meta.ng_plus != live.ng_plus ||
                                    (e.meta.chapter > live.chapter + 1))) {
@@ -1025,7 +1027,7 @@ public:
                               double now_sec) const {
         if (phase_ != PartyPresetPhase::Review && phase_ != PartyPresetPhase::SpendConfirm) return false;
         if (now_sec > expires_at_sec_) return false;
-        if (!gate.in_game || gate.is_torna || gate.menu_open || gate.epoch == 0) return false;
+        if (!gate.in_game || gate.menu_open || gate.epoch == 0) return false;
 
         const bool has_ord = (plan_.issue == party_presets::Issue::None) &&
                              (plan_.size() > 0 || has_appearance_plan_);
@@ -1180,7 +1182,7 @@ public:
     void capture_truthful_actual_readback(const codex::LiveProgressSnapshot& live) {
         report_actual_zh_.clear();
         report_actual_en_.clear();
-        if (!live.valid || !live.in_game || live.is_torna) return;
+        if (!live.valid || !live.in_game) return;
         for (const auto& change : plan_.gear) {
             const auto& to = change.after;
             const auto* actual = party_presets::slot_at(live.equipment, to);

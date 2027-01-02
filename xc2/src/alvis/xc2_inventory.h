@@ -19,7 +19,7 @@ void init(std::function<bool()> backup, std::function<std::filesystem::path()> p
           std::function<bool()> logos_enabled = [] { return false; });
 bool active();
 void sample(Ctx *ctx, uint64_t mb, uint64_t visit, uint64_t base, bool safe, bool supported,
-            bool logos_enabled = false);
+            bool logos_enabled = false, uint64_t ira = 0);
 void poll_search(ui::RawHubPoll &hp);
 
 enum class ReplaceResult { Idle, Pending, Refused, NoBackup, Applied, Mismatch };

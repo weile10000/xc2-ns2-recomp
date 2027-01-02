@@ -57,6 +57,12 @@ inline State classify(const LiveProgressSnapshot &live, uint16_t driver, uint16_
                       const BladeLiveStatus &b) {
     const auto it = live.driver_status.find(driver);
     if (b.duplicate || it == live.driver_status.end()) return State::Unknown;
+    if (live.is_torna) {
+        if (id >= 1127u && id <= 1132u) {
+            return b.owner_driver == driver ? State::Equipped : State::Special;
+        }
+        return State::Special;
+    }
     const auto &slots = it->second.blades;
     if (std::find(slots.begin(), slots.end(), id) != slots.end())
         return b.owner_driver == driver ? State::Equipped : State::Unknown;
@@ -107,11 +113,12 @@ struct Filter {
 
 inline std::vector<Row> collect(const world::Index &idx, const LiveProgressSnapshot &live, uint16_t driver) {
     std::vector<Row> rows;
-    if (!live.valid || live.is_torna || !driver || !live.driver_status.contains(driver)) return rows;
+    if (!live.valid || !driver || !live.driver_status.contains(driver)) return rows;
     rows.reserve(live.blade_status.size());
     for (const auto &[id, b] : live.blade_status) {
         if (id < 1001 || id > 1422 || !b.state) continue;
-        if (placeholder(id)) {
+        if (live.is_torna && (id < 1127u || id > 1132u)) continue;
+        if (!live.is_torna && placeholder(id)) {
             bool slotted = false;
             for (auto did : live.roster.members) {
                 auto it = live.driver_status.find(did);

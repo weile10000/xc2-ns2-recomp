@@ -490,8 +490,9 @@ inline SwitchHudPreview compute_field_switch_hud(bool lb_held,
 
 enum class PortraitAtlasKind : uint8_t {
     None = 0,
-    FaceWilay = 1,      // /menu/image/face.wilay (8x26, 256x256 BC3)
-    MenuFaceWilay = 2,  // /menu/image/mnu_face.wilay (8x12, 192x192 BC7, native diamond)
+    FaceWilay = 1,       // /menu/image/face.wilay (8x26, 256x256 BC3)
+    MenuFaceWilay = 2,   // /menu/image/mnu_face.wilay (8x12, 192x192 BC7, native diamond)
+    TornaFaceWilay = 3,  // /menu/image/dlc3_btl_face.wilay (8x2, 256x256 BC3, Torna CHR_Dr 17..25)
 };
 
 struct PortraitCellRef {
@@ -519,8 +520,14 @@ inline int driver_face_cell(uint16_t driver_id) {
     }
 }
 
-// Maps any XC2 CHR_Dr (1..12) or CHR_Bl (1001..1114) character ID to its portrait atlas + cell.
+// Maps any XC2 CHR_Dr (1..12, 17..25) or CHR_Bl (1001..1132) character ID to its portrait atlas + cell.
 inline PortraitCellRef portrait_for_character(uint16_t char_id) {
+    if (char_id >= 17u && char_id <= 25u) {
+        return {PortraitAtlasKind::TornaFaceWilay, static_cast<uint8_t>(char_id - 17u)};
+    }
+    if (char_id >= 1124u && char_id <= 1132u) {
+        return {PortraitAtlasKind::TornaFaceWilay, static_cast<uint8_t>(char_id - 1124u)};
+    }
     if (const int dc = driver_face_cell(char_id); dc >= 0) {
         return {PortraitAtlasKind::FaceWilay, static_cast<uint8_t>(dc)};
     }

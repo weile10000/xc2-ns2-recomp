@@ -24,7 +24,63 @@ struct Report {
 
 inline Report analyze(const world::Index &db, const codex::LiveProgressSnapshot &live) {
     Report r;
-    if (!live.valid || !live.in_game || live.is_torna) return r;
+    if (!live.valid || !live.in_game) return r;
+    if (live.is_torna) {
+        auto scan_fighter_arts = [&](uint16_t fighter_did, uint16_t team_driver, uint16_t blade_id) {
+            const auto dit = live.driver_status.find(fighter_did);
+            if (dit == live.driver_status.end()) { r.incomplete = true; return; }
+            const auto &ds = dit->second;
+            for (const auto &[wt, ids] : ds.arts) {
+                const auto pool = db.arts_by_weapon.find({fighter_did, wt});
+                if (pool == db.arts_by_weapon.end()) { r.unknown_arts = true; continue; }
+                for (auto aid : pool->second) {
+                    const auto detail = db.art_details.find(aid);
+                    if (detail == db.art_details.end()) continue;
+                    const bool used = std::find(ids.begin(), ids.end(), aid) != ids.end();
+                    if (!used && (aid >= ds.art_levels.size() || !ds.art_levels[aid])) continue;
+                    auto &out = used ? r.equipped : r.alternatives;
+                    for (unsigned k = 0; k < 4; ++k) {
+                        if (detail->second.combo_mask & (1u << k))
+                            out[k].push_back({team_driver, blade_id, aid});
+                    }
+                }
+            }
+        };
+        for (size_t pos = 0; pos < 3u; ++pos) {
+            const uint16_t drv = live.roster.members[pos];
+            if (drv < 17u || drv > 19u) continue;
+            scan_fighter_arts(drv, drv, 0u);
+            const auto dit = live.driver_status.find(drv);
+            if (dit == live.driver_status.end()) { r.incomplete = true; continue; }
+            for (uint16_t bid : dit->second.blades) {
+                if (!bid) continue;
+                const auto it = live.blade_status.find(bid);
+                if (it == live.blade_status.end()) { r.incomplete = true; continue; }
+                const auto &b = it->second;
+                const auto element = b.element;
+                const auto role = blades::role(db, bid, b);
+                r.slots.push_back({drv, bid, b.weapon_type, element, role});
+                if (element && element <= 8) r.elements[element] = true;
+                else r.incomplete = true;
+                if (role && role <= 3) ++r.roles[role];
+                const uint16_t hero_did = codex::torna_blade_to_hero_id(bid);
+                if (hero_did) scan_fighter_arts(hero_did, drv, bid);
+            }
+        }
+        while (r.chain_depth < 4 && !r.equipped[r.chain_depth].empty()) ++r.chain_depth;
+        for (const auto &path : db.blade_routes) {
+            unsigned missing = 0;
+            for (auto e : path) {
+                if (!e || e > 8) { missing = 9; break; }
+                if (r.elements[e]) continue;
+                if (missing && missing != e) { missing = 9; break; }
+                missing = e;
+            }
+            if (!missing) r.routes.push_back(path);
+            else if (missing <= 8) ++r.extra_routes[missing];
+        }
+        return r;
+    }
     for (size_t pos = 0; pos < 3; ++pos) {
         const auto did = live.roster.members[pos];
         if (!did) continue;
