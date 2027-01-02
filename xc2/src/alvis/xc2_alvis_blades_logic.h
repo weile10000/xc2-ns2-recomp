@@ -132,6 +132,38 @@ private:
 // Blade Status / Restriction Labels & Action Planning (preserves all P2-B3/B4/C gates)
 // ---------------------------------------------------------------------------
 
+inline std::string resolve_blade_name(const guide::world::Index* db, const codex::LiveProgressSnapshot& snap,
+                                      uint16_t bid, bool en) {
+    if (!bid) return en ? "Empty" : "空位";
+    if (bid >= 1197u) {
+        if (db) {
+            for (const auto& cb : snap.live_common_blades) {
+                if (cb.id == bid && cb.name_id) {
+                    if (const auto it = db->common_blade_names.find(cb.name_id); it != db->common_blade_names.end()) {
+                        const auto& txt = it->second.get(en);
+                        if (!txt.empty()) return txt;
+                    }
+                    break;
+                }
+            }
+        }
+        return shell::resolve_blade_label(snap, bid, en);
+    }
+    if (db) {
+        if (const auto it = db->blade_names.find(bid); it != db->blade_names.end()) {
+            const auto& txt = it->second.get(en);
+            if (!txt.empty()) return txt;
+        }
+        for (const auto& b : db->showcase.blades) {
+            if (b.id == bid) {
+                const auto& txt = b.name.get(en);
+                if (!txt.empty()) return txt;
+            }
+        }
+    }
+    return shell::resolve_blade_label(snap, bid, en);
+}
+
 inline const char* blade_state_label(guide::blades::State st, bool en) {
     using S = guide::blades::State;
     switch (st) {

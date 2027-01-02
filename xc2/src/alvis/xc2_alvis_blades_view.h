@@ -42,16 +42,7 @@ inline const char* role_lbl(uint8_t r, bool en) {
 
 inline std::string resolve_blade_name(const guide::world::Index* db, const codex::LiveProgressSnapshot& snap,
                                       uint16_t bid, bool en) {
-    if (!bid) return en ? "Empty" : "空位";
-    if (db) {
-        for (const auto& b : db->showcase.blades) {
-            if (b.id == bid) {
-                const auto& txt = b.name.get(en);
-                if (!txt.empty()) return txt;
-            }
-        }
-    }
-    return shell::resolve_blade_label(snap, bid, en);
+    return blades_ui::resolve_blade_name(db, snap, bid, en);
 }
 
 inline std::string resolve_driver_name(uint16_t did, bool en) {
@@ -131,10 +122,10 @@ inline BladesLayout compute_blades_layout(const Rect2D& body, float sc, bool com
     B.list = shell::compute_list_metrics({B.left_card.x + pad, list_y, inner_w, list_h},
                                          (compact ? 58.f : 66.f) * sc, (compact ? 4.f : 6.f) * sc);
 
-    // Scheme A / Fusion V1 split on the right: upper transparent 3D model stage (~48%) + lower compact floating card (~52%).
-    const float detail_h = (std::min)(B.right_card.h * 0.56f, (compact ? 350.f : 416.f) * sc);
-    const float stage_gap = 12.f * sc;
-    const float stage_h = (std::max)(80.f * sc, B.right_card.h - detail_h - stage_gap);
+    // Scheme A / Fusion V1 split on the right: generous upper transparent 3D Blade stage + compact lower card.
+    const float detail_h = (std::min)(B.right_card.h * 0.48f, (compact ? 316.f : 372.f) * sc);
+    const float stage_gap = 10.f * sc;
+    const float stage_h = (std::max)(120.f * sc, B.right_card.h - detail_h - stage_gap);
     B.stage_rect = {B.right_card.x, B.right_card.y, B.right_card.w, stage_h};
     B.detail_card = {B.right_card.x, B.right_card.y + stage_h + stage_gap, B.right_card.w, detail_h};
 
@@ -389,14 +380,14 @@ inline void draw_blades_subview(const nxrt::gfx::CanvasBuildCtx& c, const Rect2D
     }
 
     // Right Region — Scheme A Browse Mode:
-    // Upper transparent 3D model stage (no solid dark box; live 3D Blade model composites directly over twilight clouds).
+    // Upper transparent 3D model stage (strictly contained inside stage_rect so head & feet never clip).
     if (studio_tex_handle) {
         const float cx = B.stage_rect.x + B.stage_rect.w * 0.5f;
-        const float dim = (std::min)(B.stage_rect.w * 0.98f, B.stage_rect.h * 1.18f);
+        const float dim = (std::min)(B.stage_rect.w * 0.96f, B.stage_rect.h * 0.98f);
         nxrt::gfx::SdfDrawParams p{};
         p.mode = nxrt::gfx::SdfMode::ChamferTex;
         p.x = cx - dim * 0.5f;
-        p.y = B.stage_rect.y + (B.stage_rect.h - dim) * 0.42f;
+        p.y = B.stage_rect.y + (B.stage_rect.h - dim) * 0.50f;
         p.w = dim;
         p.h = dim;
         p.bevel_px = 0.f;

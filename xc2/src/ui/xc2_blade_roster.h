@@ -65,14 +65,14 @@ inline State classify(const LiveProgressSnapshot &live, uint16_t driver, uint16_
         (id >= 1124 && id <= 1132) || ((id == 1113 || id == 1114) && !live.roster.linked_active(id))) return State::Special;
     if (b.mercenary || b.state == 2) return State::Merc;
     if (b.state != 1 || b.restricted) return State::Away;
-    if (id == 1011 && (driver != 1 || live.roster.nia_present() || live.roster.nia_driver_state ||
-                       b.bonded_driver != 1)) return State::Nia;
+    if (id == 1011 && (driver != 1 || b.bonded_driver != 1)) return State::Nia;
     if (id == 1022) return State::Special;
     if (poppi(id) != (driver == 4)) return State::Poppi;
     if (b.owner_driver && (!live.driver_joined(b.owner_driver) || b.owner_driver == driver))
         return State::Unknown;
     if (id == 1008 && b.owner_driver == 5) return State::Special;
-    if (id == 1042 || id == 1001 || (id > 1189 && id < 1197)) return State::Special;
+    if (id == 1042 || (id == 1001 && (driver != 1 || !live.roster.relaxation_flags)) ||
+        (id > 1189 && id < 1197)) return State::Special;
     if (b.owner_driver) {
         const auto *e = live.roster.record(id);
         if (!e || e->owner != b.owner_driver || e->blocked) return State::Busy;

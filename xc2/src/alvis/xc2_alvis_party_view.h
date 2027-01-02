@@ -96,7 +96,8 @@ inline void draw_swap_review(const nxrt::gfx::CanvasBuildCtx& c, const shell::Sh
         }
         const uint16_t b_id = before[static_cast<size_t>(i)];
         const uint16_t a_id = after[static_cast<size_t>(i)];
-        const bool changed = (static_cast<unsigned>(i) == plan.from || static_cast<unsigned>(i) == plan.to);
+        const bool changed = (b_id != a_id) ||
+                             (static_cast<unsigned>(i) == plan.from || static_cast<unsigned>(i) == plan.to);
 
         const Rect2D rr{G.left_card.x + pad + 52.f * sc, y, G.left_card.w - pad * 2.f - 52.f * sc, row_h};
         if (i == 0 || i == 3) {
@@ -112,17 +113,29 @@ inline void draw_swap_review(const nxrt::gfx::CanvasBuildCtx& c, const shell::Sh
         const float psz = row_h - 14.f * sc;
         auto draw_side = [&](float sx, uint16_t did, bool is_after) {
             const Rect2D pr{sx, rr.y + 7.f * sc, psz, psz};
-            theme::draw_portrait(c, face, mnu_face, did, pr, sc, alpha,
-                                 changed ? (is_after ? theme::kGold : theme::kCyanSoft) : 0x4C6D8866u);
+            if (did != 0u) {
+                theme::draw_portrait(c, face, mnu_face, did, pr, sc, alpha,
+                                     changed ? (is_after ? theme::kGold : theme::kCyanSoft) : 0x4C6D8866u);
+            } else {
+                theme::fill_rect(c, pr, 0x09192CD0u, 0x06111FD8u, alpha,
+                                 changed ? (is_after ? theme::kGold : theme::kCyanSoft) : 0x3D556B66u, 6.f * sc, 1.1f * sc);
+                const char* sym = "-";
+                float sw = 0.f, sh = 0.f;
+                c.measure_text(16.f * sc, sym, &sw, &sh);
+                c.text(pr.x + (pr.w - sw) * 0.5f, pr.y + (pr.h - sh) * 0.5f, 16.f * sc,
+                       theme::with_alpha(theme::kDim, alpha), sym);
+            }
             char num[8];
             std::snprintf(num, sizeof(num), "%02d", i + 1);
             const float tx = pr.x + pr.w + 10.f * sc;
             c.text(tx, rr.y + (i == 0 ? 10.f : 20.f) * sc, 14.f * sc,
                    theme::with_alpha(changed ? theme::kGoldBright : theme::kCyan, alpha), num);
+            const std::string lbl = did ? driver_label(vm, did, english)
+                                        : std::string(english ? "Empty" : "空位");
             c.text(tx + 26.f * sc, rr.y + (i == 0 ? 8.f : 18.f) * sc, (L.compact ? 16.5f : 19.f) * sc,
-                   theme::with_alpha(changed ? theme::kGoldBright : theme::kWhite, alpha),
-                   driver_label(vm, did, english).c_str());
-            if (i == 0) {
+                   theme::with_alpha(!did ? theme::kDim : changed ? theme::kGoldBright : theme::kWhite, alpha),
+                   lbl.c_str());
+            if (i == 0 && did) {
                 c.text(tx + 26.f * sc, rr.y + rr.h - 24.f * sc, 13.f * sc,
                        theme::with_alpha(is_after && changed ? theme::kMint : theme::kCyan, alpha),
                        english ? "Leader" : "队长");
@@ -266,101 +279,183 @@ inline void draw_party_page(const nxrt::gfx::CanvasBuildCtx& c, const shell::She
     }
 
     const auto& pm = ctrl.page_memory(shell::Section::Party);
-    const auto filter = static_cast<shell::PartyFilter>(std::clamp(pm.filter, 0, shell::kPartyFilterCount - 1));
-    const auto visible_ids = vm.filtered_indices(filter);
-    const int total = static_cast<int>(visible_ids.size());
+    const auto roster_layout = build_party_roster_layout(G.left_card, sc, L.compact, vm, swap, gate);
+    const int total = static_cast<int>(roster_layout.items.size());
     const int selected = total > 0 ? std::clamp(pm.selected, 0, total - 1) : -1;
-    const int scroll_top = total > 0
-                               ? ui::logic::adjust_scroll_offset(selected, pm.scroll_top, G.list.visible_rows, total)
-                               : 0;
     const bool picking_target = (swap.phase() == SwapPhase::SelectTarget);
+    const bool content_focus = (ctrl.focus_zone() == shell::FocusZone::Content);
 
-    // Left Card: Roster list with CYAN swap-source marker + SINGLE GOLD FOCUS.
+    // Left Card: Partitioned Roster (Fixed 3 Active Slots + Horizontal Divider + Reserve Zone, no filter bar).
     theme::draw_card(c, G.left_card, sc, alpha, true);
     const float pad = (L.compact ? 14.f : 20.f) * sc;
     const char* roster_hdr = picking_target
-                                 ? (english ? "/ Select Swap Target" : "/ 选择换位目标")
+                                 ? (english ? "/ Select Target Slot" : "/ 选择交换或补位目标")
                                  : (english ? "/ Party Roster" : "/ 当前编成");
     c.text(G.left_card.x + pad, G.left_card.y + (L.compact ? 16.f : 20.f) * sc,
            (L.compact ? 18.f : 21.f) * sc,
            theme::with_alpha(picking_target ? theme::kCyan : theme::kWhite, alpha), roster_hdr);
 
     char count_buf[96];
-    std::snprintf(count_buf, sizeof(count_buf), english ? "Active %d  ·  Reserve %d" : "出战 %d  ·  待命 %d",
+    std::snprintf(count_buf, sizeof(count_buf), english ? "Active %d/3  ·  Reserve %d" : "出战 %d/3  ·  待命 %d",
                   vm.active_count(), vm.reserve_count());
     float cw = 0.f, ch = 0.f;
     c.measure_text(14.f * sc, count_buf, &cw, &ch);
     c.text(G.left_card.x + G.left_card.w - pad - cw, G.left_card.y + (L.compact ? 19.f : 24.f) * sc,
            14.f * sc, theme::with_alpha(theme::kCyan, alpha), count_buf);
 
-    const bool content_focus = (ctrl.focus_zone() == shell::FocusZone::Content);
-    for (int f = 0; f < shell::kPartyFilterCount; ++f) {
-        const auto pr = shell::compute_filter_pill(G.filter_bar, f, shell::kPartyFilterCount, sc);
-        const bool pill_gold = content_focus && !picking_target && focus_subzone == 1 && sub_cursor == f;
-        theme::draw_pill(c, pr, sc, alpha, shell::party_filter_label(static_cast<shell::PartyFilter>(f), english),
-                         f == static_cast<int>(filter), pill_gold);
-    }
-
     if (total == 0) {
         const char* empty_msg =
-            !vm.valid
-                ? (english ? "No active save snapshot yet. Enter the game field or load a save to inspect your party."
-                           : "尚未读取到存档快照。进入游戏场景或读档后将实时显示当前队伍。")
-                : (english ? "No party members match the current filter." : "当前筛选条件下没有队伍成员。");
+            english ? "No active save snapshot yet. Enter the game field or load a save to inspect your party."
+                    : "尚未读取到存档快照。进入游戏场景或读档后将实时显示当前队伍。";
         const auto wrapped = ui::sdf::wrap_two_lines_measured(
-            empty_msg, G.list.viewport.w - 16.f * sc, english,
+            empty_msg, G.left_card.w - pad * 2.f - 16.f * sc, english,
             [&](const std::string& s) { return ui::sdf::text_width(c, 16.f * sc, s.c_str()); });
-        c.text(G.list.viewport.x + 8.f * sc, G.list.viewport.y + 24.f * sc, 16.f * sc,
+        c.text(G.left_card.x + pad + 8.f * sc, G.left_card.y + 72.f * sc, 16.f * sc,
                theme::with_alpha(theme::kMuted, alpha), wrapped.first.c_str());
         if (!wrapped.second.empty()) {
-            c.text(G.list.viewport.x + 8.f * sc, G.list.viewport.y + 48.f * sc, 16.f * sc,
+            c.text(G.left_card.x + pad + 8.f * sc, G.left_card.y + 96.f * sc, 16.f * sc,
                    theme::with_alpha(theme::kMuted, alpha), wrapped.second.c_str());
         }
     } else {
-        for (int vis = 0; vis < G.list.visible_rows; ++vis) {
-            const int list_idx = scroll_top + vis;
-            if (list_idx >= total) break;
-            const auto& row = vm.rows[static_cast<size_t>(visible_ids[static_cast<size_t>(list_idx)])];
-            const auto rr = G.list.row_rect(vis);
-            const bool is_sel = (list_idx == selected);
+        // Section label: Active Zone (fixed 3 slots)
+        c.text(roster_layout.active_header.x, roster_layout.active_header.y, 13.5f * sc,
+               theme::with_alpha(theme::kCyan, alpha),
+               english ? "ACTIVE PARTY  (FIXED 3 SLOTS · MIN 1)" : "出战区（固定 3 格 · 最少 1 人）");
+
+        // Horizontal divider separating Active Zone & Reserve Zone
+        theme::hline(c, roster_layout.active_header.x, roster_layout.divider_y,
+                     roster_layout.active_header.w, 1.5f * sc, 0x5CE8FF77u, alpha);
+
+        // Section label: Reserve Zone
+        c.text(roster_layout.reserve_header.x, roster_layout.reserve_header.y, 13.5f * sc,
+               theme::with_alpha(theme::kMuted, alpha),
+               english ? "RESERVE  (BENCH)" : "待命区");
+
+        for (int idx = 0; idx < total; ++idx) {
+            const auto& item = roster_layout.items[static_cast<size_t>(idx)];
+            const auto& rr = item.rect;
+            const bool is_sel = (idx == selected);
             const bool is_gold_focus = is_sel && content_focus && (picking_target || focus_subzone == 0);
-            const bool is_source = picking_target && row.roster_slot == swap.source_slot();
-            const bool valid_target = picking_target && !is_source &&
-                                      swap.can_pair(swap.source_slot(), row.roster_slot, gate);
+            const bool is_source =
+                picking_target && item.kind != RosterItemKind::ReserveDrop &&
+                item.roster_slot == swap.source_slot() &&
+                ((item.kind == RosterItemKind::ActiveEmpty) == swap.source_is_empty_active());
+            const bool valid_target = picking_target && !is_source && swap.can_pair_item(item, gate);
 
             if (is_gold_focus) {
                 theme::draw_gold_focus_box(c, rr, sc, alpha);
             } else if (is_source || is_sel) {
                 theme::draw_cyan_context_box(c, rr, sc, alpha);
-            } else if (vis + 1 < G.list.visible_rows && list_idx + 1 < total) {
-                theme::hline(c, rr.x + 8.f * sc, rr.y + rr.h + G.list.row_gap * 0.5f, rr.w - 16.f * sc, 1.f * sc,
-                             theme::kHairline, alpha);
+            } else if (item.kind == RosterItemKind::ReserveDrop) {
+                theme::fill_rect(c, rr, 0x262014D0u, 0x16120CD8u, alpha, theme::kAmber, 8.f * sc, 1.2f * sc);
+            } else if (item.kind == RosterItemKind::ActiveEmpty) {
+                theme::fill_rect(c, rr, 0x0A1B30B8u, 0x071324C8u, alpha,
+                                 valid_target ? theme::kCyanSoft : 0x3A5A7666u, 8.f * sc, 1.1f * sc);
+            } else {
+                const bool has_next_in_zone =
+                    (idx + 1 < total) && (idx + 1 != roster_layout.reserve_start_index);
+                if (has_next_in_zone) {
+                    theme::hline(c, rr.x + 8.f * sc, rr.y + rr.h + 3.f * sc, rr.w - 16.f * sc, 1.f * sc,
+                                 theme::kHairline, alpha);
+                }
             }
 
-            const float port_sz = rr.h - 14.f * sc;
-            const Rect2D pr{rr.x + 12.f * sc, rr.y + 7.f * sc, port_sz, port_sz};
+            const float port_sz = (std::max)(26.f * sc, rr.h - 14.f * sc);
+            const Rect2D pr{rr.x + 12.f * sc, rr.y + (rr.h - port_sz) * 0.5f, port_sz, port_sz};
+            const float tx = pr.x + pr.w + 14.f * sc;
+
+            if (item.kind == RosterItemKind::ActiveEmpty) {
+                theme::fill_rect(c, pr, 0x09192CD0u, 0x06111FD8u, alpha,
+                                 is_gold_focus ? theme::kGold : is_source ? theme::kCyan : valid_target ? theme::kMint : 0x41648066u,
+                                 6.f * sc, 1.2f * sc);
+                const char* sym = "+";
+                float sw = 0.f, sh = 0.f;
+                c.measure_text(18.f * sc, sym, &sw, &sh);
+                c.text(pr.x + (pr.w - sw) * 0.5f, pr.y + (pr.h - sh) * 0.5f, 18.f * sc,
+                       theme::with_alpha(is_gold_focus ? theme::kGoldBright : valid_target ? theme::kMint : theme::kDim, alpha),
+                       sym);
+
+                char slot_str[16];
+                std::snprintf(slot_str, sizeof(slot_str), "%02d", item.roster_slot + 1);
+                c.text(tx, rr.y + 10.f * sc, 14.5f * sc,
+                       theme::with_alpha(is_gold_focus ? theme::kGoldBright : theme::kCyan, alpha), slot_str);
+
+                const char* empty_title = is_source
+                                              ? (english ? "Empty Active Slot (Selected)" : "空出战格（已选起点）")
+                                              : (english ? "Empty Active Slot" : "空位 · 可加入出战");
+                c.text(tx + 30.f * sc, rr.y + 8.f * sc, (L.compact ? 16.5f : 19.f) * sc,
+                       theme::with_alpha(is_gold_focus ? theme::kGoldBright : valid_target ? theme::kMint : theme::kMuted, alpha),
+                       empty_title);
+
+                const char* empty_sub =
+                    valid_target
+                        ? (english ? "Place selected reserve Driver here" : "按 A 将所选待命成员补入出战")
+                    : is_source
+                        ? (english ? "Select a reserve Driver below to fill this slot" : "请选择下方待命成员补入此空位")
+                    : (vm.reserve_count() > 0)
+                        ? (english ? "Press [A] to pull a reserve Driver into active party" : "按 A 可从待命区拉入成员出战")
+                        : (english ? "No reserve Drivers available" : "当前无待命成员可补位");
+                c.text(tx, rr.y + rr.h - 24.f * sc, 13.f * sc, theme::with_alpha(theme::kDim, alpha), empty_sub);
+
+                if (valid_target && is_gold_focus) {
+                    const char* tag = english ? "Fill [A]" : "补位 [A]";
+                    float tw = 0.f, th = 0.f;
+                    c.measure_text(14.f * sc, tag, &tw, &th);
+                    c.text(rr.x + rr.w - 16.f * sc - tw, rr.y + (rr.h - th) * 0.5f, 14.f * sc,
+                           theme::with_alpha(theme::kGoldBright, alpha), tag);
+                }
+                continue;
+            }
+
+            if (item.kind == RosterItemKind::ReserveDrop) {
+                theme::fill_rect(c, pr, 0x3A2B14D8u, 0x22190CE0u, alpha,
+                                 is_gold_focus ? theme::kGold : theme::kAmber, 6.f * sc, 1.3f * sc);
+                const char* sym = "+";
+                float sw = 0.f, sh = 0.f;
+                c.measure_text(18.f * sc, sym, &sw, &sh);
+                c.text(pr.x + (pr.w - sw) * 0.5f, pr.y + (pr.h - sh) * 0.5f, 18.f * sc,
+                       theme::with_alpha(is_gold_focus ? theme::kGoldBright : theme::kAmber, alpha), sym);
+
+                c.text(tx, rr.y + 8.f * sc, (L.compact ? 16.5f : 19.f) * sc,
+                       theme::with_alpha(is_gold_focus ? theme::kGoldBright : theme::kAmber, alpha),
+                       english ? "+ Move to Reserve" : "+ 转为待命");
+                c.text(tx, rr.y + rr.h - 24.f * sc, 13.f * sc, theme::with_alpha(theme::kMuted, alpha),
+                       english ? "Remove selected active Driver from battle roster"
+                               : "将已选出战成员撤回待命区（自动前移补位）");
+                if (is_gold_focus) {
+                    const char* tag = english ? "Reserve [A]" : "下场 [A]";
+                    float tw = 0.f, th = 0.f;
+                    c.measure_text(14.f * sc, tag, &tw, &th);
+                    c.text(rr.x + rr.w - 16.f * sc - tw, rr.y + (rr.h - th) * 0.5f, 14.f * sc,
+                           theme::with_alpha(theme::kGoldBright, alpha), tag);
+                }
+                continue;
+            }
+
+            // Occupied ActiveMember or ReserveMember
+            const auto& row = vm.rows[static_cast<size_t>(item.vm_row_index)];
             theme::draw_portrait(c, face, mnu_face, row.driver_id, pr, sc, alpha,
                                  is_gold_focus ? theme::kGold : is_source ? theme::kCyan : row.active ? theme::kCyanSoft : 0x4C6D8877u);
 
-            const float tx = pr.x + pr.w + 14.f * sc;
             char slot_str[16];
             std::snprintf(slot_str, sizeof(slot_str), "%02d", row.roster_slot + 1);
-            c.text(tx, rr.y + 11.f * sc, 15.f * sc,
+            c.text(tx, rr.y + 10.f * sc, 14.5f * sc,
                    theme::with_alpha(is_gold_focus ? theme::kGoldBright : theme::kCyan, alpha), slot_str);
 
-            const float name_x = tx + 32.f * sc;
+            const float name_x = tx + 30.f * sc;
             const std::string& dname = row.display_name(english);
-            c.text(name_x, rr.y + 8.f * sc, (L.compact ? 18.f : 21.f) * sc,
+            const float name_fs = (L.compact ? 17.f : 20.f) * sc;
+            c.text(name_x, rr.y + 7.f * sc, name_fs,
                    theme::with_alpha(is_gold_focus ? theme::kGoldBright : is_source ? theme::kCyan : theme::kWhite, alpha),
                    dname.c_str());
 
             float nw = 0.f, nh = 0.f;
-            c.measure_text((L.compact ? 18.f : 21.f) * sc, dname.c_str(), &nw, &nh);
+            c.measure_text(name_fs, dname.c_str(), &nw, &nh);
             const char* role_tag = is_source ? (english ? "SOURCE" : "换位起点")
                                    : row.leader ? (english ? "LEADER" : "队长")
                                    : row.active ? (english ? "ACTIVE" : "出战")
                                                 : (english ? "RESERVE" : "待命");
-            const Rect2D badge_r{name_x + nw + 10.f * sc, rr.y + 10.f * sc, (is_source ? 78.f : 64.f) * sc, 22.f * sc};
+            const Rect2D badge_r{name_x + nw + 10.f * sc, rr.y + 9.f * sc, (is_source ? 78.f : 64.f) * sc, 21.f * sc};
             theme::fill_rect(c, badge_r, (is_source || row.leader) ? 0x165278E0u : 0x0E233BD0u,
                              (is_source || row.leader) ? 0x0E3A58E8u : 0x09182BD8u, alpha,
                              (is_source || row.leader) ? theme::kCyan : 0x4E83A666u, 4.f * sc, 1.0f * sc);
@@ -378,13 +473,15 @@ inline void draw_party_page(const nxrt::gfx::CanvasBuildCtx& c, const shell::She
             if (blades_line.empty()) blades_line = english ? "No engaged Blades" : "暂无同调异刃";
             const float max_sub_w = (std::max)(80.f * sc, rr.x + rr.w - tx - 108.f * sc);
             blades_line = ui::sdf::truncate_text(std::move(blades_line), max_sub_w, [&](const std::string& s) {
-                return ui::sdf::text_width(c, 13.5f * sc, s.c_str());
+                return ui::sdf::text_width(c, 13.f * sc, s.c_str());
             });
-            c.text(tx, rr.y + rr.h - 27.f * sc, 13.5f * sc, theme::with_alpha(theme::kMuted, alpha),
+            c.text(tx, rr.y + rr.h - 24.f * sc, 13.f * sc, theme::with_alpha(theme::kMuted, alpha),
                    blades_line.c_str());
 
             if (valid_target && is_gold_focus) {
-                const char* swap_tag = english ? "Swap [A]" : "换位 [A]";
+                const char* swap_tag = swap.source_is_empty_active()
+                                           ? (english ? "Join [A]" : "上场 [A]")
+                                           : (english ? "Swap [A]" : "交换 [A]");
                 float sw = 0.f, sh = 0.f;
                 c.measure_text(14.f * sc, swap_tag, &sw, &sh);
                 c.text(rr.x + rr.w - 16.f * sc - sw, rr.y + (rr.h - sh) * 0.5f, 14.f * sc,
@@ -399,25 +496,32 @@ inline void draw_party_page(const nxrt::gfx::CanvasBuildCtx& c, const shell::She
             }
         }
 
-        const auto thumb = ui::sdf::compute_scrollbar_thumb(
-            G.list.viewport.y, G.list.viewport.h, G.list.visible_rows, total, scroll_top, 24.f * sc);
-        if (thumb.visible) {
-            const float sx = G.list.viewport.x + G.list.viewport.w + 4.f * sc;
-            theme::fill_rect(c, {sx, G.list.viewport.y, 4.f * sc, G.list.viewport.h}, 0x264B6C66u, 0x264B6C66u, alpha);
-            theme::fill_rect(c, {sx, thumb.y, 4.f * sc, thumb.h}, theme::kCyan, 0x3BAAD8FFu, alpha);
+        if (roster_layout.reserve_empty_rect.w > 1.f) {
+            const auto& er = roster_layout.reserve_empty_rect;
+            theme::fill_rect(c, er, 0x08152699u, 0x06101EA8u, alpha, 0x35506855u, 8.f * sc, 1.0f * sc);
+            const char* no_res = english ? "No reserve Drivers in current party." : "当前无待命成员。";
+            float nw = 0.f, nh = 0.f;
+            c.measure_text(14.f * sc, no_res, &nw, &nh);
+            c.text(er.x + 16.f * sc, er.y + (er.h - nh) * 0.5f, 14.f * sc,
+                   theme::with_alpha(theme::kDim, alpha), no_res);
         }
     }
 
-    // Right Card: Selected Driver overview + Blades + Live Gate / Result Banner.
+    // Right Card: Selected Driver overview + Blades (or Empty/ReserveDrop guidance) + Live Gate / Result Banner.
     theme::draw_card(c, G.right_card, sc, alpha, true);
-    const char* detail_hdr = picking_target
-                                 ? (english ? "/ Swap Target Preview" : "/ 换位目标详情")
-                                 : (english ? "/ Member Details" : "/ 成员详情");
+    const RosterDisplayItem* sel_item =
+        (selected >= 0 && selected < total) ? &roster_layout.items[static_cast<size_t>(selected)] : nullptr;
+    const char* detail_hdr =
+        picking_target
+            ? (english ? "/ Target Preview" : "/ 目标槽位详情")
+        : (sel_item && sel_item->kind == RosterItemKind::ActiveEmpty)
+            ? (english ? "/ Empty Active Slot" : "/ 空出战槽位")
+            : (english ? "/ Member Details" : "/ 成员详情");
     c.text(G.right_card.x + pad, G.right_card.y + (L.compact ? 16.f : 20.f) * sc,
            (L.compact ? 18.f : 21.f) * sc, theme::with_alpha(theme::kWhite, alpha), detail_hdr);
 
-    if (selected >= 0 && selected < total) {
-        const auto& sel = vm.rows[static_cast<size_t>(visible_ids[static_cast<size_t>(selected)])];
+    if (sel_item && sel_item->vm_row_index >= 0) {
+        const auto& sel = vm.rows[static_cast<size_t>(sel_item->vm_row_index)];
         const float hero_y = G.right_card.y + (L.compact ? 54.f : 64.f) * sc;
         const float hero_sz = (L.compact ? 84.f : 104.f) * sc;
         const Rect2D hero_pr{G.right_card.x + pad, hero_y, hero_sz, hero_sz};
@@ -503,6 +607,52 @@ inline void draw_party_page(const nxrt::gfx::CanvasBuildCtx& c, const shell::She
             c.text(btx, sr.y + sr.h - 22.f * sc, 13.f * sc,
                    theme::with_alpha(is_lead ? theme::kCyan : theme::kMuted, alpha), sub);
         }
+    } else if (sel_item && sel_item->kind == RosterItemKind::ActiveEmpty) {
+        const float y0 = G.right_card.y + (L.compact ? 64.f : 78.f) * sc;
+        char slot_hdr[64];
+        std::snprintf(slot_hdr, sizeof(slot_hdr),
+                      english ? "Active Slot %02d  ·  Open" : "出战位 %02d  ·  空位",
+                      sel_item->roster_slot + 1);
+        c.text(G.right_card.x + pad, y0, (L.compact ? 20.f : 24.f) * sc,
+               theme::with_alpha(theme::kCyan, alpha), slot_hdr);
+        const char* desc =
+            vm.reserve_count() > 0
+                ? (english ? "Press [A] on this empty slot, then choose a reserve Driver to fill the active party. You can also pick a reserve Driver first and select this slot."
+                           : "可先按 [A] 选中此空位，再选择待命成员补入出战；也可先选中待命成员，再点此空位直接上场（按原生规则自动左对齐补位）。")
+                : (english ? "No reserve Drivers are currently available to join this slot (story-limited or solo party)."
+                           : "当前队伍没有待命成员（例如剧情阶段或仅剩当前成员），暂无法从此空位补人。");
+        const auto wrapped = ui::sdf::wrap_two_lines_measured(
+            desc, G.right_card.w - pad * 2.f, english,
+            [&](const std::string& s) { return ui::sdf::text_width(c, 15.f * sc, s.c_str()); });
+        c.text(G.right_card.x + pad, y0 + 44.f * sc, 15.f * sc, theme::with_alpha(theme::kMuted, alpha),
+               wrapped.first.c_str());
+        if (!wrapped.second.empty()) {
+            c.text(G.right_card.x + pad, y0 + 68.f * sc, 15.f * sc, theme::with_alpha(theme::kMuted, alpha),
+                   wrapped.second.c_str());
+        }
+    } else if (sel_item && sel_item->kind == RosterItemKind::ReserveDrop) {
+        const float y0 = G.right_card.y + (L.compact ? 64.f : 78.f) * sc;
+        const uint16_t src_id =
+            (swap.source_slot() >= 0 && swap.source_slot() < static_cast<int>(gate.roster.members.size()))
+                ? gate.roster.members[static_cast<size_t>(swap.source_slot())]
+                : 0u;
+        const std::string title =
+            (english ? "Move " : "将 ") + detail::driver_label(vm, src_id, english) +
+            (english ? " to Reserve" : " 转为待命");
+        c.text(G.right_card.x + pad, y0, (L.compact ? 20.f : 24.f) * sc,
+               theme::with_alpha(theme::kAmber, alpha), title.c_str());
+        const char* desc =
+            english ? "Remaining active Drivers shift left automatically. At least 1 active Driver is always required."
+                    : "确认后将进入变更对比页。其余出战成员自动前移补位，队伍始终至少保留 1 名出战成员。";
+        const auto wrapped = ui::sdf::wrap_two_lines_measured(
+            desc, G.right_card.w - pad * 2.f, english,
+            [&](const std::string& s) { return ui::sdf::text_width(c, 15.f * sc, s.c_str()); });
+        c.text(G.right_card.x + pad, y0 + 44.f * sc, 15.f * sc, theme::with_alpha(theme::kMuted, alpha),
+               wrapped.first.c_str());
+        if (!wrapped.second.empty()) {
+            c.text(G.right_card.x + pad, y0 + 68.f * sc, 15.f * sc, theme::with_alpha(theme::kMuted, alpha),
+                   wrapped.second.c_str());
+        }
     }
 
     // Bottom status / result banner inside right card.
@@ -521,10 +671,19 @@ inline void draw_party_page(const nxrt::gfx::CanvasBuildCtx& c, const shell::She
     } else if (picking_target && swap.source_slot() >= 0 &&
                swap.source_slot() < static_cast<int>(gate.roster.members.size())) {
         theme::fill_rect(c, banner, 0x123B5CD8u, 0x0A263EE0u, alpha, theme::kCyan, 8.f * sc, 1.3f * sc);
-        const std::string tip =
-            (english ? "Source: " : "已选起点：") +
-            detail::driver_label(vm, gate.roster.members[static_cast<size_t>(swap.source_slot())], english) +
-            (english ? " · Choose partner [A] or Cancel [B]" : " · 选择另一名成员 [A] 进入对比，或 [B] 取消");
+        std::string tip;
+        if (swap.source_is_empty_active()) {
+            tip = english ? "Source: Empty Active Slot · Pick a reserve Driver [A] to join, or [B] Cancel"
+                          : "已选空出战位 · 请选下方待命成员 [A] 补位上场，或 [B] 取消";
+        } else {
+            const uint16_t src_id = gate.roster.members[static_cast<size_t>(swap.source_slot())];
+            tip = (english ? "Source: " : "已选起点：") + detail::driver_label(vm, src_id, english) +
+                  (swap.source_slot() < 3
+                       ? (english ? " · Swap [A], pick +Reserve, or [B] Cancel"
+                                  : " · 选任意成员交换 / 选「+ 转为待命」下场 [A]，或 [B] 取消")
+                       : (english ? " · Swap any Driver or fill empty active slot [A], or [B] Cancel"
+                                  : " · 选已有成员交换或填出战空位 [A]，或 [B] 取消"));
+        }
         c.text(banner.x + 14.f * sc, banner.y + 13.f * sc, 14.f * sc, theme::with_alpha(theme::kCyan, alpha), tip.c_str());
     } else {
         const char* hint = nullptr;
@@ -534,24 +693,31 @@ inline void draw_party_page(const nxrt::gfx::CanvasBuildCtx& c, const shell::She
         } else if (focus_subzone == 2) {
             hint = english ? "[A] Manage in Party > Blades   ·   [X] Blade Detail   ·   [Left] Back to Roster"
                            : "[A] 前往队伍→异刃管理   ·   [X] 查看异刃详情   ·   [←] 返回成员列表";
-        } else if (selected >= 0) {
-            const auto& row = vm.rows[static_cast<size_t>(visible_ids[static_cast<size_t>(selected)])];
+        } else if (sel_item) {
             const int act = swap.active_count(gate);
-            if (!row.active) {
-                hint = act < 3 ? (english ? "[A] Join Active   ·   [X] Swap   ·   [Y] Leader   ·   [Right] Blades"
-                                          : "[A] 加入出战   ·   [X] 换位   ·   [Y] 设为队长   ·   [→] 选异刃")
-                               : (english ? "[A] Swap into Party (Full)   ·   [Y] Leader   ·   [Right] Blades"
-                                          : "[A] 与出战成员交换（满3人） · [Y] 设为队长 · [→] 选异刃");
+            const int tot = swap.total_members(gate);
+            if (sel_item->kind == RosterItemKind::ActiveEmpty) {
+                hint = vm.reserve_count() > 0
+                           ? (english ? "[A] Pull Reserve into Active Slot"
+                                      : "[A] 选择待命成员补入出战")
+                           : (english ? "No reserve Drivers available to fill this slot"
+                                      : "当前无待命成员可补位");
+            } else if (sel_item->kind == RosterItemKind::ReserveMember) {
+                hint = english ? "[A] Swap / Fill Empty Active   ·   [Y] Leader   ·   [Right] Blades"
+                               : "[A] 选目标交换/补满出战   ·   [Y] 设为队长   ·   [→] 选异刃";
             } else if (act > 1) {
-                hint = english ? "[A] Move to Reserve   ·   [X] Swap   ·   [Y] Leader   ·   [Right] Blades"
-                               : "[A] 转为待命   ·   [X] 换位   ·   [Y] 设为队长   ·   [→] 选异刃";
+                hint = english ? "[A] Swap / Move Reserve   ·   [X] Quick Reserve   ·   [Y] Leader   ·   [Right] Blades"
+                               : "[A] 换位/下场   ·   [X] 一键待命   ·   [Y] 设为队长   ·   [→] 选异刃";
+            } else if (tot > 1) {
+                hint = english ? "[A] Swap with Reserve (min 1 active)   ·   [Right] Blades"
+                               : "[A] 与待命成员交换（最少 1 人出战，不可待命） · [→] 选异刃";
             } else {
-                hint = english ? "Sole active Driver (locked as Leader)   ·   [X] Swap   ·   [Right] Blades"
-                               : "仅剩 1 人出战（不可待命 · 锁定队长） · [X] 换位 · [→] 选异刃";
+                hint = english ? "Sole party member (min 1 active)   ·   [Right] Blades"
+                               : "当前仅剩 1 名在队成员（不可待命或换位） · [→] 选异刃";
             }
         } else {
-            hint = english ? "[A] Active/Reserve   ·   [X] Swap   ·   [Y] Leader"
-                           : "[A] 出战/待命   ·   [X] 换位   ·   [Y] 设为队长";
+            hint = english ? "[A] Select / Swap   ·   [X] Reserve   ·   [Y] Leader"
+                           : "[A] 选目标/换位   ·   [X] 转为待命   ·   [Y] 设为队长";
         }
         c.text(banner.x + 4.f * sc, banner.y + 14.f * sc, 13.5f * sc, theme::with_alpha(theme::kDim, alpha), hint);
     }

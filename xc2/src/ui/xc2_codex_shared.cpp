@@ -462,10 +462,18 @@ bool CodexStore::poll_and_refresh(bool force_progress) {
             be.element = lcb.element;
             const std::string wt_cn = be.wpn_type_name.cn.empty() ? ("#" + std::to_string(lcb.wpn_type)) : be.wpn_type_name.cn;
             const std::string wt_en = be.wpn_type_name.en.empty() ? ("#" + std::to_string(lcb.wpn_type)) : be.wpn_type_name.en;
-            const std::string base_nm = lcb.name.empty() ? ("#" + std::to_string(lcb.id)) : lcb.name;
+            std::string nm_cn, nm_en;
+            if (lcb.name_id) {
+                if (const auto nit = index.common_blade_names.find(lcb.name_id); nit != index.common_blade_names.end()) {
+                    nm_cn = nit->second.cn;
+                    nm_en = nit->second.en;
+                }
+            }
+            if (nm_cn.empty()) nm_cn = lcb.name.empty() ? ("#" + std::to_string(lcb.id)) : lcb.name;
+            if (nm_en.empty()) nm_en = nm_cn;
             be.name = {
-                base_nm + " [" + wt_cn + "] #" + std::to_string(lcb.id),
-                base_nm + " [" + wt_en + "] #" + std::to_string(lcb.id),
+                nm_cn + " [" + wt_cn + "] #" + std::to_string(lcb.id),
+                nm_en + " [" + wt_en + "] #" + std::to_string(lcb.id),
             };
             be.outfits.clear();
             be.outfits.push_back({lcb.model, {}, {"当前造型", "Active"}, true, false});

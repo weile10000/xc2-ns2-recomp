@@ -37,6 +37,18 @@ struct EquippedSlotView {
     const std::string& sub(bool en) const { return (en && !sub_en.empty()) ? sub_en : sub_zh; }
 };
 
+struct DriverAffinitySkillView {
+    uint16_t skill_id = 0;
+    bool hidden_chart = false;
+    std::string name_zh;
+    std::string name_en;
+    std::string effect_zh;
+    std::string effect_en;
+
+    const std::string& name(bool en) const { return (en && !name_en.empty()) ? name_en : name_zh; }
+    const std::string& effect(bool en) const { return (en && !effect_en.empty()) ? effect_en : effect_zh; }
+};
+
 struct CharacterViewData {
     std::vector<uint16_t> party_drivers;
     uint16_t driver_id = 1;
@@ -45,12 +57,24 @@ struct CharacterViewData {
     std::string driver_class_en;
     std::array<uint16_t, 6> driver_stats{};
     std::array<EquippedSlotView, 3> accessories{};
-    std::array<EquippedSlotView, 2> pouches{};
+    std::array<EquippedSlotView, 3> pouches{};
+    std::string arts_weapon_zh;
+    std::string arts_weapon_en;
+    uint8_t arts_weapon_type = 0;
+    uint32_t arts_wp = 0;
+    std::vector<uint8_t> arts_weapon_types;
     std::string arts_summary_zh;
     std::string arts_summary_en;
     std::array<uint16_t, 3> engaged_blades{};
     uint8_t unlocked_blade_slots = 3;
     uint8_t lead_blade_slot = 0;
+
+    // Driver Affinity Chart growth entries (Standard Chart + NG+ Hidden Chart)
+    int driver_std_unlocked = 0;
+    int driver_std_total = 0;
+    int driver_hid_unlocked = 0;
+    int driver_hid_total = 0;
+    std::vector<DriverAffinitySkillView> driver_affinity_skills;
 
     // Active Blade Detail fields (when mode == BladeDetail)
     uint16_t blade_id = 0;
@@ -92,11 +116,14 @@ struct CharacterLayout {
 
     // Driver overview ring slots
     std::array<Rect2D, 3> acc_slots{};
-    std::array<Rect2D, 2> pouch_slots{};
+    std::array<Rect2D, 3> pouch_slots{};
     Rect2D arts_slot{};
     Rect2D appear_slot{};
     std::array<Rect2D, 3> blade_cards{};
     std::array<Rect2D, 3> blade_swap_btns{};
+
+    // Driver Arts action pills on right compare card (Slot 1, Slot 2, Slot 3, Upgrade)
+    std::array<Rect2D, 4> art_action_btns{};
 
     // Blade detail ring slots
     Rect2D chip_slot{};
@@ -158,26 +185,26 @@ inline CharacterLayout compute_character_layout(const Rect2D& workspace, float s
     const float lx = L.left_col.x + pad;
     const float lw = L.left_col.w - pad * 2.f;
 
-    // Driver Overview Left Ring Slots
+    // Driver Overview Left Ring Slots (3 Accessories + 3 Pouches + Arts/WP + Appearance)
     {
-        float y = L.left_col.y + (compact ? 38.f : 44.f) * sc;
-        const float sh = (compact ? 54.f : 62.f) * sc;
-        const float sg = (compact ? 6.f : 8.f) * sc;
+        float y = L.left_col.y + (compact ? 34.f : 40.f) * sc;
+        const float sh = (compact ? 44.f : 52.f) * sc;
+        const float sg = (compact ? 4.f : 6.f) * sc;
         for (int i = 0; i < 3; ++i) {
             L.acc_slots[static_cast<size_t>(i)] = {lx, y, lw, sh};
             y += sh + sg;
         }
-        y += (compact ? 22.f : 26.f) * sc;
-        const float ph = (compact ? 50.f : 56.f) * sc;
-        for (int i = 0; i < 2; ++i) {
+        y += (compact ? 18.f : 22.f) * sc;
+        const float ph = (compact ? 42.f : 48.f) * sc;
+        for (int i = 0; i < 3; ++i) {
             L.pouch_slots[static_cast<size_t>(i)] = {lx, y, lw, ph};
             y += ph + sg;
         }
-        y += (compact ? 22.f : 26.f) * sc;
-        const float ah = (compact ? 54.f : 60.f) * sc;
+        y += (compact ? 18.f : 22.f) * sc;
+        const float ah = (compact ? 54.f : 62.f) * sc;
         L.arts_slot = {lx, y, lw, ah};
         y += ah + sg;
-        L.appear_slot = {lx, y, lw, (compact ? 46.f : 52.f) * sc};
+        L.appear_slot = {lx, y, lw, (compact ? 42.f : 48.f) * sc};
     }
 
     // Driver Overview Center Bottom 3 Blade Cards (distinct View Detail vs Swap Blade button)
@@ -246,7 +273,7 @@ inline CharacterLayout compute_character_layout(const Rect2D& workspace, float s
                                                     (compact ? 52.f : 58.f) * sc, 4.f * sc);
     }
 
-    // Right Confirm Buttons
+    // Right Confirm Buttons + Driver Arts 4 action buttons
     {
         const float rpad = (compact ? 14.f : 18.f) * sc;
         const float bh = (compact ? 36.f : 42.f) * sc;
@@ -254,6 +281,17 @@ inline CharacterLayout compute_character_layout(const Rect2D& workspace, float s
         const float by = L.right_col.y + L.right_col.h - rpad - bh;
         L.apply_btn = {L.right_col.x + rpad, by, bw, bh};
         L.cancel_btn = {L.apply_btn.x + bw + 10.f * sc, by, bw, bh};
+
+        const float abh = (compact ? 30.f : 34.f) * sc;
+        const float ab_gap = 8.f * sc;
+        const float slot_w = (L.right_col.w - rpad * 2.f - ab_gap * 2.f) / 3.f;
+        const float upg_y = by - abh - (compact ? 30.f : 36.f) * sc;
+        const float slot_y = upg_y - abh - 6.f * sc;
+        for (int i = 0; i < 3; ++i) {
+            L.art_action_btns[static_cast<size_t>(i)] = {
+                L.right_col.x + rpad + static_cast<float>(i) * (slot_w + ab_gap), slot_y, slot_w, abh};
+        }
+        L.art_action_btns[3] = {L.right_col.x + rpad, upg_y, L.right_col.w - rpad * 2.f, abh};
     }
 
     return L;
@@ -261,20 +299,10 @@ inline CharacterLayout compute_character_layout(const Rect2D& workspace, float s
 
 namespace detail {
 
-inline void draw_gear_icon(const nxrt::gfx::CanvasBuildCtx& c, const ui::WilayAtlas* acc_atlas, int cell,
+inline void draw_gear_icon(const nxrt::gfx::CanvasBuildCtx& c, const ui::WilayAtlas* item_atlas, int cell,
                            const Rect2D& r, float alpha, theme::Color tint = 0xFFFFFFFFu) {
-    ui::AtlasCellUV uv{};
-    if (acc_atlas && cell >= 0 && ui::compute_cell_uv(acc_atlas, 96, cell, 0.015f, uv)) {
-        nxrt::gfx::SdfDrawParams p{};
-        p.mode = nxrt::gfx::SdfMode::ChamferTex;
-        p.x = r.x; p.y = r.y; p.w = r.w; p.h = r.h;
-        p.bevel_px = 4.f;
-        p.alpha = alpha;
-        p.u0 = uv.u0; p.v0 = uv.v0; p.u1 = uv.u1; p.v1 = uv.v1;
-        p.fill_rgba0 = tint;
-        p.fill_rgba1 = tint;
-        c.emit_sdf(p, uv.tex_handle);
-    } else {
+    if (!theme::draw_all_item_cell(c, item_atlas, cell, r, alpha, tint,
+                                   0x102A46D0u, 0x08172AD8u, theme::kCyanSoft, 5.f)) {
         theme::fill_rect(c, r, 0x163A5CC8u, 0x0C233AD8u, alpha, theme::kCyanSoft, 5.f, 1.f);
     }
 }
@@ -292,11 +320,11 @@ inline void draw_studio_subject(const nxrt::gfx::CanvasBuildCtx& c, const Rect2D
                      0x30C8F550u, 0x124A7A18u, alpha, theme::kCyanSoft, ped_h * 0.5f, 1.0f * sc);
 
     if (tex_handle) {
-        const float dim = (std::min)(stage.w * 1.06f, stage.h * 1.02f);
+        const float dim = (std::min)(stage.w * 0.96f, stage.h * 0.96f);
         nxrt::gfx::SdfDrawParams p{};
         p.mode = nxrt::gfx::SdfMode::ChamferTex;
         p.x = cx - dim * 0.5f;
-        p.y = stage.y + (stage.h - dim) * 0.48f;
+        p.y = stage.y + (stage.h - dim) * 0.50f;
         p.w = dim;
         p.h = dim;
         p.bevel_px = 0.f;
@@ -390,6 +418,155 @@ inline void draw_compare_right_card(const nxrt::gfx::CanvasBuildCtx& c, const Ch
     c.text(rx, y, 18.5f * sc,
            theme::with_alpha(ctrl.is_confirming() ? theme::kGoldBright : theme::kCyan, alpha), hdr.c_str());
     y += 32.f * sc;
+
+    // Driver Arts & WP dedicated compare & action controls when editing Arts
+    if (ctrl.is_arts_picker() && !data.candidates.empty()) {
+        const int ci = std::clamp(ctrl.candidate_cursor(), 0, static_cast<int>(data.candidates.size()) - 1);
+        const auto& art = data.candidates[static_cast<size_t>(ci)];
+        const std::string wname = en ? data.arts_weapon_en : data.arts_weapon_zh;
+        char winfo[128];
+        std::snprintf(winfo, sizeof(winfo), "%s  ·  WP %u",
+                      wname.empty() ? (en ? "Weapon" : "当前武器") : wname.c_str(), data.arts_wp);
+        c.text(rx, y, 14.f * sc, theme::with_alpha(theme::kCyan, alpha), winfo);
+        y += 26.f * sc;
+
+        // Selected Art header box
+        const Rect2D hdr_box{rx, y, rw, (compact ? 62.f : 70.f) * sc};
+        theme::fill_rect(c, hdr_box, 0x0C223AD8u, 0x081526E0u, alpha, theme::kCyan, 8.f * sc, 1.2f * sc);
+        char lv_tag[48];
+        if (art.art_rank < 5) {
+            std::snprintf(lv_tag, sizeof(lv_tag), "Lv.%u -> Lv.%u", art.art_rank, art.art_rank + 1);
+        } else {
+            std::snprintf(lv_tag, sizeof(lv_tag), "Lv.5 (%s)", en ? "MAX" : "满级");
+        }
+        c.text(hdr_box.x + 12.f * sc, hdr_box.y + 8.f * sc, 18.f * sc, theme::with_alpha(theme::kWhite, alpha),
+               art.name(en).c_str());
+        float lvw = 0.f, lvh = 0.f;
+        c.measure_text(14.5f * sc, lv_tag, &lvw, &lvh);
+        c.text(hdr_box.x + hdr_box.w - 12.f * sc - lvw, hdr_box.y + 10.f * sc, 14.5f * sc,
+               theme::with_alpha(art.art_rank >= 5 ? theme::kGoldBright : theme::kMint, alpha), lv_tag);
+
+        std::string sub_meta;
+        if (art.art_equipped_slot >= 0) {
+            sub_meta = (en ? "Equipped Slot " : "当前配置：槽位 ") + std::to_string(art.art_equipped_slot + 1);
+        } else {
+            sub_meta = en ? "Learned Reserve Art" : "已习得 · 候补武技";
+        }
+        static constexpr const char* kComboZh[4] = {"破防", "倒地", "浮空", "猛击"};
+        static constexpr const char* kComboEn[4] = {"Break", "Topple", "Launch", "Smash"};
+        for (int b = 0; b < 4; ++b) {
+            if (art.art_combo_mask & (1u << b)) {
+                sub_meta += "  ·  ";
+                sub_meta += en ? kComboEn[b] : kComboZh[b];
+            }
+        }
+        c.text(hdr_box.x + 12.f * sc, hdr_box.y + hdr_box.h - 24.f * sc, 13.f * sc,
+               theme::with_alpha(theme::kCyan, alpha), sub_meta.c_str());
+        y += hdr_box.h + 14.f * sc;
+
+        // Power / Recast / WP Cost progression
+        char stats_line[160];
+        if (art.art_rank < 5) {
+            std::snprintf(stats_line, sizeof(stats_line),
+                          en ? "Power %u%% -> %u%%   ·   Recast %u -> %u   ·   Cost %u WP"
+                             : "倍率 %u%% -> %u%%   ·   充能 %u -> %u   ·   需 %u WP",
+                          art.art_power_before, art.art_power_after,
+                          art.art_recast_before, art.art_recast_after, art.art_wp_cost);
+        } else {
+            std::snprintf(stats_line, sizeof(stats_line),
+                          en ? "Power %u%%   ·   Recast %u   ·   Max Rank"
+                             : "倍率 %u%%   ·   充能 %u   ·   已达最高等级",
+                          art.art_power_before, art.art_recast_before);
+        }
+        c.text(rx, y, 14.f * sc, theme::with_alpha(theme::kMint, alpha), stats_line);
+        y += 26.f * sc;
+
+        theme::hline(c, rx, y, rw, 1.f * sc, theme::kHairline, alpha);
+        y += 10.f * sc;
+
+        const std::string cur_eff = art.effect(en);
+        if (!cur_eff.empty()) {
+            const std::string ln = "Lv." + std::to_string(art.art_rank) + "  " + cur_eff;
+            const auto w = ui::sdf::wrap_two_lines(c, 13.5f * sc, ln, rw, en);
+            c.text(rx, y, 13.5f * sc, theme::with_alpha(theme::kMuted, alpha), w.first.c_str());
+            y += 20.f * sc;
+            if (!w.second.empty()) {
+                c.text(rx, y, 13.5f * sc, theme::with_alpha(theme::kMuted, alpha), w.second.c_str());
+                y += 20.f * sc;
+            }
+            y += 4.f * sc;
+        }
+        const std::string& next_eff = en ? art.art_next_effect_en : art.art_next_effect_zh;
+        if (art.art_rank < 5 && !next_eff.empty()) {
+            const std::string ln = "Lv." + std::to_string(art.art_rank + 1) + "  " + next_eff;
+            const auto w = ui::sdf::wrap_two_lines(c, 14.f * sc, ln, rw, en);
+            c.text(rx, y, 14.f * sc, theme::with_alpha(theme::kGoldBright, alpha), w.first.c_str());
+            y += 20.f * sc;
+            if (!w.second.empty()) {
+                c.text(rx, y, 14.f * sc, theme::with_alpha(theme::kGoldBright, alpha), w.second.c_str());
+                y += 20.f * sc;
+            }
+        }
+
+        // Action summary line above the 4 action buttons
+        const uint8_t act = ctrl.arts_action();
+        std::string act_msg;
+        theme::Color act_col = theme::kCyan;
+        if (!art.art_can_apply) {
+            act_msg = en ? art.art_block_en : art.art_block_zh;
+            act_col = theme::kAmber;
+        } else if (act < 3) {
+            act_msg = (art.art_equipped_slot >= 0
+                           ? (en ? "Swap into Slot " : "互换至槽位 ")
+                           : (en ? "Equip into Slot " : "替换至槽位 ")) +
+                      std::to_string(act + 1);
+            act_col = theme::kGoldBright;
+        } else {
+            char wp_delta[128];
+            std::snprintf(wp_delta, sizeof(wp_delta), "WP %u -> %u (-%u)",
+                          art.art_wp, art.art_wp >= art.art_wp_cost ? (art.art_wp - art.art_wp_cost) : 0u,
+                          art.art_wp_cost);
+            act_msg = wp_delta;
+            act_col = theme::kMint;
+        }
+        c.text(rx, L.art_action_btns[0].y - 24.f * sc, 13.5f * sc, theme::with_alpha(act_col, alpha), act_msg.c_str());
+
+        // 4 clickable action buttons: Slot 1, Slot 2, Slot 3, Upgrade Lv+1
+        for (int i = 0; i < 3; ++i) {
+            char blbl[32];
+            const bool is_here = (art.art_equipped_slot == i);
+            std::snprintf(blbl, sizeof(blbl), is_here ? (en ? "Slot %d (Cur)" : "槽位 %d (当前)")
+                                                      : (en ? "Set Slot %d" : "放入槽 %d"),
+                          i + 1);
+            theme::draw_pill(c, L.art_action_btns[static_cast<size_t>(i)], sc, alpha, blbl,
+                             act == i && !ctrl.is_confirming(), act == i && ctrl.is_confirming());
+        }
+        char ulbl[64];
+        if (art.art_rank >= 5) {
+            std::snprintf(ulbl, sizeof(ulbl), "%s", en ? "Max Level (Lv.5)" : "已满级（Lv.5）");
+        } else {
+            std::snprintf(ulbl, sizeof(ulbl),
+                          en ? "Upgrade to Lv.%u (-%u WP)" : "升级至 Lv.%u（消耗 %u WP）",
+                          art.art_rank + 1, art.art_wp_cost);
+        }
+        theme::draw_pill(c, L.art_action_btns[3], sc, alpha, ulbl,
+                         act == 3 && !ctrl.is_confirming(), act == 3 && ctrl.is_confirming());
+
+        if (ctrl.is_confirming()) {
+            char cd[128];
+            std::snprintf(cd, sizeof(cd),
+                          en ? "Auto-backups disk save · %ds left" : "应用前自动备份磁盘存档 · 剩余 %d 秒",
+                          ctrl.remaining_seconds(now_sec));
+            c.text(rx, L.apply_btn.y - 24.f * sc, 13.5f * sc, theme::with_alpha(theme::kAmber, alpha), cd);
+            theme::draw_pill(c, L.apply_btn, sc, alpha, en ? "[A] Confirm Apply" : "[A] 确认应用", false, true);
+            theme::draw_pill(c, L.cancel_btn, sc, alpha, en ? "[B] Cancel" : "[B] 取消", false, false);
+        } else {
+            theme::draw_pill(c, L.apply_btn, sc, alpha, en ? "[A] Preview Apply" : "[A] 准备应用",
+                             art.art_can_apply, false);
+            theme::draw_pill(c, L.cancel_btn, sc, alpha, en ? "[B] Back to Slots" : "[B] 返回槽位", false, false);
+        }
+        return;
+    }
 
     // Before -> After side-by-side header boxes
     const float box_w = (rw - 28.f * sc) * 0.5f;
@@ -522,23 +699,36 @@ inline void draw_high_density_drawer(const nxrt::gfx::CanvasBuildCtx& c, const C
     theme::draw_card(c, L.left_col, sc, alpha, true);
     const float pad = (compact ? 12.f : 16.f) * sc;
     const float lx = L.left_col.x + pad;
-    const std::string title = (en ? "/ Select · " : "/ 选择候选 · ") +
-                              (en ? data.compare.slot_title_en : data.compare.slot_title_zh);
-    c.text(lx, L.left_col.y + pad, 17.5f * sc, theme::with_alpha(theme::kCyan, alpha), title.c_str());
+    const bool is_arts = ctrl.is_arts_picker();
+    const std::string title = is_arts
+                                  ? ((en ? "/ Arts · " : "/ 武技 · ") +
+                                     (en ? data.arts_weapon_en : data.arts_weapon_zh))
+                                  : ((en ? "/ Select · " : "/ 选择候选 · ") +
+                                     (en ? data.compare.slot_title_en : data.compare.slot_title_zh));
+    const std::string fit_title = ui::sdf::truncate_text(
+        title, (std::max)(80.f * sc, L.drawer_close_pill.x - lx - 10.f * sc),
+        [&](const std::string& s) { return ui::sdf::text_width(c, 17.5f * sc, s.c_str()); });
+    c.text(lx, L.left_col.y + pad, 17.5f * sc, theme::with_alpha(theme::kCyan, alpha), fit_title.c_str());
 
     theme::draw_pill(c, L.drawer_close_pill, sc, alpha, en ? "Back" : "返回", false, false);
-    theme::draw_pill(c, L.drawer_filter_pill, sc, alpha,
-                     ctrl.spare_only() ? (en ? "Spare [X]" : "仅闲置 [X]") : (en ? "Owned [X]" : "全部持有 [X]"),
-                     ctrl.spare_only(), false);
-    const char* sort_lbls[] = {en ? "Effect [Y]" : "按效果 [Y]", en ? "Rarity [Y]" : "按稀有 [Y]",
-                               en ? "Name [Y]" : "按名称 [Y]"};
-    theme::draw_pill(c, L.drawer_sort_pill, sc, alpha, sort_lbls[ctrl.sort_mode() % 3], false, false);
+    if (is_arts) {
+        theme::draw_pill(c, L.drawer_filter_pill, sc, alpha, en ? "Action [X]" : "切换操作 [X]", true, false);
+        theme::draw_pill(c, L.drawer_sort_pill, sc, alpha, en ? "Weapon [Y]" : "切换武器 [Y]", false, false);
+    } else {
+        theme::draw_pill(c, L.drawer_filter_pill, sc, alpha,
+                         ctrl.spare_only() ? (en ? "Spare [X]" : "仅闲置 [X]") : (en ? "Owned [X]" : "全部持有 [X]"),
+                         ctrl.spare_only(), false);
+        const char* sort_lbls[] = {en ? "Effect [Y]" : "按效果 [Y]", en ? "Rarity [Y]" : "按稀有 [Y]",
+                                   en ? "Name [Y]" : "按名称 [Y]"};
+        theme::draw_pill(c, L.drawer_sort_pill, sc, alpha, sort_lbls[ctrl.sort_mode() % 3], false, false);
+    }
 
     const int total = static_cast<int>(data.candidates.size());
     if (total == 0) {
         c.text(L.drawer_list.viewport.x + 8.f * sc, L.drawer_list.viewport.y + 18.f * sc, 14.5f * sc,
                theme::with_alpha(theme::kMuted, alpha),
-               en ? "No matching candidates in bag." : "背包中暂无匹配候选条目。");
+               is_arts ? (en ? "No learned Arts available for this weapon." : "当前武器暂无已习得武技数据。")
+                       : (en ? "No matching candidates in bag." : "背包中暂无匹配候选条目。"));
         return;
     }
 
@@ -559,19 +749,44 @@ inline void draw_high_density_drawer(const nxrt::gfx::CanvasBuildCtx& c, const C
         }
 
         const float isz = 30.f * sc;
-        draw_gear_icon(c, acc_atlas, static_cast<int>(item.item_id % 12u),
-                       {rr.x + 8.f * sc, rr.y + (rr.h - isz) * 0.5f, isz, isz}, alpha,
-                       is_gold ? theme::kGoldBright : item.is_current ? theme::kCyan : 0xDCEEFFDDu);
+        const Rect2D icon_r{rr.x + 8.f * sc, rr.y + (rr.h - isz) * 0.5f, isz, isz};
+        if (item.kind == CandidateActionKind::EquipOrUpgradeArt) {
+            theme::fill_rect(c, icon_r, item.art_equipped_slot >= 0 ? 0x164468D8u : 0x0E2238D0u,
+                             0x091A2EE0u, alpha, is_gold ? theme::kGold : theme::kCyanSoft, 6.f * sc, 1.1f * sc);
+            char stag[12];
+            if (item.art_equipped_slot >= 0) std::snprintf(stag, sizeof(stag), "0%d", item.art_equipped_slot + 1);
+            else std::snprintf(stag, sizeof(stag), "%s", en ? "RS" : "补");
+            float sw = 0.f, sh = 0.f;
+            c.measure_text(12.5f * sc, stag, &sw, &sh);
+            c.text(icon_r.x + (icon_r.w - sw) * 0.5f, icon_r.y + (icon_r.h - sh) * 0.5f, 12.5f * sc,
+                   theme::with_alpha(is_gold ? theme::kGoldBright : theme::kCyan, alpha), stag);
+        } else if (item.item_id == 0) {
+            theme::fill_rect(c, icon_r, 0x261B2CD8u, 0x181020E0u, alpha,
+                             is_gold ? theme::kGold : theme::kCoral, 6.f * sc, 1.1f * sc);
+            const char* ctag = en ? "CLR" : "卸";
+            float sw = 0.f, sh = 0.f;
+            c.measure_text(12.f * sc, ctag, &sw, &sh);
+            c.text(icon_r.x + (icon_r.w - sw) * 0.5f, icon_r.y + (icon_r.h - sh) * 0.5f, 12.f * sc,
+                   theme::with_alpha(is_gold ? theme::kGoldBright : theme::kCoral, alpha), ctag);
+        } else {
+            draw_gear_icon(c, acc_atlas, item.icon_cell >= 0 ? item.icon_cell : 64, icon_r, alpha,
+                           is_gold ? theme::kGoldBright : item.is_current ? theme::kCyan : 0xEFF7FFFFu);
+        }
 
         const float tx = rr.x + isz + 18.f * sc;
         char qbuf[32]{};
-        if (item.is_current) std::snprintf(qbuf, sizeof(qbuf), "%s", en ? "EQP" : "已装");
+        if (item.kind == CandidateActionKind::EquipOrUpgradeArt) {
+            std::snprintf(qbuf, sizeof(qbuf), "Lv.%u", item.art_rank);
+        } else if (item.is_current) std::snprintf(qbuf, sizeof(qbuf), "%s", en ? "EQP" : "已装");
         else if (item.item_id == 0) std::snprintf(qbuf, sizeof(qbuf), "%s", en ? "CLR" : "卸下");
         else std::snprintf(qbuf, sizeof(qbuf), "x%u", item.count);
         float qw = 0.f, qh = 0.f;
         c.measure_text(13.5f * sc, qbuf, &qw, &qh);
         c.text(rr.x + rr.w - 10.f * sc - qw, rr.y + 8.f * sc, 13.5f * sc,
-               theme::with_alpha(item.is_current ? theme::kCyan : is_gold ? theme::kGoldBright : theme::kMuted, alpha),
+               theme::with_alpha((item.kind == CandidateActionKind::EquipOrUpgradeArt && item.art_rank >= 5)
+                                     ? theme::kGoldBright
+                                     : item.is_current ? theme::kCyan : is_gold ? theme::kGoldBright : theme::kMuted,
+                                 alpha),
                qbuf);
 
         const std::string nm = ui::sdf::truncate_text(item.name(en), rr.w - isz - qw - 34.f * sc,
@@ -599,7 +814,7 @@ inline void draw_high_density_drawer(const nxrt::gfx::CanvasBuildCtx& c, const C
 
 inline void draw_inline_aux_sublist(const nxrt::gfx::CanvasBuildCtx& c, const CharacterLayout& L, float sc,
                                     float alpha, const CharacterController& ctrl, const CharacterViewData& data,
-                                    bool en) {
+                                    bool en, const ui::WilayAtlas* item_atlas = nullptr) {
     theme::fill_rect(c, L.inline_box, 0x091A30E8u, 0x051020F0u, alpha, theme::kCyanSoft, 8.f * sc, 1.2f * sc);
     c.text(L.inline_box.x + 10.f * sc, L.inline_box.y + 6.f * sc, 12.5f * sc,
            theme::with_alpha(theme::kCyan, alpha),
@@ -628,6 +843,20 @@ inline void draw_inline_aux_sublist(const nxrt::gfx::CanvasBuildCtx& c, const Ch
             theme::hline(c, rr.x + 4.f * sc, rr.y + rr.h + 1.5f * sc, rr.w - 8.f * sc, 1.f * sc, theme::kHairline, alpha);
         }
 
+        const float isz = 22.f * sc;
+        const Rect2D ir{rr.x + 6.f * sc, rr.y + (rr.h - isz) * 0.5f, isz, isz};
+        if (item.item_id == 0) {
+            theme::fill_rect(c, ir, 0x261B2CD8u, 0x181020E0u, alpha, is_gold ? theme::kGold : theme::kCoral, 4.f * sc, 1.f);
+            const char* ct = en ? "-" : "卸";
+            float cw = 0.f, ch = 0.f;
+            c.measure_text(11.f * sc, ct, &cw, &ch);
+            c.text(ir.x + (ir.w - cw) * 0.5f, ir.y + (ir.h - ch) * 0.5f, 11.f * sc,
+                   theme::with_alpha(is_gold ? theme::kGoldBright : theme::kCoral, alpha), ct);
+        } else {
+            draw_gear_icon(c, item_atlas, item.icon_cell >= 0 ? item.icon_cell : theme::all_item_cell(3u, 0u), ir,
+                           alpha, is_gold ? theme::kGoldBright : item.is_current ? theme::kCyan : 0x70DEEDFFu);
+        }
+
         char qbuf[24]{};
         if (item.is_current) std::snprintf(qbuf, sizeof(qbuf), "%s", en ? "EQP" : "已装");
         else if (item.item_id == 0) std::snprintf(qbuf, sizeof(qbuf), "%s", en ? "CLR" : "卸下");
@@ -637,9 +866,10 @@ inline void draw_inline_aux_sublist(const nxrt::gfx::CanvasBuildCtx& c, const Ch
         c.text(rr.x + rr.w - 8.f * sc - qw, rr.y + (rr.h - qh) * 0.5f, 12.5f * sc,
                theme::with_alpha(is_gold ? theme::kGoldBright : theme::kMuted, alpha), qbuf);
 
-        const std::string nm = ui::sdf::truncate_text(item.name(en), rr.w - qw - 22.f * sc,
+        const float tx = ir.x + isz + 8.f * sc;
+        const std::string nm = ui::sdf::truncate_text(item.name(en), rr.x + rr.w - tx - qw - 14.f * sc,
                                                       [&](const std::string& s) { return ui::sdf::text_width(c, 13.5f * sc, s.c_str()); });
-        c.text(rr.x + 8.f * sc, rr.y + (rr.h - 14.f * sc) * 0.5f, 13.5f * sc,
+        c.text(tx, rr.y + (rr.h - 14.f * sc) * 0.5f, 13.5f * sc,
                theme::with_alpha(is_gold ? theme::kGoldBright : item.is_current ? theme::kCyan : theme::kWhite, alpha),
                nm.c_str());
     }
@@ -744,27 +974,34 @@ inline void draw_character_workspace(const nxrt::gfx::CanvasBuildCtx& c, const R
                                        acc_atlas, eq.item_id ? eq.icon_cell : -1, i < 2);
         }
 
-        c.text(lx, L.pouch_slots[0].y - 20.f * sc, 14.f * sc, theme::with_alpha(theme::kCyan, alpha),
-               en ? "/ POUCH ITEMS" : "/ 收纳包");
-        for (int i = 0; i < 2; ++i) {
+        c.text(lx, L.pouch_slots[0].y - 18.f * sc, 13.5f * sc, theme::with_alpha(theme::kCyan, alpha),
+               en ? "/ POUCH ITEMS (ACTUAL SLOTS)" : "/ 收纳包（实际槽位）");
+        for (int i = 0; i < 3; ++i) {
             const auto slot_enum = static_cast<DriverRingSlot>(static_cast<int>(DriverRingSlot::Pouch0) + i);
             const auto& eq = data.pouches[static_cast<size_t>(i)];
             const bool sel = (ctrl.driver_slot() == slot_enum);
             char tag[8];
             std::snprintf(tag, sizeof(tag), "P%d", i + 1);
-            const std::string title = !eq.unlocked ? (en ? "Locked" : "未解锁")
+            const std::string title = !eq.unlocked ? (i == 2 ? (en ? "Locked (NG+ / Story)" : "未解锁（二周目/剧情锁）")
+                                                              : (en ? "Locked (Story / Kit)" : "未解锁（剧情/扩展包）"))
                                       : eq.item_id ? eq.name(en)
                                                    : (en ? "(Empty Pouch)" : "（空收纳包）");
             detail::draw_ring_slot_row(c, L.pouch_slots[static_cast<size_t>(i)], sc, alpha, tag, title,
                                        eq.unlocked ? eq.sub(en) : "", eq.unlocked, sel && content_focus, sel,
-                                       nullptr, -1, i == 0);
+                                       acc_atlas, eq.item_id ? eq.icon_cell : -1, i < 2);
         }
 
-        c.text(lx, L.arts_slot.y - 20.f * sc, 14.f * sc, theme::with_alpha(theme::kCyan, alpha),
-               en ? "/ ARTS & APPEARANCE" : "/ 武技与外观");
+        c.text(lx, L.arts_slot.y - 18.f * sc, 13.5f * sc, theme::with_alpha(theme::kCyan, alpha),
+               en ? "/ ARTS, WP & APPEARANCE" : "/ 武技、WP 与外观");
         const bool arts_sel = (ctrl.driver_slot() == DriverRingSlot::Arts);
+        std::string arts_hdr = en ? "Driver Arts & WP" : "御刃者武技与 WP";
+        if (!data.arts_weapon_zh.empty() || data.arts_wp > 0) {
+            const std::string& wnm = en ? data.arts_weapon_en : data.arts_weapon_zh;
+            if (!wnm.empty()) arts_hdr += " · " + wnm;
+            arts_hdr += " · WP " + std::to_string(data.arts_wp);
+        }
         detail::draw_ring_slot_row(c, L.arts_slot, sc, alpha, en ? "ART" : "技",
-                                   en ? "Driver Arts & WP" : "御刃者武技与 WP",
+                                   arts_hdr,
                                    en ? data.arts_summary_en : data.arts_summary_zh, true,
                                    arts_sel && content_focus, arts_sel, nullptr, -1, true);
         const bool app_sel = (ctrl.driver_slot() == DriverRingSlot::Appearance);
@@ -783,7 +1020,8 @@ inline void draw_character_workspace(const nxrt::gfx::CanvasBuildCtx& c, const R
                                    data.core_chip.name(en).empty() ? (en ? "Signature Weapon" : "专属 / 初始晶片")
                                                                    : data.core_chip.name(en),
                                    data.core_chip.sub(en), true,
-                                   chip_sel && content_focus && !ctrl.is_modal(), chip_sel, acc_atlas, 2, false);
+                                   chip_sel && content_focus && !ctrl.is_modal(), chip_sel, acc_atlas,
+                                   theme::all_item_cell(1u, 0u), false);
 
         c.text(lx, L.aux_slots[0].y - 20.f * sc, 14.f * sc, theme::with_alpha(theme::kCyan, alpha),
                en ? "/ AUX CORES" : "/ 辅助核心");
@@ -803,7 +1041,7 @@ inline void draw_character_workspace(const nxrt::gfx::CanvasBuildCtx& c, const R
                                        sel && content_focus && !ctrl.is_modal(), sel,
                                        acc_atlas, eq.item_id ? eq.icon_cell : -1, i < 2 && i != active_aux);
             if (i == active_aux) {
-                detail::draw_inline_aux_sublist(c, L, sc, alpha, ctrl, data, en);
+                detail::draw_inline_aux_sublist(c, L, sc, alpha, ctrl, data, en, acc_atlas);
             }
         }
 
@@ -928,54 +1166,114 @@ inline void draw_character_workspace(const nxrt::gfx::CanvasBuildCtx& c, const R
                (dnm + (en ? " · Stats & Effects" : " · 角色属性与效果")).c_str());
         y += 36.f * sc;
 
-        // 2x3 Base Stats Grid
+        // 2x3 Base Stats Grid (compact height to leave generous room for Gear Effects + Driver Affinity Chart)
         const float cw = (rw - 10.f * sc) * 0.5f;
-        const float ch = (compact ? 46.f : 52.f) * sc;
+        const float ch = (compact ? 40.f : 44.f) * sc;
         for (int i = 0; i < 6; ++i) {
             const Rect2D st{rx + static_cast<float>(i % 2) * (cw + 10.f * sc),
-                            y + static_cast<float>(i / 2) * (ch + 8.f * sc), cw, ch};
-            theme::fill_rect(c, st, 0x0B1F37D0u, 0x071426DCu, alpha, 0x3D6A8A66u, 8.f * sc, 1.0f * sc);
-            c.text(st.x + 12.f * sc, st.y + 8.f * sc, 12.5f * sc, theme::with_alpha(theme::kMuted, alpha),
+                            y + static_cast<float>(i / 2) * (ch + 6.f * sc), cw, ch};
+            theme::fill_rect(c, st, 0x0B1F37D0u, 0x071426DCu, alpha, 0x3D6A8A66u, 7.f * sc, 1.0f * sc);
+            c.text(st.x + 10.f * sc, st.y + 5.f * sc, 12.f * sc, theme::with_alpha(theme::kMuted, alpha),
                    base_stat_label(i, en));
             char vb[24];
             std::snprintf(vb, sizeof(vb), "%u", data.driver_stats[static_cast<size_t>(i)]);
-            c.text(st.x + 12.f * sc, st.y + 24.f * sc, 18.f * sc, theme::with_alpha(theme::kWhite, alpha), vb);
+            c.text(st.x + 10.f * sc, st.y + 20.f * sc, 17.f * sc, theme::with_alpha(theme::kWhite, alpha), vb);
         }
-        y += (ch + 8.f * sc) * 3.f + 12.f * sc;
+        y += (ch + 6.f * sc) * 3.f + 10.f * sc;
 
         theme::hline(c, rx, y, rw, 1.f * sc, theme::kHairline, alpha);
-        y += 12.f * sc;
-        c.text(rx, y, 13.5f * sc, theme::with_alpha(theme::kCyan, alpha),
+        y += 9.f * sc;
+        c.text(rx, y, 13.f * sc, theme::with_alpha(theme::kCyan, alpha),
                en ? "ACTIVE ACCESSORY & POUCH EFFECTS" : "当前饰品与收纳包生效词条");
-        y += 24.f * sc;
+        y += 20.f * sc;
 
         int eff_lines = 0;
         for (int i = 0; i < 3; ++i) {
             const auto& eq = data.accessories[static_cast<size_t>(i)];
             if (!eq.item_id) continue;
-            const std::string ln = eq.name(en) + (eq.sub(en).empty() ? "" : ("  ·  " + eq.sub(en)));
+            const std::string ln = eq.name(en) + (eq.sub(en).empty() ? "" : (" · " + eq.sub(en)));
             const std::string fit = ui::sdf::truncate_text(ln, rw, [&](const std::string& s) {
-                return ui::sdf::text_width(c, 13.5f * sc, s.c_str());
+                return ui::sdf::text_width(c, 13.f * sc, s.c_str());
             });
-            c.text(rx, y, 13.5f * sc, theme::with_alpha(theme::kWhite, alpha), fit.c_str());
-            y += 24.f * sc;
+            c.text(rx, y, 13.f * sc, theme::with_alpha(theme::kWhite, alpha), fit.c_str());
+            y += 20.f * sc;
             ++eff_lines;
         }
-        for (int i = 0; i < 2; ++i) {
+        for (int i = 0; i < 3; ++i) {
             const auto& eq = data.pouches[static_cast<size_t>(i)];
-            if (!eq.item_id) continue;
-            const std::string ln = (en ? "Pouch: " : "收纳包：") + eq.name(en) +
-                                   (eq.sub(en).empty() ? "" : (" · " + eq.sub(en)));
+            if (!eq.unlocked || !eq.item_id) continue;
+            const std::string ln = (en ? "Pouch " : "收纳包") + std::to_string(i + 1) + (en ? ": " : "：") +
+                                   eq.name(en) + (eq.sub(en).empty() ? "" : (" · " + eq.sub(en)));
             const std::string fit = ui::sdf::truncate_text(ln, rw, [&](const std::string& s) {
-                return ui::sdf::text_width(c, 13.5f * sc, s.c_str());
+                return ui::sdf::text_width(c, 13.f * sc, s.c_str());
             });
-            c.text(rx, y, 13.5f * sc, theme::with_alpha(theme::kMint, alpha), fit.c_str());
-            y += 24.f * sc;
+            c.text(rx, y, 13.f * sc, theme::with_alpha(theme::kMint, alpha), fit.c_str());
+            y += 20.f * sc;
             ++eff_lines;
         }
         if (eff_lines == 0) {
-            c.text(rx, y, 14.f * sc, theme::with_alpha(theme::kMuted, alpha),
-                   en ? "Select any ring slot on the left to equip or compare." : "选择左侧任意槽位即可展开候选并实时对比。");
+            c.text(rx, y, 13.f * sc, theme::with_alpha(theme::kMuted, alpha),
+                   en ? "No active accessories or pouch items." : "暂无生效的饰品或收纳包词条。");
+            y += 20.f * sc;
+        }
+
+        // Driver Affinity Chart Growth Entries (Standard + NG+ Hidden Chart)
+        y += 6.f * sc;
+        theme::hline(c, rx, y, rw, 1.f * sc, theme::kHairline, alpha);
+        y += 9.f * sc;
+        char aff_hdr[128];
+        if (data.driver_hid_total > 0) {
+            std::snprintf(aff_hdr, sizeof(aff_hdr),
+                          en ? "DRIVER AFFINITY GROWTH  (Std %d/%d · Hidden %d/%d)"
+                             : "御刃者牵绊圆环能力增长（表 %d/%d · 里 %d/%d）",
+                          data.driver_std_unlocked, data.driver_std_total,
+                          data.driver_hid_unlocked, data.driver_hid_total);
+        } else {
+            std::snprintf(aff_hdr, sizeof(aff_hdr),
+                          en ? "DRIVER AFFINITY GROWTH  (%d/%d)"
+                             : "御刃者牵绊圆环能力增长（%d/%d）",
+                          data.driver_std_unlocked, data.driver_std_total);
+        }
+        c.text(rx, y, 13.f * sc, theme::with_alpha(theme::kGold, alpha), aff_hdr);
+        y += 22.f * sc;
+
+        const float bottom_limit = L.right_col.y + L.right_col.h - rpad - 24.f * sc;
+        const float skill_row_h = (compact ? 32.f : 36.f) * sc;
+        const int vis_skills = (std::max)(1, static_cast<int>((bottom_limit - y) / skill_row_h));
+        const int total_skills = static_cast<int>(data.driver_affinity_skills.size());
+        if (total_skills == 0) {
+            c.text(rx, y, 13.f * sc, theme::with_alpha(theme::kMuted, alpha),
+                   en ? "No unlocked Driver Affinity Chart skills yet."
+                      : "暂未解锁御刃者牵绊圆环能力条目。");
+        } else {
+            const int max_top = (std::max)(0, total_skills - vis_skills);
+            const int top = std::clamp(ctrl.affinity_scroll(), 0, max_top);
+            for (int vi = 0; vi < vis_skills && (top + vi) < total_skills; ++vi) {
+                const auto& sk = data.driver_affinity_skills[static_cast<size_t>(top + vi)];
+                const float sy = y + static_cast<float>(vi) * skill_row_h;
+                const char* ctag = sk.hidden_chart ? (en ? "[H] " : "[里] ") : (en ? "[S] " : "[表] ");
+                const std::string line1 = std::string(ctag) + sk.name(en);
+                const std::string fit1 = ui::sdf::truncate_text(line1, rw - 10.f * sc, [&](const std::string& s) {
+                    return ui::sdf::text_width(c, 13.f * sc, s.c_str());
+                });
+                c.text(rx, sy, 13.f * sc,
+                       theme::with_alpha(sk.hidden_chart ? theme::kGoldBright : theme::kCyan, alpha), fit1.c_str());
+                if (!sk.effect(en).empty()) {
+                    const std::string fit2 = ui::sdf::truncate_text(sk.effect(en), rw - 10.f * sc, [&](const std::string& s) {
+                        return ui::sdf::text_width(c, 12.f * sc, s.c_str());
+                    });
+                    c.text(rx + 4.f * sc, sy + 15.f * sc, 12.f * sc,
+                           theme::with_alpha(theme::kMuted, alpha), fit2.c_str());
+                }
+            }
+            const auto thumb = ui::sdf::compute_scrollbar_thumb(
+                y, static_cast<float>(vis_skills) * skill_row_h, vis_skills, total_skills, top, 18.f * sc);
+            if (thumb.visible) {
+                const float sx = rx + rw - 3.f * sc;
+                theme::fill_rect(c, {sx, y, 3.f * sc, static_cast<float>(vis_skills) * skill_row_h},
+                                 0x264B6C66u, 0x264B6C66u, alpha);
+                theme::fill_rect(c, {sx, thumb.y, 3.f * sc, thumb.h}, theme::kGold, 0xF5C76BFFu, alpha);
+            }
         }
     } else {
         // Blade Detail Persistent Right Stats & Affinity Summary

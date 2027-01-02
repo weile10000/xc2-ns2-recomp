@@ -28,10 +28,16 @@ struct InventoryViewData {
 
 namespace detail {
 
-inline void draw_category_badge(const nxrt::gfx::CanvasBuildCtx& c, float x, float y, float sz, uint32_t cat,
-                                bool english, float alpha) {
+inline void draw_item_icon(const nxrt::gfx::CanvasBuildCtx& c, const ui::WilayAtlas* item_atlas, float x, float y,
+                           float sz, uint32_t cat, uint16_t icon_id, bool english, float alpha) {
     const auto& info = category_info(cat);
     const uint32_t col = info.color;
+    const int cell = theme::all_item_cell(cat, icon_id);
+    if (theme::draw_all_item_cell(c, item_atlas, cell, {x, y, sz, sz}, alpha, col,
+                                  (col & 0xFFFFFF00u) | 0x26u, (col & 0xFFFFFF00u) | 0x12u,
+                                  (col & 0xFFFFFF00u) | 0xCCu, sz * 0.22f)) {
+        return;
+    }
     theme::fill_rect(c, {x, y, sz, sz}, (col & 0xFFFFFF00u) | 0x34u, (col & 0xFFFFFF00u) | 0x18u, alpha,
                      (col & 0xFFFFFF00u) | 0xDDu, sz * 0.22f, 1.1f * c.scale);
     const char* glyph = english ? info.badge_en : info.badge_zh;
@@ -66,7 +72,8 @@ inline std::string resolve_wearer_name(const guide::world::Index* db, const code
 inline void draw_inventory_workspace(const nxrt::gfx::CanvasBuildCtx& c, const Rect2D& workspace, float sc, bool compact,
                                      float alpha, const shell::ShellController& shell_ctrl,
                                      const InventoryViewData& data, const codex::LiveProgressSnapshot& live,
-                                     const guide::world::Index* db, double now_sec, bool english) {
+                                     const guide::world::Index* db, double now_sec, bool english,
+                                     const ui::WilayAtlas* item_atlas = nullptr) {
     static const InventoryController kDefCtrl{};
     static const ::alvis::bag::Catalog kDefCatalog{};
     static const ::alvis::bag::Holdings kDefStock{};
@@ -162,9 +169,9 @@ inline void draw_inventory_workspace(const nxrt::gfx::CanvasBuildCtx& c, const R
                 theme::hline(c, r.x + 6.f * sc, r.y + r.h + 1.5f * sc, r.w - 12.f * sc, 1.f * sc, theme::kHairline, alpha);
             }
 
-            const float badge_sz = (compact ? 24.f : 28.f) * sc;
-            detail::draw_category_badge(c, r.x + 8.f * sc, r.y + (r.h - badge_sz) * 0.5f, badge_sz, item.category,
-                                        english, alpha);
+            const float badge_sz = (compact ? 26.f : 30.f) * sc;
+            detail::draw_item_icon(c, item_atlas, r.x + 8.f * sc, r.y + (r.h - badge_sz) * 0.5f, badge_sz,
+                                   item.category, item.icon_id, english, alpha);
 
             float tx = r.x + 16.f * sc + badge_sz;
             if (is_sell) {
@@ -264,7 +271,8 @@ inline void draw_inventory_workspace(const nxrt::gfx::CanvasBuildCtx& c, const R
         const auto& ci = category_info(item.category);
         const auto block = inspect_sell_block(item, st, favs);
 
-        detail::draw_category_badge(c, rx, L.right_card.y + pad, 34.f * sc, item.category, english, alpha);
+        detail::draw_item_icon(c, item_atlas, rx, L.right_card.y + pad, 36.f * sc, item.category, item.icon_id,
+                               english, alpha);
         c.text(rx + 44.f * sc, L.right_card.y + pad + 2.f * sc, 20.f * sc, theme::with_alpha(theme::kWhite, alpha),
                item.name.get(english).c_str());
         detail::draw_rarity_diamonds(c, rx + 44.f * sc, L.right_card.y + pad + 30.f * sc, 10.f * sc, item.rarity, alpha);

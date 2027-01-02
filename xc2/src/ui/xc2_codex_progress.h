@@ -147,12 +147,13 @@ struct LiveCommonBlade {
     uint16_t owner_driver = 0; // +0x004 owner driver_id
     std::string model;         // +0x70c e.g. "bl/bl200101"
     std::string motion;        // +0x734 e.g. "bl/bl200101"
-    std::string name;          // +0x858 live UTF-8 name
+    std::string name;          // +0x858 live UTF-8 name (often JP template name)
+    uint16_t name_id = 0;      // +0x834 bld_bladename localized name ID (1..325)
 
     bool operator==(const LiveCommonBlade& o) const {
         return id == o.id && wpn_type == o.wpn_type && element == o.element &&
-               owner_driver == o.owner_driver && model == o.model &&
-               motion == o.motion && name == o.name;
+               owner_driver == o.owner_driver && name_id == o.name_id &&
+               model == o.model && motion == o.motion && name == o.name;
     }
 };
 
@@ -289,11 +290,19 @@ inline PartyRoster read_party(const uint8_t *base, size_t size = kFormationExten
     return out;
 }
 
+struct DriverSkillBranch {
+    std::array<uint16_t, 3> skills{};
+    uint8_t unlocked = 0;  // 0..3 sequentially unlocked tiers along this branch
+    bool operator==(const DriverSkillBranch&) const = default;
+};
+
 struct DriverLiveStatus {
     uint16_t level = 0;
     std::array<uint16_t, 6> base_stats{}; // HP, Strength, Ether, Dexterity, Agility, Luck
     uint16_t lead_blade = 0;
     std::array<uint16_t, 3> blades{};                // +0x12 engaged blade IDs
+    std::array<DriverSkillBranch, 10> skill_branches{}; // +0x1c..+0x7f: [0..4] Standard Chart, [5..9] NG+ Hidden Chart
+    uint8_t acc_unlocked = 0;                        // +0x55f unlocked accessory slots (0..3)
     std::array<DriverPouchSlot, 3> pouch{};          // +0x570..+0x587 (stride 8: f32 sec, u16 id, u8 unlocked, padding)
     std::map<uint8_t, xc2::arts::Slots> arts;
     std::map<uint8_t, uint32_t> wp;
@@ -710,6 +719,14 @@ inline bool parse_base_progress(const uint8_t* base, size_t base_sz, LiveProgres
                 for (size_t b = 0; b < 3u; ++b) {
                     std::memcpy(&ds.blades[b], base + off + kDriverOffBlades + b * 2u, 2);
                 }
+                for (size_t br = 0; br < 10u; ++br) {
+                    const size_t boff = off + 0x1Cu + br * 10u;
+                    uint16_t raw_unl = 0;
+                    std::memcpy(ds.skill_branches[br].skills.data(), base + boff, 6);
+                    std::memcpy(&raw_unl, base + boff + 8u, 2);
+                    ds.skill_branches[br].unlocked = static_cast<uint8_t>((std::min<uint16_t>)(3u, raw_unl));
+                }
+                ds.acc_unlocked = static_cast<uint8_t>((std::min<uint8_t>)(3u, base[off + 0x55Fu]));
                 for (size_t s = 0; s < 3u; ++s) {
                     const size_t poff = off + 0x570u + s * 8u;
                     float rem = 0.f;
@@ -802,6 +819,7 @@ inline bool parse_base_progress(const uint8_t* base, size_t base_sz, LiveProgres
                     LiveCommonBlade lcb{};
                     lcb.id = bid;
                     std::memcpy(&lcb.owner_driver, base + off + 4u, 2);
+                    std::memcpy(&lcb.name_id, base + off + 0x834u, 2);
                     lcb.wpn_type = base[off + 0x821u];
                     lcb.element = base[off + 0x823u];
                     lcb.model = std::move(m);

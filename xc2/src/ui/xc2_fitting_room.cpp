@@ -859,6 +859,7 @@ struct WardrobeLayout {
     Rect state_banner{};
     Rect status_btn{};
     Rect gear_btn{};
+    Rect char_mgmt_btn{};
     Rect free_view_btn{};
     Rect list_panel{};
     Rect detail_panel{};
@@ -906,8 +907,10 @@ struct WardrobeLayout {
         if (embedded) {
             gear_btn = {};
             status_btn = {};
-            state_banner = {dx, r.y, std::max(80.f * s, free_view_btn.x - dx - 8.f * s), top_h};
+            char_mgmt_btn = {free_view_btn.x - 118.f * s - 6.f * s, r.y, 118.f * s, top_h};
+            state_banner = {dx, r.y, std::max(80.f * s, char_mgmt_btn.x - dx - 8.f * s), top_h};
         } else {
+            char_mgmt_btn = {};
             gear_btn = {free_view_btn.x - 142.f * s - 6.f * s, r.y, 142.f * s, top_h};
             status_btn = {gear_btn.x - 86.f * s - 6.f * s, r.y, 86.f * s, top_h};
             state_banner = {dx, r.y, std::max(80.f * s, status_btn.x - dx - 8.f * s), top_h};
@@ -2080,8 +2083,16 @@ struct StandaloneWardrobePanel {
         auto blade_name = [&](uint16_t id) {
             if (!id) return std::string("—");
             if (id >= 1197) {
-                for (const auto &b : live.live_common_blades)
-                    if (id == b.id && !b.name.empty()) return b.name;
+                for (const auto &b : live.live_common_blades) {
+                    if (id == b.id) {
+                        if (b.name_id) {
+                            const auto nit = idx.common_blade_names.find(b.name_id);
+                            if (nit != idx.common_blade_names.end() && !nit->second.get(en).empty())
+                                return nit->second.get(en);
+                        }
+                        if (!b.name.empty()) return b.name;
+                    }
+                }
             } else {
                 for (const auto &b : idx.showcase.blades)
                     if (b.id == id && b.group != world::BladeGroup::Common) return b.name.get(en);
@@ -5017,6 +5028,22 @@ struct StandaloneWardrobePanel {
             }
             return false;
         }
+        if (embedded_in_alvis && hit_click(e, w.char_mgmt_btn)) {
+            uint16_t tid = 0;
+            bool is_drv = true;
+            if (session.target.valid) {
+                is_drv = session.target.is_driver();
+                if (const auto *dr = session.driver_entry(store)) tid = static_cast<uint16_t>(dr->id);
+                else if (const auto *bl = session.blade_entry(store)) tid = static_cast<uint16_t>(bl->id);
+            }
+            {
+                std::lock_guard lk(handoff_mu);
+                pending_char_jump_id = tid;
+                pending_char_jump_driver = is_drv;
+                has_pending_char_jump = true;
+            }
+            return false;
+        }
         if (hit_click(e, w.free_view_btn)) {
             store.set_free_view(!store.free_view);
             seen_state_rev = store.state_rev;
@@ -5222,6 +5249,8 @@ struct StandaloneWardrobePanel {
         if (!embedded_in_alvis) {
             ui::sdf::mini_pill(c, w.status_btn, tr("状态", "Status"), status_open(), alpha);
             ui::sdf::mini_pill(c, w.gear_btn, tr("装备与快照", "Gear & Sets"), gear_open(), alpha);
+        } else {
+            ui::sdf::mini_pill(c, w.char_mgmt_btn, tr("角色管理", "Character"), false, alpha);
         }
         draw_free_view_pill(c, w.free_view_btn, store.free_view, s, alpha);
 
@@ -5500,6 +5529,9 @@ struct StandaloneWardrobePanel {
     uint16_t pending_target_id = 0;
     bool pending_target_driver = true;
     bool has_pending_target = false;
+    uint16_t pending_char_jump_id = 0;
+    bool pending_char_jump_driver = true;
+    bool has_pending_char_jump = false;
 };
 
 std::mutex g_wardrobe_handoff_mu;
@@ -5602,6 +5634,21 @@ void draw_embedded_fitting_room(const nxrt::gfx::CanvasBuildCtx &c, nxrt::gfx::R
 bool embedded_fitting_room_pure_view() {
     auto &vp = ui::shared_studio_viewport();
     return vp.is_owned_by(ui::studio_logic::ViewportOwner::FittingRoom) && vp.pure_view();
+}
+
+bool take_embedded_character_jump(uint16_t &out_char_id, bool &out_is_driver) {
+    std::shared_ptr<StandaloneWardrobePanel> panel;
+    {
+        std::lock_guard lk(g_wardrobe_handoff_mu);
+        panel = g_wardrobe_panel.lock();
+    }
+    if (!panel) return false;
+    std::lock_guard lk(panel->handoff_mu);
+    if (!panel->has_pending_char_jump) return false;
+    out_char_id = panel->pending_char_jump_id;
+    out_is_driver = panel->pending_char_jump_driver;
+    panel->has_pending_char_jump = false;
+    return true;
 }
 
 void register_fitting_room_module() {

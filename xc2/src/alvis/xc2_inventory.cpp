@@ -276,6 +276,10 @@ Data load() {
                 names.en = (id == 25046u) ? "Fuse Valve" : std::string{};
             auto cat = group->code;
             Item it{id, cat, data.number(i, "Rarity"), data.number(i, "Price"), names};
+            if (cat == 2) it.icon_id = static_cast<uint16_t>(data.number(i, "Icon"));
+            else if (cat == 6 || cat == 7 || cat == 8 || cat == 10 || cat == 12)
+                it.icon_id = static_cast<uint16_t>(data.number(i, "Category"));
+            else if (cat == 17) it.icon_id = static_cast<uint16_t>(data.number(i, "Atr"));
             it.stack = stackable(cat, id);
             it.gear = cat == 2 || cat == 3 || cat >= 16;
             it.no_sell = data.number(i, "NoSell") != 0;

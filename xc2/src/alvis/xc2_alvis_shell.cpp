@@ -70,6 +70,7 @@ struct ShellModuleState {
     xc2::inventory::GearCatalogSnapshot gear_snap{};
     guide::FittingSession studio_fit{};
     bool studio_owned = false;
+    int studio_stage_mode = 0;  // 0=none, 1=Party/Blades, 2=Character
     std::string active_studio_key;
     uint64_t blade_studio_tex = 0;
 
@@ -284,19 +285,34 @@ void rebuild_character_data_locked(ShellModuleState& s, const guide::CodexStore&
     d.driver_stats = {};
     d.engaged_blades = {};
     d.lead_blade_slot = 0;
+    d.driver_std_unlocked = 0;
+    d.driver_std_total = 0;
+    d.driver_hid_unlocked = 0;
+    d.driver_hid_total = 0;
+    d.driver_affinity_skills.clear();
+    d.arts_weapon_zh.clear();
+    d.arts_weapon_en.clear();
+    d.arts_weapon_type = 0;
+    d.arts_wp = 0;
+    d.arts_weapon_types.clear();
+    for (auto& p : d.pouches) p = {};
 
+    uint8_t real_acc_unlocked = s.live_snap.ng_plus ? 3u : 2u;
     if (const auto dit = s.live_snap.driver_status.find(d.driver_id); dit != s.live_snap.driver_status.end()) {
         d.driver_level = dit->second.level;
         d.driver_stats = dit->second.base_stats;
         d.engaged_blades = dit->second.blades;
+        if (dit->second.acc_unlocked > 0u) {
+            real_acc_unlocked = dit->second.acc_unlocked;
+        }
         if (store.loaded) {
             if (const auto* job = guide::blades::driver_class(store.index, s.live_snap, dit->second)) {
                 d.driver_class_zh = job->cn;
                 d.driver_class_en = job->en;
             }
         }
-        // Pouch slots 0..1
-        for (size_t i = 0; i < 2; ++i) {
+        // Pouch slots 0..2 (respecting per-slot native unlock flag: story lock / Pouch Expansion Kit / NG+)
+        for (size_t i = 0; i < 3; ++i) {
             const auto& ps = dit->second.pouch[i];
             auto& out = d.pouches[i];
             out = {};
@@ -309,11 +325,49 @@ void rebuild_character_data_locked(ShellModuleState& s, const guide::CodexStore&
                     out.name_en = pit->second.name.en;
                     out.sub_zh = pit->second.effects.cn;
                     out.sub_en = pit->second.effects.en;
+                    const uint32_t pcat = pit->second.cat_idx ? static_cast<uint32_t>(pit->second.cat_idx) + 11u : 0u;
+                    out.icon_cell = theme::all_item_cell(10u, pcat);
                 }
+            }
+            if (ps.item_id && out.icon_cell < 0) {
+                const uint32_t pcat = (s.gear_snap.catalog && s.gear_snap.catalog->contains(ps.item_id))
+                                          ? s.gear_snap.catalog->at(ps.item_id).icon_id
+                                          : 0u;
+                out.icon_cell = theme::all_item_cell(10u, pcat);
             }
             if (out.item_id && out.name_zh.empty()) {
                 out.name_zh = "收纳包 #" + std::to_string(out.item_id);
                 out.name_en = "Pouch #" + std::to_string(out.item_id);
+            }
+        }
+        // Driver Affinity Chart growth entries (Standard Chart [0..4] + NG+ Hidden Chart [5..9])
+        for (size_t br = 0; br < dit->second.skill_branches.size(); ++br) {
+            const auto& branch = dit->second.skill_branches[br];
+            const bool is_hidden = (br >= 5u);
+            for (size_t k = 0; k < 3u; ++k) {
+                const uint16_t sid = branch.skills[k];
+                if (!sid) continue;
+                if (is_hidden) ++d.driver_hid_total;
+                else ++d.driver_std_total;
+                if (k >= branch.unlocked) continue;
+                if (is_hidden) ++d.driver_hid_unlocked;
+                else ++d.driver_std_unlocked;
+
+                character_ui::DriverAffinitySkillView sv{};
+                sv.skill_id = sid;
+                sv.hidden_chart = is_hidden;
+                if (store.loaded && store.index.driver_skills.contains(sid)) {
+                    const auto& info = store.index.driver_skills.at(sid);
+                    sv.name_zh = info.name.cn;
+                    sv.name_en = info.name.en;
+                    sv.effect_zh = info.effect.cn;
+                    sv.effect_en = info.effect.en;
+                }
+                if (sv.name_zh.empty()) {
+                    sv.name_zh = "能力 #" + std::to_string(sid);
+                    sv.name_en = "Skill #" + std::to_string(sid);
+                }
+                d.driver_affinity_skills.push_back(std::move(sv));
             }
         }
     }
@@ -325,10 +379,10 @@ void rebuild_character_data_locked(ShellModuleState& s, const guide::CodexStore&
         d.lead_blade_slot = static_cast<uint8_t>(s.live_snap.roster.normal_lead(d.driver_id));
     }
 
-    // Accessories 0..2 from shared gear snapshot
+    // Accessories 0..2 from shared gear snapshot & live unlocked count (+0x55f)
     for (size_t i = 0; i < 3; ++i) {
         d.accessories[i] = {};
-        d.accessories[i].unlocked = (i < 2) || s.live_snap.ng_plus;
+        d.accessories[i].unlocked = (i < real_acc_unlocked);
     }
     if (s.gear_snap.equipped_slots) {
         for (const auto& es : *s.gear_snap.equipped_slots) {
@@ -336,9 +390,10 @@ void rebuild_character_data_locked(ShellModuleState& s, const guide::CodexStore&
                 auto& dst = d.accessories[es.slot_index];
                 dst.unlocked = true;
                 dst.item_id = es.item_id;
-                dst.icon_cell = static_cast<int>(es.item_id % 12u);
+                dst.icon_cell = es.item_id ? theme::all_item_cell(2u, 0u) : -1;
                 if (es.item_id && s.gear_snap.catalog && s.gear_snap.catalog->contains(es.item_id)) {
                     const auto& it = s.gear_snap.catalog->at(es.item_id);
+                    dst.icon_cell = theme::all_item_cell(2u, it.icon_id);
                     dst.rarity = static_cast<uint8_t>(it.rarity);
                     dst.name_zh = it.name.cn;
                     dst.name_en = it.name.en;
@@ -349,21 +404,47 @@ void rebuild_character_data_locked(ShellModuleState& s, const guide::CodexStore&
         }
     }
 
-    // Driver Arts summary for lead Blade weapon type
+    // Driver Arts & WP summary (collect all learned weapon types; default to lead Blade weapon type)
     d.arts_summary_zh.clear();
     d.arts_summary_en.clear();
     if (const auto dit = s.live_snap.driver_status.find(d.driver_id); dit != s.live_snap.driver_status.end() && store.loaded) {
-        uint8_t wt = 0;
+        for (const auto& [wt, slots] : dit->second.arts) {
+            if (store.index.arts_by_weapon.contains({d.driver_id, wt}) && dit->second.wp.contains(wt)) {
+                d.arts_weapon_types.push_back(wt);
+            }
+        }
+        uint8_t lead_wt = 0;
         const uint16_t lead_bid = d.engaged_blades[std::clamp<size_t>(d.lead_blade_slot, 0, 2)];
         if (const auto bit = s.live_snap.blade_status.find(lead_bid); bit != s.live_snap.blade_status.end()) {
-            wt = bit->second.weapon_type;
+            lead_wt = bit->second.weapon_type;
         }
-        if (wt && dit->second.arts.contains(wt)) {
-            for (auto aid : dit->second.arts.at(wt)) {
+        uint8_t active_wt = s.char_ctrl.arts_weapon_type();
+        if (!active_wt || std::find(d.arts_weapon_types.begin(), d.arts_weapon_types.end(), active_wt) == d.arts_weapon_types.end()) {
+            if (lead_wt && std::find(d.arts_weapon_types.begin(), d.arts_weapon_types.end(), lead_wt) != d.arts_weapon_types.end()) {
+                active_wt = lead_wt;
+            } else if (!d.arts_weapon_types.empty()) {
+                active_wt = d.arts_weapon_types.front();
+            } else {
+                active_wt = lead_wt;
+            }
+            if (active_wt) s.char_ctrl.set_arts_weapon_type(active_wt);
+        }
+        d.arts_weapon_type = active_wt;
+        if (active_wt && store.index.wpn_type_names.contains(active_wt)) {
+            d.arts_weapon_zh = store.index.wpn_type_names.at(active_wt).cn;
+            d.arts_weapon_en = store.index.wpn_type_names.at(active_wt).en;
+        }
+        if (active_wt && dit->second.wp.contains(active_wt)) {
+            d.arts_wp = dit->second.wp.at(active_wt);
+        }
+        if (active_wt && dit->second.arts.contains(active_wt)) {
+            for (auto aid : dit->second.arts.at(active_wt)) {
                 if (!aid || !store.index.driver_arts.contains(aid)) continue;
+                const uint8_t lv = (aid < dit->second.art_levels.size()) ? dit->second.art_levels[aid] : 0u;
+                const std::string suf = lv ? (" Lv." + std::to_string(lv)) : "";
                 if (!d.arts_summary_zh.empty()) { d.arts_summary_zh += " · "; d.arts_summary_en += " · "; }
-                d.arts_summary_zh += store.index.driver_arts.at(aid).cn;
-                d.arts_summary_en += store.index.driver_arts.at(aid).en;
+                d.arts_summary_zh += store.index.driver_arts.at(aid).cn + suf;
+                d.arts_summary_en += store.index.driver_arts.at(aid).en + suf;
             }
         }
     }
@@ -419,7 +500,7 @@ void rebuild_character_data_locked(ShellModuleState& s, const guide::CodexStore&
                     auto& dst = d.aux_cores[es.slot_index];
                     dst.unlocked = true;
                     dst.item_id = es.item_id;
-                    dst.icon_cell = static_cast<int>(es.item_id % 12u);
+                    dst.icon_cell = es.item_id ? theme::all_item_cell(3u, 0u) : -1;
                     if (es.item_id && s.gear_snap.catalog && s.gear_snap.catalog->contains(es.item_id)) {
                         const auto& it = s.gear_snap.catalog->at(es.item_id);
                         dst.rarity = static_cast<uint8_t>(it.rarity);
@@ -479,6 +560,7 @@ void rebuild_character_data_locked(ShellModuleState& s, const guide::CodexStore&
                     character_ui::CandidateEntry ce{};
                     ce.kind = character_ui::CandidateActionKind::EquipGearSlot;
                     ce.item_id = iid;
+                    ce.icon_cell = theme::all_item_cell(2u, it.icon_id);
                     ce.count = st.copies ? st.copies : st.count;
                     ce.equipped = st.equipped;
                     ce.rarity = static_cast<uint8_t>(it.rarity);
@@ -523,6 +605,7 @@ void rebuild_character_data_locked(ShellModuleState& s, const guide::CodexStore&
                     character_ui::CandidateEntry ce{};
                     ce.kind = character_ui::CandidateActionKind::EquipGearSlot;
                     ce.item_id = iid;
+                    ce.icon_cell = theme::all_item_cell(3u, 0u);
                     ce.count = st.copies ? st.copies : st.count;
                     ce.equipped = st.equipped;
                     ce.rarity = static_cast<uint8_t>(it.rarity);
@@ -554,6 +637,7 @@ void rebuild_character_data_locked(ShellModuleState& s, const guide::CodexStore&
                     character_ui::CandidateEntry ce{};
                     ce.kind = character_ui::CandidateActionKind::ApplyCoreChip;
                     ce.item_id = ws.chip_id;
+                    ce.icon_cell = theme::all_item_cell(1u, 0u);
                     ce.count = st.count;
                     ce.consumable = true;
                     ce.has_weapon_stats = true;
@@ -587,6 +671,11 @@ void rebuild_character_data_locked(ShellModuleState& s, const guide::CodexStore&
                     character_ui::CandidateEntry ce{};
                     ce.kind = character_ui::CandidateActionKind::ApplyPouchItem;
                     ce.item_id = pid;
+                    const uint32_t pcat = pit.cat_idx ? static_cast<uint32_t>(pit.cat_idx) + 11u
+                                                      : ((s.gear_snap.catalog && s.gear_snap.catalog->contains(pid))
+                                                             ? s.gear_snap.catalog->at(pid).icon_id
+                                                             : 0u);
+                    ce.icon_cell = theme::all_item_cell(10u, pcat);
                     ce.count = cnt;
                     ce.consumable = true;
                     ce.is_current = (pid == eq.item_id);
@@ -595,12 +684,113 @@ void rebuild_character_data_locked(ShellModuleState& s, const guide::CodexStore&
                     d.candidates.push_back(std::move(ce));
                 }
             }
+        } else if (is_drv && s.char_ctrl.driver_slot() == character_ui::DriverRingSlot::Arts) {
+            slot_zh = "武技与 WP";
+            slot_en = "Driver Arts & WP";
+            if (const auto dit = s.live_snap.driver_status.find(d.driver_id);
+                dit != s.live_snap.driver_status.end() && store.loaded && d.arts_weapon_type != 0u) {
+                const uint8_t wt = d.arts_weapon_type;
+                const auto grp_it = store.index.arts_by_weapon.find({d.driver_id, wt});
+                const auto sl_it = dit->second.arts.find(wt);
+                const auto wp_it = dit->second.wp.find(wt);
+                if (grp_it != store.index.arts_by_weapon.end() && sl_it != dit->second.arts.end() &&
+                    wp_it != dit->second.wp.end()) {
+                    const auto& group = grp_it->second;
+                    const auto& slots = sl_it->second;
+                    const uint32_t wp = wp_it->second;
+                    auto learned = [&](uint32_t aid) {
+                        return aid && aid < dit->second.art_levels.size() &&
+                               dit->second.art_levels[aid] >= 1u && dit->second.art_levels[aid] <= 5u &&
+                               std::find(group.begin(), group.end(), aid) != group.end() &&
+                               store.index.art_details.contains(aid);
+                    };
+                    std::vector<uint32_t> ordered;
+                    bool slots_ok = true;
+                    for (uint32_t aid : slots) {
+                        if (!learned(aid) || std::find(ordered.begin(), ordered.end(), aid) != ordered.end()) {
+                            slots_ok = false;
+                            break;
+                        }
+                        ordered.push_back(aid);
+                    }
+                    if (slots_ok) {
+                        for (uint32_t aid : group) {
+                            if (learned(aid) && std::find(ordered.begin(), ordered.end(), aid) == ordered.end()) {
+                                ordered.push_back(aid);
+                            }
+                        }
+                        const uint8_t act = s.char_ctrl.arts_action();
+                        for (size_t idx = 0; idx < ordered.size(); ++idx) {
+                            const uint32_t aid = ordered[idx];
+                            const uint8_t rank = dit->second.art_levels[aid];
+                            const auto& det = store.index.art_details.at(aid);
+                            const auto& cur_r = det.ranks[static_cast<size_t>(rank - 1u)];
+                            const auto& nxt_r = det.ranks[static_cast<size_t>((std::min<unsigned>)(rank, 4u))];
+                            const uint32_t cost = (rank < 5u) ? det.ranks[rank].cost : 0u;
+
+                            character_ui::CandidateEntry ce{};
+                            ce.kind = character_ui::CandidateActionKind::EquipOrUpgradeArt;
+                            ce.item_id = aid;
+                            ce.art_weapon_type = wt;
+                            ce.art_rank = rank;
+                            ce.art_wp = wp;
+                            ce.art_wp_cost = cost;
+                            ce.art_target_slot = act;
+                            ce.art_equipped_slot = (idx < 3u) ? static_cast<int8_t>(idx) : int8_t(-1);
+                            ce.art_combo_mask = det.combo_mask;
+                            ce.art_power_before = cur_r.power;
+                            ce.art_power_after = nxt_r.power;
+                            ce.art_recast_before = cur_r.recast;
+                            ce.art_recast_after = nxt_r.recast;
+                            ce.art_before_slots = slots;
+                            if (store.index.driver_arts.contains(aid)) {
+                                ce.name_zh = store.index.driver_arts.at(aid).cn;
+                                ce.name_en = store.index.driver_arts.at(aid).en;
+                            } else {
+                                ce.name_zh = "武技 #" + std::to_string(aid);
+                                ce.name_en = "Art #" + std::to_string(aid);
+                            }
+                            ce.effect_zh = cur_r.effect.cn.empty() ? det.caption.cn : cur_r.effect.cn;
+                            ce.effect_en = cur_r.effect.en.empty() ? det.caption.en : cur_r.effect.en;
+                            ce.art_next_effect_zh = nxt_r.effect.cn.empty() ? det.caption.cn : nxt_r.effect.cn;
+                            ce.art_next_effect_en = nxt_r.effect.en.empty() ? det.caption.en : nxt_r.effect.en;
+
+                            const xc2::arts::Plan probe{1u, d.driver_id, wt, aid, rank, wp,
+                                                        act == 3u ? cost : 0u, slots, act};
+                            ce.art_can_apply = probe.valid();
+                            if (!ce.art_can_apply) {
+                                if (act < 3u && ce.art_equipped_slot == static_cast<int8_t>(act)) {
+                                    ce.art_block_zh = "该武技已在当前槽位，按 [X] 切换其他槽位或升级";
+                                    ce.art_block_en = "Already in this slot; press [X] for another slot or Upgrade.";
+                                } else if (act == 3u && rank >= 5u) {
+                                    ce.art_block_zh = "该武技已达满级 Lv.5，按 [X] 可切换槽位配置";
+                                    ce.art_block_en = "Already at max Lv.5; press [X] to switch to slot assignment.";
+                                } else if (act == 3u && wp > xc2::arts::MaxWP) {
+                                    ce.art_block_zh = "WP 超过原版上限（已保护，不执行升级）";
+                                    ce.art_block_en = "WP exceeds retail cap (upgrade blocked for safety).";
+                                } else if (act == 3u && wp < cost) {
+                                    ce.art_block_zh = "WP 不足（还差 " + std::to_string(cost - wp) + " WP）";
+                                    ce.art_block_en = "Not enough WP (short by " + std::to_string(cost - wp) + ").";
+                                } else {
+                                    ce.art_block_zh = "当前操作不可用";
+                                    ce.art_block_en = "Action unavailable.";
+                                }
+                            }
+                            d.candidates.push_back(std::move(ce));
+                        }
+                    }
+                }
+            }
         }
 
         if (!d.candidates.empty()) {
             const int ci = std::clamp(s.char_ctrl.candidate_cursor(), 0, static_cast<int>(d.candidates.size()) - 1);
             d.compare = character_ui::compute_gear_compare(slot_zh, slot_en, current, d.candidates[static_cast<size_t>(ci)],
                                                            d.driver_stats);
+        } else if (is_drv && s.char_ctrl.driver_slot() == character_ui::DriverRingSlot::Arts) {
+            d.compare.valid = true;
+            d.compare.slot_title_zh = slot_zh;
+            d.compare.slot_title_en = slot_en;
         }
     }
 }
@@ -612,6 +802,9 @@ void release_alvis_studio_locked(ShellModuleState& s) {
         s.studio_owned = false;
         s.active_studio_key.clear();
     }
+    s.studio_stage_mode = 0;
+    s.blade_edit.model_gate().reset();
+    s.char_ctrl.model_gate().reset();
     s.blade_studio_tex = 0;
     s.char_data.studio_tex_handle = 0;
     s.char_data.studio_loading = false;
@@ -629,13 +822,25 @@ void sync_alvis_studio_locked(ShellModuleState& s, const guide::CodexStore& stor
         return;
     }
 
+    const int desired_mode = want_blade_stage ? 1 : 2;
     if (!s.studio_owned) {
         ui::shared_studio_viewport().acquire(ui::studio_logic::ViewportOwner::AlvisShell, false);
         studio::set_active(true);
         studio::set_subject_only(true);
         studio::set_viewport_aspect(1.f);
         s.studio_owned = true;
+        s.studio_stage_mode = 0;
         s.active_studio_key.clear();
+    }
+    if (s.studio_stage_mode != desired_mode) {
+        // Switching between Party > Blades and Character MUST clear the old key and reset the new stage's gate
+        // so the previous section's model never bleeds over and returning to the same Driver always re-requests.
+        s.studio_stage_mode = desired_mode;
+        s.active_studio_key.clear();
+        s.blade_studio_tex = 0;
+        s.char_data.studio_tex_handle = 0;
+        if (want_blade_stage) s.blade_edit.model_gate().reset();
+        else s.char_ctrl.model_gate().reset();
     }
     studio::tick(dt);
 
@@ -655,7 +860,9 @@ void sync_alvis_studio_locked(ShellModuleState& s, const guide::CodexStore& stor
         target_id = target_is_driver ? s.char_data.driver_id : s.char_data.blade_id;
         chip_wpn_id = s.char_ctrl.preview_weapon_id(s.char_data.candidates);
         gate_ptr = &s.char_ctrl.model_gate();
-        gate_ptr->on_selection_changed(static_cast<uint16_t>(target_id ^ (chip_wpn_id << 3)), false, s.last_now_sec);
+        const uint16_t gate_key = static_cast<uint16_t>(
+            (target_is_driver ? 0u : 0x8000u) | ((target_id ^ (chip_wpn_id << 3)) & 0x7FFFu));
+        gate_ptr->on_selection_changed(gate_key, false, s.last_now_sec);
     }
 
     if (store.loaded && target_id && gate_ptr) {
@@ -681,10 +888,10 @@ void sync_alvis_studio_locked(ShellModuleState& s, const guide::CodexStore& stor
                 }
                 auto req = s.studio_fit.build_request(store, chip_we);
                 if (!req.model_path.empty()) {
-                    req.key += "|alvis|" + std::to_string(ticket->generation);
+                    req.key += "|alvis|" + std::to_string(desired_mode) + "|" + std::to_string(ticket->generation);
                     s.active_studio_key = req.key;
-                    studio::set_camera_preset(want_blade_stage ? studio::CameraPreset::Head
-                                                               : studio::CameraPreset::Full);
+                    // Use full-body framing on BOTH Party > Blades and Character so head & feet are never cropped.
+                    studio::set_camera_preset(studio::CameraPreset::Full);
                     studio::request_model(req);
                 }
             }
@@ -698,7 +905,7 @@ void sync_alvis_studio_locked(ShellModuleState& s, const guide::CodexStore& stor
         s.blade_studio_tex = ready_match ? st_vp.tex_handle : 0u;
     } else {
         s.char_data.studio_tex_handle = ready_match ? st_vp.tex_handle : 0u;
-        s.char_data.studio_loading = st_vp.loading;
+        s.char_data.studio_loading = st_vp.loading || s.active_studio_key.empty();
     }
 }
 
@@ -1114,7 +1321,7 @@ void draw_shell_frame(const Canvas& c, const Rect& safe_rect, float alpha,
     // 4. Main Workspace Content (All 6 sections live in full-bleed Alvis!)
     const ui::WilayAtlas* face = ui::acquire_wilay("/menu/image/face.wilay");
     const ui::WilayAtlas* mnu_face = ui::acquire_wilay("/menu/image/mnu_face.wilay");
-    const ui::WilayAtlas* acc_atlas = ui::acquire_wilay("/menu/image/accessory.wilay");
+    const ui::WilayAtlas* item_atlas = ui::acquire_wilay("/menu/image/all_item.wilay");
     if (ctrl.active_section() == shell::Section::Party) {
         // Sub-tab bar across top of Party workspace: 编成 | 异刃 | 协同 | 场技
         for (int i = 0; i < blades_ui::kPartySubTabCount; ++i) {
@@ -1144,7 +1351,7 @@ void draw_shell_frame(const Canvas& c, const Rect& safe_rect, float alpha,
         }
     } else if (ctrl.active_section() == shell::Section::Character) {
         character_ui::draw_character_workspace(c, L.workspace, sc, L.compact, alpha, ctrl, char_ctrl, char_data,
-                                               live_snap, db, now_sec, english, face, mnu_face, acc_atlas, pad_style);
+                                               live_snap, db, now_sec, english, face, mnu_face, item_atlas, pad_style);
     } else if (ctrl.active_section() == shell::Section::FittingRoom) {
         const Rect ws_gfx = to_gfx(L.workspace);
         if (bundle && bundle->draw_fitting_override) {
@@ -1154,12 +1361,13 @@ void draw_shell_frame(const Canvas& c, const Rect& safe_rect, float alpha,
         }
     } else if (ctrl.active_section() == shell::Section::Inventory) {
         inventory_ui::draw_inventory_workspace(c, L.workspace, sc, L.compact, alpha, ctrl, inv_data, live_snap, db,
-                                               now_sec, english);
+                                               now_sec, english, item_atlas);
     } else if (ctrl.active_section() == shell::Section::Presets) {
         presets_ui::draw_presets_workspace(c, L.workspace, sc, L.compact, alpha, ctrl, presets_data, live_snap, db,
                                            now_sec, english, face, mnu_face);
     } else {
-        logos_ui::draw_logos_workspace(c, L.workspace, sc, L.compact, alpha, ctrl, logos_data, now_sec, english);
+        logos_ui::draw_logos_workspace(c, L.workspace, sc, L.compact, alpha, ctrl, logos_data, now_sec, english,
+                                       item_atlas);
     }
 
     // 5. Fixed Bottom Action Bar.
@@ -1197,8 +1405,13 @@ void draw_shell_frame(const Canvas& c, const Rect& safe_rect, float alpha,
     } else if (ctrl.active_section() == shell::Section::Character) {
         if (char_ctrl.phase() == character_ui::CharacterEditPhase::PickCandidate) {
             rx = theme::draw_footer_hint(c, rx, fy, sc, alpha, pl.confirm, english ? "Preview Apply" : "准备应用", theme::kGold);
-            rx = theme::draw_footer_hint(c, rx, fy, sc, alpha, pl.x, english ? "Spare" : "仅闲置", theme::kCyan);
-            rx = theme::draw_footer_hint(c, rx, fy, sc, alpha, pl.y, english ? "Sort" : "切换排序", theme::kCyan);
+            if (char_ctrl.is_arts_picker()) {
+                rx = theme::draw_footer_hint(c, rx, fy, sc, alpha, pl.x, english ? "Action" : "切换操作", theme::kCyan);
+                rx = theme::draw_footer_hint(c, rx, fy, sc, alpha, pl.y, english ? "Weapon" : "切换武器", theme::kCyan);
+            } else {
+                rx = theme::draw_footer_hint(c, rx, fy, sc, alpha, pl.x, english ? "Spare" : "仅闲置", theme::kCyan);
+                rx = theme::draw_footer_hint(c, rx, fy, sc, alpha, pl.y, english ? "Sort" : "切换排序", theme::kCyan);
+            }
             theme::draw_footer_hint(c, rx, fy, sc, alpha, pl.cancel, english ? "Back" : "返回槽位", theme::kMuted);
         } else if (char_ctrl.mode() == character_ui::CharacterViewMode::BladeDetail) {
             rx = theme::draw_footer_hint(c, rx, fy, sc, alpha, pl.confirm, english ? "Edit / Open" : "展开/进入", theme::kGold);
@@ -1213,9 +1426,9 @@ void draw_shell_frame(const Canvas& c, const Rect& safe_rect, float alpha,
         }
     } else if (ctrl.active_section() == shell::Section::Party && subtab == blades_ui::PartySubTab::Formation) {
         rx = theme::draw_footer_hint(c, rx, fy, sc, alpha, pl.lr, english ? "Sub-Tab" : "切子页", theme::kCyan);
-        rx = theme::draw_footer_hint(c, rx, fy, sc, alpha, pl.confirm, english ? "Swap" : "换位", theme::kGold);
+        rx = theme::draw_footer_hint(c, rx, fy, sc, alpha, pl.confirm, english ? "Swap / Fill" : "选目标/换位", theme::kGold);
+        rx = theme::draw_footer_hint(c, rx, fy, sc, alpha, pl.x, english ? "Reserve" : "转为待命", theme::kCyan);
         rx = theme::draw_footer_hint(c, rx, fy, sc, alpha, pl.y, english ? "Leader" : "设为队长", theme::kCyan);
-        rx = theme::draw_footer_hint(c, rx, fy, sc, alpha, pl.x, english ? "Filter" : "筛选", theme::kCyan);
         theme::draw_footer_hint(c, rx, fy, sc, alpha, pl.cancel, english ? "Nav Rail" : "左栏", theme::kMuted);
     } else if (ctrl.active_section() == shell::Section::Party && subtab == blades_ui::PartySubTab::Synergy) {
         rx = theme::draw_footer_hint(c, rx, fy, sc, alpha, pl.lr, english ? "Sub-Tab" : "切子页", theme::kCyan);
@@ -1435,6 +1648,45 @@ void register_shell_module() {
             if (route_embedded_fitting) {
                 bool consumed_cancel = false;
                 guide::input_embedded_fitting_room(e, ws_rect, sc, &consumed_cancel);
+                uint16_t jump_id = 0;
+                bool jump_drv = true;
+                if (guide::take_embedded_character_jump(jump_id, jump_drv)) {
+                    // Symmetrical zero-hop return from Fitting Room -> Character Management (preserving draft & target!).
+                    guide::open_embedded_fitting_room(false, 0, true, /*discard_draft_on_close=*/false);
+                    sync_status_bridge(true, false);
+                    auto& st = mod();
+                    std::lock_guard<std::mutex> lock(st.mu);
+                    st.embedded_fitting_open = false;
+                    st.ctrl.select_section(shell::Section::Character);
+                    st.ctrl.set_focus_zone(shell::FocusZone::Content);
+                    if (jump_id) {
+                        if (jump_drv) {
+                            if (st.char_ctrl.mode() == character_ui::CharacterViewMode::BladeDetail) {
+                                st.char_ctrl.return_to_driver();
+                            }
+                            st.char_ctrl.set_driver(jump_id);
+                        } else {
+                            uint16_t owner = st.char_data.driver_id ? st.char_data.driver_id : 1u;
+                            int slot = 0;
+                            if (const auto bit = st.live_snap.blade_status.find(jump_id);
+                                bit != st.live_snap.blade_status.end() && bit->second.owner_driver) {
+                                owner = bit->second.owner_driver;
+                            }
+                            if (owner < st.live_snap.roster.gear.size()) {
+                                const auto& bls = st.live_snap.roster.gear[owner].blades;
+                                for (int bi = 0; bi < 3; ++bi) {
+                                    if (bls[static_cast<size_t>(bi)] == jump_id) { slot = bi; break; }
+                                }
+                            }
+                            st.char_ctrl.set_driver(owner);
+                            st.char_ctrl.enter_blade_detail(jump_id, slot, owner);
+                        }
+                    }
+                    st.gear_snap = xc2::inventory::gear_snapshot();
+                    rebuild_character_data_locked(st, guide::shared_codex_store());
+                    sync_alvis_studio_locked(st, guide::shared_codex_store(), 0.f);
+                    return true;
+                }
                 if (e.cancel && !consumed_cancel) {
                     // Hand focus cleanly back to the left navigation rail on B when no Fitting drawer/pure-view was open.
                     auto& st = mod();
@@ -1587,22 +1839,26 @@ void register_shell_module() {
             if (cmd.kind == shell::CommandKind::None && in_party &&
                 st.party_subtab == blades_ui::PartySubTab::Formation && (modal_form || party_content)) {
                 auto& pm = st.ctrl.page_memory(shell::Section::Party);
-                const auto filter = static_cast<shell::PartyFilter>(
-                    std::clamp(pm.filter, 0, shell::kPartyFilterCount - 1));
-                const auto vis = st.party_vm.filtered_indices(filter);
-                int focused_slot = -1;
-                const shell::PartyMemberRow* focused_row = nullptr;
-                if (!vis.empty()) {
-                    const int sel = std::clamp(pm.selected, 0, static_cast<int>(vis.size()) - 1);
-                    focused_row = &st.party_vm.rows[static_cast<size_t>(vis[static_cast<size_t>(sel)])];
-                    focused_slot = focused_row->roster_slot;
+                const auto roster_layout = party_ui::build_party_roster_layout(
+                    G_party.left_card, sc, L.compact, st.party_vm, st.swap, st.live_gate);
+                const int total_items = static_cast<int>(roster_layout.items.size());
+                if (total_items > 0) {
+                    pm.selected = std::clamp(pm.selected, 0, total_items - 1);
+                } else {
+                    pm.selected = 0;
                 }
+                const party_ui::RosterDisplayItem* focused_item =
+                    (total_items > 0) ? &roster_layout.items[static_cast<size_t>(pm.selected)] : nullptr;
+                const shell::PartyMemberRow* focused_row =
+                    (focused_item && focused_item->vm_row_index >= 0)
+                        ? &st.party_vm.rows[static_cast<size_t>(focused_item->vm_row_index)]
+                        : nullptr;
                 const auto btns = party_ui::compute_review_buttons(G_party.right_card, sc, L.compact);
                 const bool picking = (st.swap.phase() == party_ui::SwapPhase::SelectTarget);
-                if (modal_form || picking) st.form_subzone = 0;
+                if (modal_form || picking || !focused_row) st.form_subzone = 0;
 
                 shell::ShellInput form_in = in;
-                // Direct mouse clicks on Formation rows, filter pills & right engaged blade slots.
+                // Direct mouse clicks on partitioned Formation rows (active 3 slots, reserve, +Reserve) & right engaged blade slots.
                 if (!modal_form && in.mouse_click && in.mouse_in_safe) {
                     bool fhandled = false;
                     if (!picking && focused_row) {
@@ -1617,15 +1873,14 @@ void register_shell_module() {
                         }
                     }
                     if (!fhandled) {
-                        const int hit = G_party.list.hit_row(in.mouse_x, in.mouse_y, pm.scroll_top,
-                                                             static_cast<int>(vis.size()));
-                        if (hit >= 0) {
+                        const int hit = roster_layout.hit_item(in.mouse_x, in.mouse_y);
+                        if (hit >= 0 && hit < total_items) {
                             const bool already_sel = (hit == pm.selected);
                             pm.selected = hit;
-                            pm.scroll_top = ui::logic::adjust_scroll_offset(
-                                pm.selected, pm.scroll_top, G_party.list.visible_rows, static_cast<int>(vis.size()));
-                            focused_row = &st.party_vm.rows[static_cast<size_t>(vis[static_cast<size_t>(hit)])];
-                            focused_slot = focused_row->roster_slot;
+                            focused_item = &roster_layout.items[static_cast<size_t>(hit)];
+                            focused_row = (focused_item->vm_row_index >= 0)
+                                              ? &st.party_vm.rows[static_cast<size_t>(focused_item->vm_row_index)]
+                                              : nullptr;
                             st.form_subzone = 0;
                             st.ctrl.set_focus_zone(shell::FocusZone::Content);
                             if (picking || already_sel) {
@@ -1638,30 +1893,11 @@ void register_shell_module() {
                     if (fhandled) cmd.kind = shell::CommandKind::Consumed;
                 }
 
-                // 2D gamepad navigation inside Formation (Browse):
-                //   subzone 0 = roster list, 1 = filter bar (All/Active/Reserve), 2 = right engaged blade slots (0..2)
-                if (cmd.kind == shell::CommandKind::None && !modal_form && !picking && !in.mouse_click) {
-                    if (st.form_subzone == 1) {
-                        if (in.left) {
-                            st.form_sub_cursor = (st.form_sub_cursor + shell::kPartyFilterCount - 1) % shell::kPartyFilterCount;
-                            pm.filter = st.form_sub_cursor;
-                            pm.selected = 0;
-                            pm.scroll_top = 0;
-                            cmd.kind = shell::CommandKind::Consumed;
-                        } else if (in.right) {
-                            st.form_sub_cursor = (st.form_sub_cursor + 1) % shell::kPartyFilterCount;
-                            pm.filter = st.form_sub_cursor;
-                            pm.selected = 0;
-                            pm.scroll_top = 0;
-                            cmd.kind = shell::CommandKind::Consumed;
-                        } else if (in.down || in.confirm || in.cancel) {
-                            pm.filter = st.form_sub_cursor;
-                            st.form_subzone = 0;
-                            cmd.kind = shell::CommandKind::Consumed;
-                        } else if (in.up) {
-                            cmd.kind = shell::CommandKind::Consumed;
-                        }
-                    } else if (st.form_subzone == 2) {
+                // 2D gamepad navigation inside Formation (Browse & SelectTarget):
+                //   subzone 0 = partitioned roster list (fixed 3 active + reserve + optional +Reserve)
+                //   subzone 2 = right engaged blade slots (0..2, Browse + occupied Driver only)
+                if (cmd.kind == shell::CommandKind::None && !modal_form && !in.mouse_click) {
+                    if (!picking && st.form_subzone == 2) {
                         if (in.up) {
                             st.form_sub_cursor = (st.form_sub_cursor + 2) % 3;
                             cmd.kind = shell::CommandKind::Consumed;
@@ -1697,21 +1933,28 @@ void register_shell_module() {
                             cmd.kind = shell::CommandKind::Consumed;
                         }
                     } else {
-                        // subzone 0 (roster list)
-                        if (in.up && (vis.empty() || pm.selected <= 0)) {
-                            st.form_subzone = 1;
-                            st.form_sub_cursor = std::clamp(pm.filter, 0, shell::kPartyFilterCount - 1);
+                        // subzone 0 (partitioned roster list)
+                        if (in.up && total_items > 0) {
+                            pm.selected = (std::max)(0, pm.selected - 1);
                             cmd.kind = shell::CommandKind::Consumed;
-                        } else if (in.right && focused_row) {
+                        } else if (in.down && total_items > 0) {
+                            pm.selected = (std::min)(total_items - 1, pm.selected + 1);
+                            cmd.kind = shell::CommandKind::Consumed;
+                        } else if (!picking && in.right && focused_row) {
                             st.form_subzone = 2;
                             st.form_sub_cursor = 0;
+                            cmd.kind = shell::CommandKind::Consumed;
+                        } else if (std::fabs(in.mouse_wheel_y) > 0.001f && in.mouse_in_safe && total_items > 0 &&
+                                   ui::logic::point_in_rect(in.mouse_x, in.mouse_y, G_party.left_card)) {
+                            const int step = in.mouse_wheel_y > 0.f ? -1 : 1;
+                            pm.selected = std::clamp(pm.selected + step, 0, total_items - 1);
                             cmd.kind = shell::CommandKind::Consumed;
                         }
                     }
                 }
 
                 if (cmd.kind == shell::CommandKind::None) {
-                    const auto sw_cmd = st.swap.handle_party_action(form_in, st.live_gate, focused_slot, btns);
+                    const auto sw_cmd = st.swap.handle_party_item_action(form_in, st.live_gate, focused_item, btns);
                     if (sw_cmd.kind == party_ui::SwapCommandKind::SubmitPlan) {
                         submit_plan = sw_cmd.plan;
                         submit_is_blade = false;
@@ -2225,19 +2468,39 @@ void register_shell_module() {
                                                       st.char_data.engaged_blades, st.char_data.candidates, vis_cands);
                             handled = true;
                         } else if (ui::logic::point_in_rect(in.mouse_x, in.mouse_y, CL.drawer_sort_pill)) {
-                            character_ui::CharacterInput ci{}; ci.tertiary = true; ci.now_sec = in.now_sec;
-                            st.char_ctrl.handle_input(ci, st.char_gate, st.char_data.party_drivers,
-                                                      st.char_data.engaged_blades, st.char_data.candidates, vis_cands);
+                            if (st.char_ctrl.is_arts_picker()) {
+                                st.char_ctrl.cycle_arts_weapon(st.char_data.arts_weapon_types, 1);
+                            } else {
+                                character_ui::CharacterInput ci{}; ci.tertiary = true; ci.now_sec = in.now_sec;
+                                st.char_ctrl.handle_input(ci, st.char_gate, st.char_data.party_drivers,
+                                                          st.char_data.engaged_blades, st.char_data.candidates, vis_cands);
+                            }
                             handled = true;
-                        } else if (ui::logic::point_in_rect(in.mouse_x, in.mouse_y, CL.apply_btn)) {
+                        } else if (st.char_ctrl.is_arts_picker()) {
+                            for (int ai = 0; ai < 4; ++ai) {
+                                if (ui::logic::point_in_rect(in.mouse_x, in.mouse_y, CL.art_action_btns[static_cast<size_t>(ai)])) {
+                                    const bool same_act = (st.char_ctrl.arts_action() == static_cast<uint8_t>(ai));
+                                    st.char_ctrl.set_arts_action(static_cast<uint8_t>(ai));
+                                    rebuild_character_data_locked(st, guide::shared_codex_store());
+                                    if (same_act) {
+                                        character_ui::CharacterInput ci{}; ci.confirm = true; ci.now_sec = in.now_sec;
+                                        char_action = st.char_ctrl.handle_input(ci, st.char_gate, st.char_data.party_drivers,
+                                                                                st.char_data.engaged_blades, st.char_data.candidates, vis_cands);
+                                    }
+                                    handled = true;
+                                    break;
+                                }
+                            }
+                        }
+                        if (!handled && ui::logic::point_in_rect(in.mouse_x, in.mouse_y, CL.apply_btn)) {
                             character_ui::CharacterInput ci{}; ci.confirm = true; ci.now_sec = in.now_sec;
                             char_action = st.char_ctrl.handle_input(ci, st.char_gate, st.char_data.party_drivers,
                                                                     st.char_data.engaged_blades, st.char_data.candidates, vis_cands);
                             handled = true;
-                        } else if (ui::logic::point_in_rect(in.mouse_x, in.mouse_y, CL.cancel_btn)) {
+                        } else if (!handled && ui::logic::point_in_rect(in.mouse_x, in.mouse_y, CL.cancel_btn)) {
                             st.char_ctrl.cancel_edit();
                             handled = true;
-                        } else {
+                        } else if (!handled) {
                             const int hit = CL.drawer_list.hit_row(in.mouse_x, in.mouse_y, st.char_ctrl.candidate_scroll(),
                                                                    static_cast<int>(st.char_data.candidates.size()));
                             if (hit >= 0) {
@@ -2276,7 +2539,11 @@ void register_shell_module() {
                         for (int i = 0; i < 3 && !handled; ++i) {
                             if (ui::logic::point_in_rect(in.mouse_x, in.mouse_y, CL.acc_slots[static_cast<size_t>(i)])) {
                                 st.char_ctrl.set_driver_slot(static_cast<character_ui::DriverRingSlot>(i));
-                                st.char_ctrl.open_candidate_picker(static_cast<int>(st.char_data.candidates.size()));
+                                if (st.char_data.accessories[static_cast<size_t>(i)].unlocked) {
+                                    st.char_ctrl.open_candidate_picker(static_cast<int>(st.char_data.candidates.size()));
+                                } else {
+                                    st.char_ctrl.set_notice("该饰品槽位尚未解锁", "This accessory slot is still locked.", true);
+                                }
                                 handled = true;
                             } else if (ui::logic::point_in_rect(in.mouse_x, in.mouse_y, CL.blade_swap_btns[static_cast<size_t>(i)])) {
                                 char_action = character_ui::CharacterCommand{
@@ -2291,11 +2558,16 @@ void register_shell_module() {
                                 handled = true;
                             }
                         }
-                        for (int i = 0; i < 2 && !handled; ++i) {
+                        for (int i = 0; i < 3 && !handled; ++i) {
                             if (ui::logic::point_in_rect(in.mouse_x, in.mouse_y, CL.pouch_slots[static_cast<size_t>(i)])) {
                                 st.char_ctrl.set_driver_slot(static_cast<character_ui::DriverRingSlot>(
                                     static_cast<int>(character_ui::DriverRingSlot::Pouch0) + i));
-                                st.char_ctrl.open_candidate_picker(static_cast<int>(st.char_data.candidates.size()));
+                                if (st.char_data.pouches[static_cast<size_t>(i)].unlocked) {
+                                    st.char_ctrl.open_candidate_picker(static_cast<int>(st.char_data.candidates.size()));
+                                } else {
+                                    st.char_ctrl.set_notice("该收纳包槽位尚未解锁（剧情/扩展包/二周目）",
+                                                            "This pouch slot is locked (story / expansion kit / NG+).", true);
+                                }
                                 handled = true;
                             }
                         }
@@ -2351,6 +2623,14 @@ void register_shell_module() {
                                                         static_cast<int>(st.char_data.candidates.size()), vis_cands);
                     rebuild_character_data_locked(st, guide::shared_codex_store());
                     cmd.kind = shell::CommandKind::Consumed;
+                } else if (!st.char_ctrl.is_modal() &&
+                           st.char_ctrl.mode() == character_ui::CharacterViewMode::DriverOverview &&
+                           std::fabs(in.mouse_wheel_y) > 0.001f && in.mouse_in_safe &&
+                           ui::logic::point_in_rect(in.mouse_x, in.mouse_y, CL.right_col)) {
+                    const int step = in.mouse_wheel_y < 0.f ? 1 : -1;
+                    const int total_sk = static_cast<int>(st.char_data.driver_affinity_skills.size());
+                    st.char_ctrl.scroll_affinity(step, (std::max)(0, total_sk - 1));
+                    cmd.kind = shell::CommandKind::Consumed;
                 } else if (in.up || in.down || in.left || in.right || in.confirm || in.cancel ||
                            in.action_x || in.action_y || e.tab_prev || e.tab_next) {
                     // Scheme 2: D-pad/stick never escapes Content on Left; only B in DriverOverview Browse returns to LeftRail.
@@ -2359,23 +2639,48 @@ void register_shell_module() {
                         st.char_ctrl.mode() == character_ui::CharacterViewMode::DriverOverview &&
                         in.cancel;
                     if (!pass_to_rail) {
-                        character_ui::CharacterInput ci{};
-                        ci.up = in.up; ci.down = in.down; ci.left = in.left; ci.right = in.right;
-                        ci.confirm = in.confirm; ci.cancel = in.cancel;
-                        ci.secondary = in.action_x; ci.tertiary = in.action_y;
-                        ci.prev_driver = e.tab_prev;
-                        ci.next_driver = e.tab_next;
-                        ci.now_sec = in.now_sec;
-                        const auto ccmd = st.char_ctrl.handle_input(ci, st.char_gate, st.char_data.party_drivers,
-                                                                    st.char_data.engaged_blades, st.char_data.candidates, vis_cands);
-                        if (ccmd.kind != character_ui::CharacterCommandKind::None) {
-                            rebuild_character_data_locked(st, guide::shared_codex_store());
-                            if (ccmd.kind != character_ui::CharacterCommandKind::Consumed &&
-                                ccmd.kind != character_ui::CharacterCommandKind::EnterBladeDetail &&
-                                ccmd.kind != character_ui::CharacterCommandKind::ReturnToDriver) {
-                                char_action = ccmd;
+                        bool pre_handled = false;
+                        // Story/NG+ slot lock guard on gamepad [A] for Accessory / Pouch slots
+                        if (!st.char_ctrl.is_modal() && in.confirm &&
+                            st.char_ctrl.mode() == character_ui::CharacterViewMode::DriverOverview) {
+                            const int ai = character_ui::driver_accessory_slot_index(st.char_ctrl.driver_slot());
+                            const int pi = character_ui::driver_pouch_slot_index(st.char_ctrl.driver_slot());
+                            if (ai >= 0 && !st.char_data.accessories[static_cast<size_t>(ai)].unlocked) {
+                                st.char_ctrl.set_notice("该饰品槽位尚未解锁", "This accessory slot is still locked.", true);
+                                pre_handled = true;
+                            } else if (pi >= 0 && !st.char_data.pouches[static_cast<size_t>(pi)].unlocked) {
+                                st.char_ctrl.set_notice("该收纳包槽位尚未解锁（剧情/扩展包/二周目）",
+                                                        "This pouch slot is locked (story / expansion kit / NG+).", true);
+                                pre_handled = true;
                             }
+                        }
+                        // [Y] inside Driver Arts picker cycles learned weapon types for the current Driver!
+                        if (!pre_handled && st.char_ctrl.is_arts_picker() && !st.char_ctrl.is_confirming() && in.action_y) {
+                            st.char_ctrl.cycle_arts_weapon(st.char_data.arts_weapon_types, 1);
+                            rebuild_character_data_locked(st, guide::shared_codex_store());
+                            pre_handled = true;
+                        }
+                        if (pre_handled) {
                             cmd.kind = shell::CommandKind::Consumed;
+                        } else {
+                            character_ui::CharacterInput ci{};
+                            ci.up = in.up; ci.down = in.down; ci.left = in.left; ci.right = in.right;
+                            ci.confirm = in.confirm; ci.cancel = in.cancel;
+                            ci.secondary = in.action_x; ci.tertiary = in.action_y;
+                            ci.prev_driver = e.tab_prev;
+                            ci.next_driver = e.tab_next;
+                            ci.now_sec = in.now_sec;
+                            const auto ccmd = st.char_ctrl.handle_input(ci, st.char_gate, st.char_data.party_drivers,
+                                                                        st.char_data.engaged_blades, st.char_data.candidates, vis_cands);
+                            if (ccmd.kind != character_ui::CharacterCommandKind::None) {
+                                rebuild_character_data_locked(st, guide::shared_codex_store());
+                                if (ccmd.kind != character_ui::CharacterCommandKind::Consumed &&
+                                    ccmd.kind != character_ui::CharacterCommandKind::EnterBladeDetail &&
+                                    ccmd.kind != character_ui::CharacterCommandKind::ReturnToDriver) {
+                                    char_action = ccmd;
+                                }
+                                cmd.kind = shell::CommandKind::Consumed;
+                            }
                         }
                     }
                 }
@@ -3141,16 +3446,11 @@ void register_shell_module() {
                 }
             }
 
-            // Fall back to shared ShellController (left rail, F2 return, language, Formation list scroll/filter).
+            // Fall back to shared ShellController (left rail, F2 return, language, cancel to LeftRail).
             if (cmd.kind == shell::CommandKind::None) {
-                const auto filter = static_cast<shell::PartyFilter>(
-                    std::clamp(st.ctrl.page_memory(shell::Section::Party).filter, 0, shell::kPartyFilterCount - 1));
-                const int total_rows =
-                    (in_party && st.party_subtab == blades_ui::PartySubTab::Formation)
-                        ? static_cast<int>(st.party_vm.filtered_indices(filter).size())
-                        : 0;
+                const int total_rows = 0;
                 const auto prev_sec = st.ctrl.active_section();
-                cmd = st.ctrl.handle_input(in, L, in_party ? G_party : G_full, sc, total_rows, shell::kPartyFilterCount);
+                cmd = st.ctrl.handle_input(in, L, in_party ? G_party : G_full, sc, total_rows, 0);
                 // Migrated sections no longer jump to legacy F2 tabs on accidental Confirm.
                 if (cmd.kind == shell::CommandKind::JumpLegacyModule) {
                     cmd.kind = shell::CommandKind::Consumed;

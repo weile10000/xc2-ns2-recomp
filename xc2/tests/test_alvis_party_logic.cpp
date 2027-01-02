@@ -59,31 +59,42 @@ void test_swap_1_4_leader_and_cancel_zero_write() {
     const ReviewButtons btns = compute_review_buttons({1000.f, 100.f, 800.f, 800.f}, 1.0f, false);
     PartySwapController ctrl;
 
-    // 1. Confirm on active slot 0 (Rex, with 3 active) stages Move to Reserve; X enters manual SelectTarget.
+    // 1. Confirm on active slot 0 (Rex) enters SelectTarget (and shows +Move to Reserve drop target).
     shell::ShellInput in{};
     in.now_sec = 1.0;
-    in.action_x = true;
+    in.confirm = true;
     auto cmd = ctrl.handle_party_action(in, gate, 0, btns);
     EXPECT_EQ(static_cast<int>(cmd.kind), static_cast<int>(SwapCommandKind::Consumed));
     EXPECT_EQ(static_cast<int>(ctrl.phase()), static_cast<int>(SwapPhase::SelectTarget));
     EXPECT_EQ(ctrl.source_slot(), 0);
+    EXPECT_TRUE(ctrl.show_reserve_drop_target(gate));
     EXPECT_EQ(ctrl.submit_count(), 0u);
 
-    // 2. Cancel in SelectTarget returns cleanly to Browse with zero submit.
+    // 2. Active <-> Active swap (0 <-> 1) works directly via Confirm on slot 1.
+    in = {};
+    in.now_sec = 1.5;
+    in.confirm = true;
+    ctrl.handle_party_action(in, gate, 1, btns);
+    EXPECT_EQ(static_cast<int>(ctrl.phase()), static_cast<int>(SwapPhase::Review));
+    EXPECT_EQ(ctrl.staged_plan()->target()[0], 2u);
+    EXPECT_EQ(ctrl.staged_plan()->target()[1], 1u);
+
+    // Cancel in Review returns cleanly to Browse with zero submit.
     in = {};
     in.now_sec = 2.0;
     in.cancel = true;
-    cmd = ctrl.handle_party_action(in, gate, 3, btns);
+    cmd = ctrl.handle_party_action(in, gate, 1, btns);
     EXPECT_EQ(static_cast<int>(cmd.kind), static_cast<int>(SwapCommandKind::Consumed));
     EXPECT_EQ(static_cast<int>(ctrl.phase()), static_cast<int>(SwapPhase::Browse));
     EXPECT_EQ(ctrl.submit_count(), 0u);
 
-    // 3. Reserve member + Confirm when party is full (3 active) enters SelectTarget; pair with slot 0 -> Review!
+    // 3. Reserve member + Confirm enters SelectTarget; pair with slot 0 -> Review (1 <-> 4 Leader swap).
     in = {};
     in.now_sec = 3.0;
     in.confirm = true;
     ctrl.handle_party_action(in, gate, 3, btns);
     EXPECT_EQ(static_cast<int>(ctrl.phase()), static_cast<int>(SwapPhase::SelectTarget));
+    EXPECT_TRUE(!ctrl.show_reserve_drop_target(gate));  // Reserve source never shows "+ Move to Reserve".
     in.now_sec = 4.0;
     ctrl.handle_party_action(in, gate, 0, btns);
     EXPECT_EQ(static_cast<int>(ctrl.phase()), static_cast<int>(SwapPhase::Review));
@@ -104,10 +115,26 @@ void test_swap_1_4_leader_and_cancel_zero_write() {
     EXPECT_TRUE(!ctrl.staged_plan().has_value());
     EXPECT_EQ(ctrl.submit_count(), 0u);
 
-    // 5. Active member + Confirm when active > 1 stages Move to Reserve (compacting active slots left).
+    // 5. Reserve <-> Reserve swap (3 <-> 4) is now supported directly!
+    in = {};
+    in.now_sec = 7.2;
+    in.confirm = true;
+    ctrl.handle_party_action(in, gate, 3, btns);
+    EXPECT_EQ(static_cast<int>(ctrl.phase()), static_cast<int>(SwapPhase::SelectTarget));
+    in.now_sec = 7.3;
+    ctrl.handle_party_action(in, gate, 4, btns);
+    EXPECT_EQ(static_cast<int>(ctrl.phase()), static_cast<int>(SwapPhase::Review));
+    EXPECT_EQ(ctrl.staged_plan()->target()[3], 3u);
+    EXPECT_EQ(ctrl.staged_plan()->target()[4], 6u);
+    in = {};
+    in.now_sec = 7.4;
+    in.cancel = true;
+    ctrl.handle_party_action(in, gate, 4, btns);
+
+    // 6. Active member + X stages quick Move to Reserve (compacting active slots left).
     in = {};
     in.now_sec = 7.5;
-    in.confirm = true;
+    in.action_x = true;
     cmd = ctrl.handle_party_action(in, gate, 1, btns);
     EXPECT_EQ(static_cast<int>(ctrl.phase()), static_cast<int>(SwapPhase::Review));
     EXPECT_TRUE(ctrl.staged_plan().has_value());
@@ -121,37 +148,195 @@ void test_swap_1_4_leader_and_cancel_zero_write() {
     in.cancel = true;
     ctrl.handle_party_action(in, gate, 1, btns);
 
-    // 6. When only 1 active member remains, Confirm on slot 0 is refused, while Confirm on reserve stages Join Active!
-    auto solo = gate;
-    solo.roster.members = {6, 0, 0, 1, 2, 4, 3, 0, 0, 0};
-    solo.roster.leader_id = 6;
+    // 7. Active member + A -> select "+ Move to Reserve" drop item also stages Move to Reserve!
     in = {};
     in.now_sec = 7.7;
     in.confirm = true;
-    ctrl.handle_party_action(in, solo, 0, btns);
-    EXPECT_EQ(static_cast<int>(ctrl.phase()), static_cast<int>(SwapPhase::Browse));
-    EXPECT_EQ(static_cast<int>(ctrl.last_result()), static_cast<int>(xc2::formation::Result::Refused));
-
-    ctrl.handle_party_action(in, solo, 3, btns);  // Rex in reserve joins active slot 1!
-    EXPECT_EQ(static_cast<int>(ctrl.phase()), static_cast<int>(SwapPhase::Review));
-    EXPECT_TRUE(ctrl.staged_plan().has_value());
-    const auto after_join = ctrl.staged_plan()->target();
-    EXPECT_EQ(after_join[0], 6u);
-    EXPECT_EQ(after_join[1], 1u);
-    EXPECT_EQ(after_join[2], 0u);
-    EXPECT_EQ(after_join[3], 2u);  // reserve compacted left!
-    in = {};
+    ctrl.handle_party_action(in, gate, 2, btns);
+    EXPECT_EQ(static_cast<int>(ctrl.phase()), static_cast<int>(SwapPhase::SelectTarget));
+    RosterDisplayItem drop_item{};
+    drop_item.kind = RosterItemKind::ReserveDrop;
+    drop_item.roster_slot = ctrl.reserve_tail_slot(gate);
     in.now_sec = 7.8;
+    ctrl.handle_party_item_action(in, gate, &drop_item, btns);
+    EXPECT_EQ(static_cast<int>(ctrl.phase()), static_cast<int>(SwapPhase::Review));
+    EXPECT_EQ(ctrl.staged_plan()->target()[2], 0u);
+    EXPECT_EQ(ctrl.staged_plan()->target()[5], 4u);
+    in = {};
+    in.now_sec = 7.9;
     in.cancel = true;
-    ctrl.handle_party_action(in, solo, 3, btns);
+    ctrl.handle_party_action(in, gate, 2, btns);
 
-    // 7. Quick Promote to Leader via Y on slot 3 (Morag) stages 3 <-> 0 directly.
+    // 8. Quick Promote to Leader via Y on slot 3 (Morag) stages 3 <-> 0 directly.
     in = {};
     in.now_sec = 8.0;
     in.action_y = true;
     cmd = ctrl.handle_party_action(in, gate, 3, btns);
     EXPECT_EQ(static_cast<int>(ctrl.phase()), static_cast<int>(SwapPhase::Review));
     EXPECT_EQ(ctrl.staged_plan()->target()[0], 6u);
+}
+
+void test_partitioned_two_active_empty_slot_and_story_guardrails() {
+    const ReviewButtons btns = compute_review_buttons({1000.f, 100.f, 800.f, 800.f}, 1.0f, false);
+
+    // Scenario A: 2 active + 3 reserve -> 3rd member can EITHER fill empty slot 03 OR swap with active 01/02!
+    auto two_act = make_editable_gate(60);
+    two_act.roster.members = {1, 2, 0, 4, 6, 3, 0, 0, 0, 0};  // Rex, Nia, [Empty] | Tora, Morag, Zeke
+    two_act.roster.leader_id = 1;
+
+    xc2::codex::LiveProgressSnapshot snap{};
+    snap.valid = true;
+    snap.in_game = true;
+    snap.roster = two_act.roster;
+    const auto vm = shell::build_party_view_model(snap);
+
+    PartySwapController ctrl;
+    auto layout = build_party_roster_layout({280.f, 120.f, 700.f, 760.f}, 1.0f, false, vm, ctrl, two_act);
+    EXPECT_EQ(layout.active_item_count, 3);
+    EXPECT_EQ(static_cast<int>(layout.items.size()), 6);  // 3 active (2 occupied + 1 empty) + 3 reserve
+    EXPECT_EQ(static_cast<int>(layout.items[2].kind), static_cast<int>(RosterItemKind::ActiveEmpty));
+    EXPECT_TRUE(layout.divider_y > layout.items[2].rect.y + layout.items[2].rect.h);
+    EXPECT_TRUE(layout.items[3].rect.y > layout.divider_y);
+
+    // Reserve slot 3 (Tora) + A -> select empty slot 2 -> fills active slot 2!
+    shell::ShellInput in{};
+    in.now_sec = 10.0;
+    in.confirm = true;
+    ctrl.handle_party_item_action(in, two_act, &layout.items[3], btns);
+    EXPECT_EQ(static_cast<int>(ctrl.phase()), static_cast<int>(SwapPhase::SelectTarget));
+    EXPECT_TRUE(ctrl.can_pair_item(layout.items[2], two_act));  // can fill empty slot 03
+    EXPECT_TRUE(ctrl.can_pair_item(layout.items[1], two_act));  // can ALSO swap with Nia!
+    EXPECT_TRUE(ctrl.can_pair_item(layout.items[4], two_act));  // can ALSO swap with reserve Morag!
+
+    in.now_sec = 10.5;
+    ctrl.handle_party_item_action(in, two_act, &layout.items[2], btns);
+    EXPECT_EQ(static_cast<int>(ctrl.phase()), static_cast<int>(SwapPhase::Review));
+    EXPECT_EQ(ctrl.staged_plan()->target()[2], 4u);  // Tora fills active slot 3!
+    EXPECT_EQ(ctrl.staged_plan()->target()[3], 6u);  // Morag compacted to slot 4!
+    in = {};
+    in.now_sec = 10.6;
+    in.cancel = true;
+    ctrl.handle_party_action(in, two_act, 3, btns);
+
+    // Reserve slot 3 (Tora) + A -> select active slot 1 (Nia) -> 1-for-1 replace keeping 2 active!
+    in = {};
+    in.now_sec = 11.0;
+    in.confirm = true;
+    ctrl.handle_party_item_action(in, two_act, &layout.items[3], btns);
+    in.now_sec = 11.2;
+    ctrl.handle_party_item_action(in, two_act, &layout.items[1], btns);
+    EXPECT_EQ(static_cast<int>(ctrl.phase()), static_cast<int>(SwapPhase::Review));
+    EXPECT_EQ(ctrl.staged_plan()->target()[1], 4u);  // Tora replaces Nia
+    EXPECT_EQ(ctrl.staged_plan()->target()[2], 0u);  // Still 2 active!
+    EXPECT_EQ(ctrl.staged_plan()->target()[3], 2u);  // Nia moves to Tora's reserve slot
+    in = {};
+    in.now_sec = 11.3;
+    in.cancel = true;
+    ctrl.handle_party_action(in, two_act, 1, btns);
+
+    // Start from EMPTY active slot 03 + A -> pick reserve slot 4 (Morag) -> pulls Morag into slot 03!
+    in = {};
+    in.now_sec = 12.0;
+    in.confirm = true;
+    ctrl.handle_party_item_action(in, two_act, &layout.items[2], btns);
+    EXPECT_EQ(static_cast<int>(ctrl.phase()), static_cast<int>(SwapPhase::SelectTarget));
+    EXPECT_TRUE(ctrl.source_is_empty_active());
+    EXPECT_TRUE(ctrl.can_pair_item(layout.items[4], two_act));
+    EXPECT_TRUE(!ctrl.can_pair_item(layout.items[0], two_act));  // Active member cannot fill active empty slot
+    in.now_sec = 12.2;
+    ctrl.handle_party_item_action(in, two_act, &layout.items[4], btns);
+    EXPECT_EQ(static_cast<int>(ctrl.phase()), static_cast<int>(SwapPhase::Review));
+    EXPECT_EQ(ctrl.staged_plan()->target()[2], 6u);  // Morag joins slot 03!
+    in = {};
+    in.now_sec = 12.3;
+    in.cancel = true;
+    ctrl.handle_party_action(in, two_act, 4, btns);
+
+    // Scenario B: 1 active + 4 reserve -> selecting empty slot 03 (index 2) + reserve normalizes cleanly to slot 02 (left-compacted)!
+    auto one_act = make_editable_gate(61);
+    one_act.roster.members = {6, 0, 0, 1, 2, 4, 3, 0, 0, 0};
+    one_act.roster.leader_id = 6;
+    snap.roster = one_act.roster;
+    const auto vm_one = shell::build_party_view_model(snap);
+    auto layout_one = build_party_roster_layout({280.f, 120.f, 700.f, 760.f}, 1.0f, false, vm_one, ctrl, one_act);
+
+    // Active member + X when only 1 active -> strictly REFUSED (min 1 active guardrail).
+    in = {};
+    in.now_sec = 13.0;
+    in.action_x = true;
+    ctrl.handle_party_item_action(in, one_act, &layout_one.items[0], btns);
+    EXPECT_EQ(static_cast<int>(ctrl.phase()), static_cast<int>(SwapPhase::Browse));
+    EXPECT_EQ(static_cast<int>(ctrl.last_result()), static_cast<int>(xc2::formation::Result::Refused));
+
+    // Active member + A when only 1 active -> enters SelectTarget (can swap with reserve), but NO "+ Move to Reserve" row!
+    in = {};
+    in.now_sec = 13.1;
+    in.confirm = true;
+    ctrl.handle_party_item_action(in, one_act, &layout_one.items[0], btns);
+    EXPECT_EQ(static_cast<int>(ctrl.phase()), static_cast<int>(SwapPhase::SelectTarget));
+    EXPECT_TRUE(!ctrl.show_reserve_drop_target(one_act));
+    in = {};
+    in.now_sec = 13.2;
+    in.cancel = true;
+    ctrl.handle_party_action(in, one_act, 0, btns);
+
+    // Start from empty slot 03 (index 2) when 1 active -> pulls Rex (slot 3) into slot 02 (left-compacted, no hole!).
+    in = {};
+    in.now_sec = 13.5;
+    in.confirm = true;
+    ctrl.handle_party_item_action(in, one_act, &layout_one.items[2], btns);
+    EXPECT_EQ(static_cast<int>(ctrl.phase()), static_cast<int>(SwapPhase::SelectTarget));
+    in.now_sec = 13.6;
+    ctrl.handle_party_item_action(in, one_act, &layout_one.items[3], btns);
+    EXPECT_EQ(static_cast<int>(ctrl.phase()), static_cast<int>(SwapPhase::Review));
+    EXPECT_EQ(ctrl.staged_plan()->target()[0], 6u);
+    EXPECT_EQ(ctrl.staged_plan()->target()[1], 1u);
+    EXPECT_EQ(ctrl.staged_plan()->target()[2], 0u);
+    EXPECT_EQ(ctrl.staged_plan()->target()[3], 2u);
+    in = {};
+    in.now_sec = 13.7;
+    in.cancel = true;
+    ctrl.handle_party_action(in, one_act, 3, btns);
+
+    // Scenario C: Story-forced departure -> solo party (1 active, 0 reserve).
+    auto solo = make_editable_gate(62);
+    solo.roster.members = {1, 0, 0, 0, 0, 0, 0, 0, 0, 0};
+    solo.roster.leader_id = 1;
+    snap.roster = solo.roster;
+    const auto vm_solo = shell::build_party_view_model(snap);
+    auto layout_solo = build_party_roster_layout({280.f, 120.f, 700.f, 760.f}, 1.0f, false, vm_solo, ctrl, solo);
+    EXPECT_EQ(static_cast<int>(layout_solo.items.size()), 3);  // 3 fixed active slots, 0 reserve
+    EXPECT_TRUE(layout_solo.reserve_empty_rect.w > 1.f);
+
+    // Pressing A on sole active member or empty active slot MUST refuse cleanly (no dead SelectTarget).
+    in = {};
+    in.now_sec = 14.0;
+    in.confirm = true;
+    ctrl.handle_party_item_action(in, solo, &layout_solo.items[0], btns);
+    EXPECT_EQ(static_cast<int>(ctrl.phase()), static_cast<int>(SwapPhase::Browse));
+    EXPECT_EQ(static_cast<int>(ctrl.last_result()), static_cast<int>(xc2::formation::Result::Refused));
+
+    ctrl.handle_party_item_action(in, solo, &layout_solo.items[1], btns);
+    EXPECT_EQ(static_cast<int>(ctrl.phase()), static_cast<int>(SwapPhase::Browse));
+    EXPECT_EQ(static_cast<int>(ctrl.last_result()), static_cast<int>(xc2::formation::Result::Refused));
+
+    // Scenario D: Story Chapter 1 leader lock (scenario 1010) blocks BOTH swapping leader AND moving leader to reserve!
+    auto ch1 = make_editable_gate(63);
+    ch1.roster.scenario = 1010;
+    ch1.roster.members = {1, 2, 0, 0, 0, 0, 0, 0, 0, 0};
+    ch1.roster.leader_id = 1;
+    in = {};
+    in.now_sec = 15.0;
+    in.action_x = true;
+    ctrl.handle_party_action(in, ch1, 0, btns);  // Try moving locked leader to reserve
+    EXPECT_EQ(static_cast<int>(ctrl.phase()), static_cast<int>(SwapPhase::Browse));
+    EXPECT_EQ(static_cast<int>(ctrl.last_result()), static_cast<int>(xc2::formation::Result::Locked));
+    // Non-leader (slot 1) CAN still move to reserve in Ch.1 (leader stays Rex!).
+    in.now_sec = 15.1;
+    ctrl.handle_party_action(in, ch1, 1, btns);
+    EXPECT_EQ(static_cast<int>(ctrl.phase()), static_cast<int>(SwapPhase::Review));
+    EXPECT_EQ(ctrl.staged_plan()->target()[0], 1u);
+    EXPECT_EQ(ctrl.staged_plan()->target()[3], 2u);
 }
 
 void test_timeout_and_drift_never_write() {
@@ -303,6 +488,7 @@ void test_read_only_impact_comparison() {
 
 int main() {
     test_swap_1_4_leader_and_cancel_zero_write();
+    test_partitioned_two_active_empty_slot_and_story_guardrails();
     test_timeout_and_drift_never_write();
     test_duplicate_confirm_submits_strictly_once();
     test_read_only_impact_comparison();

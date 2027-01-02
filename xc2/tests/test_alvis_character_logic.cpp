@@ -26,6 +26,9 @@ void test_expansion_modes_match_approved_design() {
     EXPECT_TRUE(expansion_mode_for_driver_slot(DriverRingSlot::Accessory1) == CandidateExpansionMode::HighDensityDrawer);
     EXPECT_TRUE(expansion_mode_for_driver_slot(DriverRingSlot::Accessory2) == CandidateExpansionMode::HighDensityDrawer);
     EXPECT_TRUE(expansion_mode_for_driver_slot(DriverRingSlot::Pouch0) == CandidateExpansionMode::HighDensityDrawer);
+    EXPECT_TRUE(expansion_mode_for_driver_slot(DriverRingSlot::Pouch1) == CandidateExpansionMode::HighDensityDrawer);
+    EXPECT_TRUE(expansion_mode_for_driver_slot(DriverRingSlot::Pouch2) == CandidateExpansionMode::HighDensityDrawer);
+    EXPECT_TRUE(driver_pouch_slot_index(DriverRingSlot::Pouch2) == 2);
     EXPECT_TRUE(expansion_mode_for_driver_slot(DriverRingSlot::Arts) == CandidateExpansionMode::HighDensityDrawer);
     EXPECT_TRUE(expansion_mode_for_driver_slot(DriverRingSlot::Appearance) == CandidateExpansionMode::None);
     EXPECT_TRUE(expansion_mode_for_driver_slot(DriverRingSlot::Blade0) == CandidateExpansionMode::None);
@@ -162,6 +165,39 @@ void test_honest_compare_and_safety_gates() {
     EXPECT_TRUE(sub_cmd.kind == CharacterCommandKind::SubmitGearSlot);
     EXPECT_TRUE(sub_cmd.driver_id == 1 && sub_cmd.slot_index == 0 && sub_cmd.item_id == 2010);
     EXPECT_TRUE(!ctrl.is_confirming());
+
+    // 4. Driver Arts & WP: verify full xc2::arts::Plan construction (before slots + wp + upgrade cost) & action cycling.
+    ctrl.set_driver_slot(DriverRingSlot::Arts);
+    ctrl.set_arts_action(3);
+    ctrl.open_candidate_picker(1);
+    EXPECT_TRUE(ctrl.is_arts_picker());
+
+    CandidateEntry art{};
+    art.kind = CandidateActionKind::EquipOrUpgradeArt;
+    art.item_id = 10;
+    art.art_weapon_type = 1;
+    art.art_rank = 3;
+    art.art_wp = 5000;
+    art.art_wp_cost = 1200;
+    art.art_target_slot = 3;
+    art.art_before_slots = {10, 11, 12};
+    art.art_can_apply = true;
+    const std::vector<CandidateEntry> art_cands{art};
+
+    CharacterInput x_act{}; x_act.secondary = true; x_act.now_sec = 40.0;
+    ctrl.handle_input(x_act, drifted, drivers, blades, art_cands, 6);
+    EXPECT_TRUE(ctrl.arts_action() == 0);  // 3 -> 0 (Slot 1)
+    ctrl.set_arts_action(3);
+
+    confirm.now_sec = 41.0;
+    ctrl.handle_input(confirm, drifted, drivers, blades, art_cands, 6);
+    EXPECT_TRUE(ctrl.is_confirming());
+    confirm.now_sec = 42.0;
+    const auto art_cmd = ctrl.handle_input(confirm, drifted, drivers, blades, art_cands, 6);
+    EXPECT_TRUE(art_cmd.kind == CharacterCommandKind::SubmitArts);
+    EXPECT_TRUE(art_cmd.art_plan.has_value() && art_cmd.art_plan->valid());
+    EXPECT_TRUE(art_cmd.art_plan->wp == 5000u && art_cmd.art_plan->cost == 1200u);
+    EXPECT_TRUE(art_cmd.art_plan->before == (xc2::arts::Slots{10, 11, 12}));
 }
 
 }  // namespace

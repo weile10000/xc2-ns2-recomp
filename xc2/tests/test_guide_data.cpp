@@ -910,10 +910,20 @@ static void test_formation() {
     req[0x134] = 1;
     for (unsigned i = 0; i < 11; ++i) for (unsigned j = 0; j < 11; ++j) {
         Plan p{7,r,i,j};
-        const bool eligible = i < 5 && j < 5 && i != j && (i < 3 || j < 3);
+        const bool swap_eligible = i < 5 && j < 5 && i != j;
+        const bool reserve_drop = i < 3 && j == 5;
+        const bool eligible = swap_eligible || reserve_drop;
         auto copy = req;
         assert(p.valid() == eligible && prepare(copy.data(), p) == eligible);
         if (!eligible) { assert(copy == req); continue; }
+        if (reserve_drop) {
+            auto after = r;
+            after.members = p.target();
+            after.leader_id = after.members[0];
+            assert(p.matches(after) && !p.matches(r));
+            assert(copy[0x108] == after.leader_id && copy[0x134] == 1);
+            continue;
+        }
         auto after = r;
         std::swap(after.members[i], after.members[j]);
         after.leader_id = after.members[0];

@@ -45,12 +45,13 @@ enum class DriverRingSlot : int {
     Accessory2 = 2,
     Pouch0 = 3,
     Pouch1 = 4,
-    Arts = 5,
-    Appearance = 6,
-    Blade0 = 7,
-    Blade1 = 8,
-    Blade2 = 9,
-    Count = 10,
+    Pouch2 = 5,
+    Arts = 6,
+    Appearance = 7,
+    Blade0 = 8,
+    Blade1 = 9,
+    Blade2 = 10,
+    Count = 11,
 };
 
 enum class BladeRingSlot : int {
@@ -87,6 +88,7 @@ enum class CandidateActionKind : uint8_t {
 struct CandidateEntry {
     CandidateActionKind kind = CandidateActionKind::None;
     uint32_t item_id = 0;         // 0 = Unequip (for Accessory / AuxCore)
+    int icon_cell = -1;           // cell index in /menu/image/all_item.wilay (144x144 BC7), -1 = badge
     uint32_t count = 0;
     uint32_t equipped = 0;
     uint32_t conflict_owner = 0;
@@ -111,7 +113,20 @@ struct CandidateEntry {
     uint8_t art_weapon_type = 0;
     uint8_t art_rank = 0;
     uint32_t art_wp_cost = 0;
+    uint32_t art_wp = 0;
     uint8_t art_target_slot = 0;  // 0..2 assign, 3 upgrade
+    int8_t art_equipped_slot = -1; // 0..2 if currently equipped in slot 1..3, -1 if reserve
+    uint8_t art_combo_mask = 0;
+    uint32_t art_power_before = 0;
+    uint32_t art_power_after = 0;
+    uint32_t art_recast_before = 0;
+    uint32_t art_recast_after = 0;
+    xc2::arts::Slots art_before_slots{};
+    bool art_can_apply = true;
+    std::string art_block_zh;
+    std::string art_block_en;
+    std::string art_next_effect_zh;
+    std::string art_next_effect_en;
 
     const std::string& name(bool en) const { return (en && !name_en.empty()) ? name_en : name_zh; }
     const std::string& effect(bool en) const { return (en && !effect_en.empty()) ? effect_en : effect_zh; }
@@ -209,6 +224,7 @@ inline CandidateExpansionMode expansion_mode_for_driver_slot(DriverRingSlot slot
         case DriverRingSlot::Accessory2:
         case DriverRingSlot::Pouch0:
         case DriverRingSlot::Pouch1:
+        case DriverRingSlot::Pouch2:
         case DriverRingSlot::Arts:
             return CandidateExpansionMode::HighDensityDrawer;
         default:
@@ -250,6 +266,7 @@ inline int driver_accessory_slot_index(DriverRingSlot s) {
 inline int driver_pouch_slot_index(DriverRingSlot s) {
     if (s == DriverRingSlot::Pouch0) return 0;
     if (s == DriverRingSlot::Pouch1) return 1;
+    if (s == DriverRingSlot::Pouch2) return 2;
     return -1;
 }
 
@@ -367,12 +384,62 @@ public:
     int candidate_scroll() const { return cand_scroll_; }
     bool spare_only() const { return spare_only_; }
     int sort_mode() const { return sort_mode_; }
+    uint8_t arts_weapon_type() const { return arts_weapon_type_; }
+    uint8_t arts_action() const { return arts_action_; }
+    int affinity_scroll() const { return affinity_scroll_; }
     const std::string& status_notice_zh() const { return notice_zh_; }
     const std::string& status_notice_en() const { return notice_en_; }
     bool status_is_error() const { return notice_err_; }
 
     bool is_modal() const { return phase_ != CharacterEditPhase::Browse; }
     bool is_confirming() const { return phase_ == CharacterEditPhase::ConfirmApply; }
+    bool is_arts_picker() const {
+        return mode_ == CharacterViewMode::DriverOverview && driver_slot_ == DriverRingSlot::Arts &&
+               phase_ != CharacterEditPhase::Browse;
+    }
+
+    void set_arts_weapon_type(uint8_t wt) {
+        if (arts_weapon_type_ != wt) {
+            arts_weapon_type_ = wt;
+            cand_cursor_ = 0;
+            cand_scroll_ = 0;
+            if (phase_ == CharacterEditPhase::ConfirmApply) {
+                phase_ = CharacterEditPhase::PickCandidate;
+                staged_epoch_ = 0;
+                deadline_sec_ = 0.0;
+                submitted_once_ = false;
+            }
+        }
+    }
+
+    void cycle_arts_weapon(const std::vector<uint8_t>& types, int dir) {
+        if (types.empty()) return;
+        int cur = 0;
+        for (int i = 0; i < static_cast<int>(types.size()); ++i) {
+            if (types[static_cast<size_t>(i)] == arts_weapon_type_) { cur = i; break; }
+        }
+        const int n = static_cast<int>(types.size());
+        const int next = (cur + dir % n + n) % n;
+        set_arts_weapon_type(types[static_cast<size_t>(next)]);
+    }
+
+    void set_arts_action(uint8_t act) {
+        arts_action_ = static_cast<uint8_t>(std::clamp<int>(act, 0, 3));
+        if (phase_ == CharacterEditPhase::ConfirmApply) {
+            phase_ = CharacterEditPhase::PickCandidate;
+            staged_epoch_ = 0;
+            deadline_sec_ = 0.0;
+            submitted_once_ = false;
+        }
+    }
+
+    void cycle_arts_action() {
+        set_arts_action(static_cast<uint8_t>((arts_action_ + 1u) % 4u));
+    }
+
+    void scroll_affinity(int delta, int max_scroll) {
+        affinity_scroll_ = std::clamp(affinity_scroll_ + delta, 0, (std::max)(0, max_scroll));
+    }
 
     CandidateExpansionMode active_expansion_mode() const {
         if (phase_ == CharacterEditPhase::Browse) return CandidateExpansionMode::None;
@@ -399,6 +466,8 @@ public:
     void set_driver(uint16_t did) {
         if (driver_id_ != did) {
             driver_id_ = did;
+            arts_weapon_type_ = 0;
+            affinity_scroll_ = 0;
             cancel_edit();
         }
     }
@@ -566,15 +635,22 @@ public:
                 return {CharacterCommandKind::Consumed};
             }
             if (in.secondary) {
-                spare_only_ = !spare_only_;
-                cand_cursor_ = 0;
-                cand_scroll_ = 0;
+                if (is_arts_picker()) {
+                    cycle_arts_action();
+                    clear_notice();
+                } else {
+                    spare_only_ = !spare_only_;
+                    cand_cursor_ = 0;
+                    cand_scroll_ = 0;
+                }
                 return {CharacterCommandKind::Consumed};
             }
             if (in.tertiary) {
-                sort_mode_ = (sort_mode_ + 1) % 3;
-                cand_cursor_ = 0;
-                cand_scroll_ = 0;
+                if (!is_arts_picker()) {
+                    sort_mode_ = (sort_mode_ + 1) % 3;
+                    cand_cursor_ = 0;
+                    cand_scroll_ = 0;
+                }
                 return {CharacterCommandKind::Consumed};
             }
             const int n = static_cast<int>(candidates.size());
@@ -589,7 +665,13 @@ public:
             if (in.confirm && n > 0) {
                 const int idx = std::clamp(cand_cursor_, 0, n - 1);
                 const auto& cand = candidates[static_cast<size_t>(idx)];
-                if (cand.is_current) {
+                if (cand.kind == CandidateActionKind::EquipOrUpgradeArt) {
+                    if (!cand.art_can_apply) {
+                        set_notice(cand.art_block_zh.empty() ? "当前操作不可用" : cand.art_block_zh,
+                                   cand.art_block_en.empty() ? "Action unavailable." : cand.art_block_en, true);
+                        return {CharacterCommandKind::Consumed};
+                    }
+                } else if (cand.is_current) {
                     set_notice("当前已装备该条目", "Already equipped in this slot.", false);
                     return {CharacterCommandKind::Consumed};
                 }
@@ -756,7 +838,9 @@ private:
             p.weapon_type = cand.art_weapon_type;
             p.art = cand.item_id;
             p.rank = cand.art_rank;
-            p.cost = cand.art_wp_cost;
+            p.wp = cand.art_wp;
+            p.cost = (cand.art_target_slot == 3u) ? cand.art_wp_cost : 0u;
+            p.before = cand.art_before_slots;
             p.target = cand.art_target_slot;
             cmd.art_plan = p;
             return cmd;
@@ -777,6 +861,9 @@ private:
     int cand_scroll_ = 0;
     bool spare_only_ = false;
     int sort_mode_ = 0;
+    uint8_t arts_weapon_type_ = 0;
+    uint8_t arts_action_ = 3;  // 0..2 assign to slot 1..3, 3 upgrade rank
+    int affinity_scroll_ = 0;
 
     uint64_t staged_epoch_ = 0;
     double deadline_sec_ = 0.0;

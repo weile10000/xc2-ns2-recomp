@@ -122,12 +122,20 @@ struct Plan {
 
     bool identity() const { return change == Change::NiaBlade || change == Change::NiaDriver; }
     bool form() const { return change == Change::Aegis || change == Change::Linked; }
+    bool relaxed_now() const { return native_relaxed || before.relaxation_flags != 0; }
     bool nia_blade() const {
         return driver == 1 && !before.nia_present() && before.nia_driver_state == 0 &&
                before.nia_driver_id == 2 && before.scenario >= 7042;
     }
+    // Ordinary Blade-slot operations on Rex (swap, lead, remove, engage) only require
+    // 1011 to be an acquired, unblocked Rex-bonded Blade record; Task 53 identity switches
+    // remain strictly gated by check_identity() (including Block::DualNia).
+    bool nia_blade_slot() const {
+        const auto *nia = before.record(1011);
+        return driver == 1 && nia && nia->canonical() && nia->state == 1 && !nia->blocked && nia->bond == 1;
+    }
     bool protected_id(unsigned id) const {
-        if (id == 1011 && nia_blade()) return false;
+        if (id == 1011 && nia_blade_slot()) return false;
         if (id == 1050) {
             const auto *e = before.record(id);
             return !e || e->bond != before.mirror_bond || before.record(1022);
@@ -228,8 +236,19 @@ struct Plan {
         if (!e || !e->canonical() || e->state != 1 || e->blocked ||
             std::find(before.mercs.begin(), before.mercs.end(), incoming) != before.mercs.end())
             return Block::Unavailable;
-        if (protected_id(incoming) || incoming == 1001 || (incoming >= 1005 && incoming <= 1007))
+        if (protected_id(incoming) || (incoming >= 1005 && incoming <= 1007))
             return Block::Special;
+        if (incoming == 1001) {
+            if (driver != 1) return Block::Special;
+            if (!relaxed_now()) return Block::Story;
+            for (unsigned extra_id : {1002u, 1003u}) {
+                if (before.dispatched(extra_id)) return Block::Unavailable;
+                if (const auto *ex = before.record(extra_id)) {
+                    if (!ex->canonical() || ex->state != 1 || ex->blocked || ex->owner)
+                        return Block::Unavailable;
+                }
+            }
+        }
         const auto member = [&](unsigned id) {
             return (id == 1 || id == 2 || id == 3 || id == 6) &&
                    std::find(before.members.begin(),before.members.end(),id) != before.members.end();
@@ -322,8 +341,8 @@ struct Plan {
         if (change == Change::Members) {
             if (from == to || from >= ids.size() || to >= ids.size() || !ids[from]) return B::Invalid;
             if (ids[to]) {
-                // Ordinary swap between two occupied slots (at least one in active 0..2).
-                return (from < 3 || to < 3) ? B::None : B::Invalid;
+                // Ordinary swap between any two occupied slots (active<->active, active<->reserve, reserve<->reserve).
+                return B::None;
             }
             // Join active: reserve member (from >= 3) moves into the first free active slot (to == active_count < 3).
             const unsigned act = active_count();
@@ -362,28 +381,31 @@ struct Plan {
             if (protected_id(g.blades[from]) || protected_id(out)) return B::Special;
             return B::None;
         }
-        if (driver == 4 || protected_id(out) || out == 1001) return B::Special;
+        if (driver == 4 || protected_id(out) || (out == 1001 && driver != 1)) return B::Special;
         if (binding()) {
             if (const auto block = check_input(); block != B::None) return block;
         } else if (!out || incoming) return B::Invalid;
         if (!out) return B::None;
+        if (out == 1001 && (before.dispatched(1002) || before.dispatched(1003))) return B::Unavailable;
         const auto *e = before.record(out);
         if (!e || !e->canonical() || e->state != 1 || e->owner != driver ||
             e->bond != g.bonded[to] || e->blocked || (e->restore && driver != 1)) return B::Unavailable;
         if (!free_engage(out) && e->bond != driver && !returning(to)) return B::Bond;
-        const bool relaxed = native_relaxed || before.relaxation_flags;
+        const bool relaxed = relaxed_now();
         if (!relaxed && out <= 1013 && out != 1008 && out != 1011 && e->bond == driver) return B::Story;
         if (count == 1 && !permits_last(relaxed,
                 before.scenario >= 7060 && before.scenario <= 10048)) return B::Last;
-        if (change == Change::Remove && to == g.slot && protected_id(g.blades[next_slot(g)])) return B::Special;
+        const unsigned lead = before.normal_lead(driver);
+        if (change == Change::Remove && to == lead && protected_id(g.blades[next_slot(g, lead)])) return B::Special;
         return B::None;
     }
     bool valid() const { return check() == Block::None; }
-    static uint16_t next_slot(const Equipped &g) {
+    static uint16_t next_slot(const Equipped &g, unsigned cur) {
         for (unsigned n = 1; n < 3; ++n)
-            if (g.blades[(g.slot+n)%3]) return uint16_t((g.slot+n)%3);
-        return g.slot;
+            if (g.blades[(cur+n)%3]) return uint16_t((cur+n)%3);
+        return uint16_t(cur < 3 ? cur : 0);
     }
+    static uint16_t next_slot(const Equipped &g) { return next_slot(g, g.slot); }
     auto target() const {
         auto ids = before.members;
         if (change == Change::Members && valid()) {
@@ -418,11 +440,31 @@ struct Plan {
             return g;
         }
         if (replacing()) {
-            if (change == Change::Remove && to == g.slot) g.slot = next_slot(g);
+            const unsigned lead = before.normal_lead(driver);
+            if (change == Change::Remove && to == lead) g.slot = next_slot(g, lead);
+            else if (change == Change::Engage && driver == 1 && g.slot == 3 && to == lead) g.slot = uint16_t(to);
             g.blades[to] = incoming;
             g.bonded[to] = borrowing() ? input()->bond : incoming ? uint16_t(driver) : 0;
             if (change == Change::EngageLead) g.slot = uint16_t(to);
-            if (driver == 1 && before.aegis_form && g.blades[g.slot] == 1001) g.slot = 3;
+            // Mirror retail 0x64C670: when Pyra (1001) leaves Rex's 3 normal slots, clear extra slots
+            // 1002/1003; when Pyra re-engages, restore owned 1002/1003 into slots 3..4.
+            if (driver == 1) {
+                const bool has_pyra = std::find(g.blades.begin(), g.blades.begin()+3, 1001) != g.blades.begin()+3;
+                if (!has_pyra) {
+                    g.blades[3] = g.blades[4] = g.bonded[3] = g.bonded[4] = 0;
+                } else if (binding() && incoming == 1001) {
+                    if (const auto *m = before.record(1002); m && m->canonical() && m->state == 1 && !m->blocked) {
+                        g.blades[3] = 1002;
+                        g.bonded[3] = 1;
+                    }
+                    if (const auto *p = before.record(1003); p && p->canonical() && p->state == 1 && !p->blocked) {
+                        g.blades[4] = 1003;
+                        g.bonded[4] = 1;
+                    }
+                }
+            }
+            if (driver == 1 && before.aegis_form && g.slot < 3 && g.blades[g.slot] == 1001 && g.blades[3] == 1002)
+                g.slot = 3;
             return g;
         }
         if (change == Change::SwapBlades) {
@@ -522,6 +564,17 @@ struct Plan {
                 for (auto i : {from,to})
                     if (g.blades[i] == e.id) e.bond = uint16_t(driver);
         }
+        if (driver == 1) {
+            for (unsigned extra : {3u, 4u}) {
+                const uint16_t old_ex = before.gear[1].blades[extra];
+                const uint16_t new_ex = g.blades[extra];
+                if (old_ex == new_ex) continue;
+                for (auto &e : expected.records) {
+                    if (old_ex && e.id == old_ex) e.owner = e.restore = 0;
+                    if (new_ex && e.id == new_ex) { e.owner = 1; e.restore = 0; }
+                }
+            }
+        }
         return expected;
     }
     bool matches(const Roster &after, bool before_loan_marker = false) const {
@@ -583,7 +636,7 @@ inline bool prepare(uint8_t *req, const Plan &p) {
             auto *entry = req + stride*(std::find(ids.begin(), ids.end(), driver)-ids.begin());
             const uint32_t slot = g.slot;
             std::memcpy(entry+4, &slot, 4);
-            std::memcpy(entry+8, g.blades.data(), 6);
+            std::memcpy(entry+8, g.blades.data(), driver == 1 ? 10 : 6);
             entry[0x12] = 1;
         };
         // 0x31a600 releases changed slots across the entire party before attaching any.

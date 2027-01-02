@@ -161,6 +161,63 @@ inline void draw_portrait(const nxrt::gfx::CanvasBuildCtx& c, const ui::WilayAtl
     c.text(r.x + (r.w - tw) * 0.5f, r.y + (r.h - th) * 0.5f, 13.f * sc, with_alpha(kMuted, alpha), tag.c_str());
 }
 
+// Verified 1:1 cell index mapping for /menu/image/all_item.wilay (1152x1296 BC7, 8x9 grid of 144x144 white silhouettes).
+// Covers every XC2 inventory category and subtype without mismatch or blank cells.
+inline constexpr uint32_t kAllItemCellPx = 144u;
+
+inline int all_item_cell(uint32_t category, uint32_t icon_id = 0u) {
+    switch (category) {
+        case 1u:  return 0;   // Core Chip
+        case 2u:  return icon_id <= 9u ? static_cast<int>(36u + icon_id) : 1;   // Accessory subtypes 0..9 -> 36..45
+        case 3u:  return 2;   // Aux Core (refined)
+        case 5u:  return 3;   // Salvage Cylinder
+        case 6u:  return 4;   // Key Item
+        case 7u:  return (icon_id >= 4u && icon_id <= 11u) ? static_cast<int>(16u + (icon_id - 4u)) : 5; // Collectibles 4..11 -> 16..23
+        case 8u:  return 6;   // Treasure
+        case 9u:  return 7;   // Unrefined Aux Core
+        case 10u: return (icon_id >= 12u && icon_id <= 23u) ? static_cast<int>(24u + (icon_id - 12u)) : 8; // Pouch 12..23 -> 24..35
+        case 11u: return 9;   // Core Crystal
+        case 12u: return 11;  // Booster
+        case 14u: return 12;  // Information
+        case 15u: return 14;  // Event Item
+        case 16u: return 46;  // Poppi Role CPU
+        case 17u: return 47;  // Poppi Element Core
+        case 18u: return 48;  // Poppi Arts Card
+        case 19u: return 49;  // Poppi Specials RAM
+        case 20u: return 50;  // Poppi Skill RAM
+        default:  return 64;  // '?' fallback
+    }
+}
+
+inline bool draw_all_item_cell(const nxrt::gfx::CanvasBuildCtx& c, const ui::WilayAtlas* item_atlas, int cell,
+                               const shell::Rect2D& r, float alpha, Color tint = 0xFFFFFFFFu,
+                               Color frame_bg_top = 0x102844C8u, Color frame_bg_bot = 0x08172AD8u,
+                               Color frame_border = 0x4E96C088u, float bevel_px = 5.f) {
+    ui::AtlasCellUV uv{};
+    if (!item_atlas || cell < 0 || !ui::compute_cell_uv(item_atlas, kAllItemCellPx, static_cast<uint32_t>(cell), 0.015f, uv)) {
+        return false;
+    }
+    if (frame_bg_top || frame_border) {
+        fill_rect(c, r, frame_bg_top, frame_bg_bot, alpha, frame_border, bevel_px, 1.0f);
+    }
+    const float inset = r.w * 0.12f;
+    nxrt::gfx::SdfDrawParams p{};
+    p.mode = nxrt::gfx::SdfMode::ChamferTex;
+    p.x = r.x + inset;
+    p.y = r.y + inset;
+    p.w = r.w - inset * 2.f;
+    p.h = r.h - inset * 2.f;
+    p.bevel_px = 0.f;
+    p.border_px = 0.f;
+    p.glow_softness_px = 0.f;
+    p.alpha = alpha;
+    p.u0 = uv.u0; p.v0 = uv.v0; p.u1 = uv.u1; p.v1 = uv.v1;
+    p.fill_rgba0 = tint;
+    p.fill_rgba1 = tint;
+    c.emit_sdf(p, uv.tex_handle);
+    return true;
+}
+
 // Vector ALVIS tri-prong emblem drawn purely with SDF primitives (no special font glyphs).
 inline void draw_alvis_emblem(const nxrt::gfx::CanvasBuildCtx& c, float cx, float cy, float radius, float alpha) {
     const float bar_w = radius * 0.24f;

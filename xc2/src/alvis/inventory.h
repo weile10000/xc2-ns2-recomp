@@ -23,6 +23,7 @@ struct Item {
     double effect_value{};
     bool has_effect_value{};
     bool no_sell{};
+    uint16_t icon_id{};  // BDAT native subtype/icon index (PcEquip.Icon, FavoriteList/CollectionList/etc. Category, HanaAtr.Atr)
 };
 struct Stock {
     uint32_t count{}, equipped{}, copies{};

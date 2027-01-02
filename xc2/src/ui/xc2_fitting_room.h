@@ -154,5 +154,6 @@ bool input_embedded_fitting_room(const ui::HubInputEvent &e, nxrt::gfx::RectF re
                                  bool *out_consumed_cancel = nullptr);
 void draw_embedded_fitting_room(const nxrt::gfx::CanvasBuildCtx &c, nxrt::gfx::RectF rect, float alpha);
 bool embedded_fitting_room_pure_view();
+bool take_embedded_character_jump(uint16_t &out_char_id, bool &out_is_driver);
 
 }  // namespace xc2::guide

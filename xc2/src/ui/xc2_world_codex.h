@@ -781,6 +781,10 @@ struct DriverArt {
     Text caption;
     std::array<Rank, 5> ranks{};
 };
+struct DriverSkillInfo {
+    Text name;
+    Text effect;
+};
 struct WeaponStatInfo {
     Text name;
     Text chip_name, special;
@@ -825,6 +829,7 @@ struct Index {
     ShowcaseIndex showcase;
     std::unordered_map<uint32_t, Text> driver_arts;
     std::unordered_map<uint32_t, DriverArt> art_details;
+    std::unordered_map<uint32_t, DriverSkillInfo> driver_skills;
     std::vector<std::array<uint8_t, 3>> blade_routes;
     std::map<std::pair<uint32_t, uint32_t>, std::vector<uint32_t>> arts_by_weapon;
     std::unordered_map<uint32_t, BladeCombatInfo> blade_combat;
@@ -835,6 +840,7 @@ struct Index {
     std::unordered_map<uint32_t, uint8_t> weapon_roles, hana_roles, hana_elements;
     std::map<std::array<uint8_t, 3>, Text> driver_classes;
     std::unordered_map<uint32_t, Text> blade_names;
+    std::unordered_map<uint32_t, Text> common_blade_names;  // bld_bladename (1..325), indexed by GfDataBlade +0x834
 };
 
 inline std::string make_vanguard_motion_stem(const std::string &base_mot) {
@@ -2985,6 +2991,25 @@ inline Index load_index() {
                 }
             }
         }
+        // Driver Affinity Chart skills (Standard + NG+ Hidden Chart): BTL_Skill_Dr -> btl_skill_dr_name + BTL_Enhance.
+        Table t_dr_skill, m_dsk_cn, m_dsk_en;
+        if (t_dr_skill.load(common, "BTL_Skill_Dr")) {
+            m_dsk_cn.load(ms_cn, "btl_skill_dr_name");
+            m_dsk_en.load(ms_gb, "btl_skill_dr_name");
+            for (uint32_t i = 0; i < t_dr_skill.count; ++i) {
+                const uint32_t id = t_dr_skill.first + i;
+                const uint32_t mid = t_dr_skill.number(i, "Name");
+                const uint32_t enh = t_dr_skill.number(i, "Enhance");
+                DriverSkillInfo info{};
+                info.name = pair_msg(m_dsk_cn, m_dsk_en, mid);
+                info.effect = {special_text(enh, cap_cn), special_text(enh, cap_en)};
+                if (info.effect.cn.empty()) info.effect.cn = info.effect.en;
+                if (info.effect.en.empty()) info.effect.en = info.effect.cn;
+                if (!info.name.cn.empty() || !info.effect.cn.empty()) {
+                    index.driver_skills.emplace(id, std::move(info));
+                }
+            }
+        }
         if (t_wt.load(common, "ITM_PcWpnType")) {
             m_wt_cn.load(ms_cn, "itm_pcwpntype_ms");
             m_wt_en.load(ms_gb, "itm_pcwpntype_ms");
@@ -3079,6 +3104,17 @@ inline Index load_index() {
             names_en.load(ms_gb, "chr_bl_ms");
             for (uint32_t i = 0; i < t_bl.count; ++i)
                 index.blade_names[t_bl.first+i] = pair_msg(names_cn, names_en, t_bl.number(i, "Name"));
+            Table cnames_cn, cnames_en;
+            cnames_cn.load(ms_cn, "bld_bladename");
+            cnames_en.load(ms_gb, "bld_bladename");
+            const uint32_t cmax = (std::max)(cnames_cn.count, cnames_en.count);
+            const uint32_t cfirst = cnames_cn.count ? cnames_cn.first : cnames_en.first;
+            for (uint32_t i = 0; i < cmax; ++i) {
+                const uint32_t nid = cfirst + i;
+                auto txt = pair_msg(cnames_cn, cnames_en, nid);
+                if (!txt.cn.empty() || !txt.en.empty())
+                    index.common_blade_names[nid] = std::move(txt);
+            }
             t_bl_arts.load(common, "BTL_Arts_Bl");
             t_bl_sp.load(common, "BTL_Arts_BlSp");
             t_bl_skill.load(common, "BTL_Skill_Bl");

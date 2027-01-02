@@ -244,6 +244,94 @@ void test_party_vm_custom_blade_name_lookup() {
     EXPECT_TRUE(vm.rows[0].blade_name(2, true) == "Ursula");
 }
 
+void test_aegis_relaxation_and_dual_nia_slot_ops() {
+    auto gate = make_blade_gate(60, false);
+    auto& r = gate.roster;
+    r.relaxation_flags = 0;
+    // Rex holds Pyra (1001, slot 0), Blade Nia (1011, slot 1), Roc (1008, slot 2), plus extra Mythra (1002) & Pneuma (1003).
+    // Driver Nia (2) is ALSO present in party (Dual-Nia save!).
+    r.gear[1].slot = 0;
+    r.gear[1].blades = {1001, 1011, 1008, 1002, 1003};
+    r.gear[1].bonded = {1, 1, 1, 1, 1};
+    r.records.push_back({1003, 1, 1, 1, 2, 0, 0, 1});
+    r.records.push_back({1011, 1, 1, 1, 10, 1, 0, 2});
+
+    // 1. Before NG+/R relaxation: removing Pyra (1001) is blocked by Story (official 0x52CA20 code 1).
+    xc2::formation::Plan rm_story{gate.epoch, r, 0, 0, xc2::formation::Change::Remove, 1, 0, false};
+    EXPECT_EQ(static_cast<int>(rm_story.check()), static_cast<int>(xc2::formation::Block::Story));
+
+    // 2. With R=1: removing Pyra (1001) is ALLOWED, clears extra slots 3..4 (1002/1003), and writes 10 bytes in prepare().
+    r.relaxation_flags = 3;
+    xc2::formation::Plan rm_ngp{gate.epoch, r, 0, 0, xc2::formation::Change::Remove, 1, 0, true};
+    EXPECT_EQ(static_cast<int>(rm_ngp.check()), static_cast<int>(xc2::formation::Block::None));
+    const auto g_after_rm = rm_ngp.blade_target();
+    EXPECT_EQ(g_after_rm.blades[0], 0u);
+    EXPECT_EQ(g_after_rm.blades[3], 0u);
+    EXPECT_EQ(g_after_rm.blades[4], 0u);
+    EXPECT_EQ(g_after_rm.slot, 1u);
+    const auto proj_rm = rm_ngp.projected();
+    EXPECT_EQ(proj_rm.record(1001)->owner, 0u);
+    EXPECT_EQ(proj_rm.record(1002)->owner, 0u);
+    EXPECT_EQ(proj_rm.record(1003)->owner, 0u);
+
+    // Also test removing Pyra while Mythra is active lead (aegis_form == 1, slot == 3).
+    auto r_mythra = r;
+    r_mythra.aegis_form = 1;
+    r_mythra.gear[1].slot = 3;
+    xc2::formation::Plan rm_mythra{gate.epoch, r_mythra, 0, 0, xc2::formation::Change::Remove, 1, 0, true};
+    EXPECT_EQ(static_cast<int>(rm_mythra.check()), static_cast<int>(xc2::formation::Block::None));
+    EXPECT_EQ(rm_mythra.blade_target().slot, 1u);
+    EXPECT_EQ(rm_mythra.blade_target().blades[3], 0u);
+
+    // 3. Re-engaging Pyra (1001) onto Rex when R=1 restores extra slots 1002 & 1003 cleanly.
+    xc2::formation::Plan re_eng{gate.epoch, proj_rm, 3, 0, xc2::formation::Change::Engage, 1, 1001, true};
+    EXPECT_EQ(static_cast<int>(re_eng.check()), static_cast<int>(xc2::formation::Block::None));
+    const auto g_re = re_eng.blade_target();
+    EXPECT_EQ(g_re.blades[0], 1001u);
+    EXPECT_EQ(g_re.blades[3], 1002u);
+    EXPECT_EQ(g_re.blades[4], 1003u);
+    const auto proj_re = re_eng.projected();
+    EXPECT_EQ(proj_re.record(1001)->owner, 1u);
+    EXPECT_EQ(proj_re.record(1002)->owner, 1u);
+    EXPECT_EQ(proj_re.record(1003)->owner, 1u);
+
+    // Non-Rex still blocked from engaging 1001.
+    xc2::formation::Plan zeke_pyra{gate.epoch, proj_rm, 3, 1, xc2::formation::Change::Engage, 3, 1001, true};
+    EXPECT_EQ(static_cast<int>(zeke_pyra.check()), static_cast<int>(xc2::formation::Block::Special));
+
+    // 4. Dual-Nia save: Blade Nia (1011) ordinary slot operations on Rex are ALLOWED,
+    //    while Task 53 identity conversion remains blocked with Block::DualNia.
+    xc2::formation::Plan swap_nia{gate.epoch, r, 0, 1, xc2::formation::Change::SwapBlades, 1, 0, true};
+    EXPECT_EQ(static_cast<int>(swap_nia.check()), static_cast<int>(xc2::formation::Block::None));
+    xc2::formation::Plan rm_nia{gate.epoch, r, 1, 1, xc2::formation::Change::Remove, 1, 0, true};
+    EXPECT_EQ(static_cast<int>(rm_nia.check()), static_cast<int>(xc2::formation::Block::None));
+    const auto proj_nia_rm = rm_nia.projected();
+    xc2::formation::Plan re_nia{gate.epoch, proj_nia_rm, 3, 1, xc2::formation::Change::Engage, 1, 1011, true};
+    EXPECT_EQ(static_cast<int>(re_nia.check()), static_cast<int>(xc2::formation::Block::None));
+    xc2::formation::Plan id_nia{gate.epoch, r, 0, 0, xc2::formation::Change::NiaBlade, 2, 0, true};
+    EXPECT_EQ(static_cast<int>(id_nia.check()), static_cast<int>(xc2::formation::Block::DualNia));
+}
+
+void test_blade_names_and_native_item_icon_cells() {
+    xc2::guide::world::Index db{};
+    db.blade_names[1049] = {"斩铁", "Sever"};
+    db.blade_names[1050] = {"宫比罗", "Dagas"};
+    db.common_blade_names[124] = {"无限", "Mugen"};
+    xc2::codex::LiveProgressSnapshot snap{};
+    xc2::codex::LiveCommonBlade cb{};
+    cb.id = 1197;
+    cb.name_id = 124;
+    cb.name = "男・ナックルー";
+    snap.live_common_blades.push_back(cb);
+
+    EXPECT_TRUE(xc2::alvis::blades_ui::resolve_blade_name(&db, snap, 1049, false) == "斩铁");
+    EXPECT_TRUE(xc2::alvis::blades_ui::resolve_blade_name(&db, snap, 1049, true) == "Sever");
+    EXPECT_TRUE(xc2::alvis::blades_ui::resolve_blade_name(&db, snap, 1050, false) == "宫比罗");
+    EXPECT_TRUE(xc2::alvis::blades_ui::resolve_blade_name(&db, snap, 1050, true) == "Dagas");
+    EXPECT_TRUE(xc2::alvis::blades_ui::resolve_blade_name(&db, snap, 1197, false) == "无限");
+    EXPECT_TRUE(xc2::alvis::blades_ui::resolve_blade_name(&db, snap, 1197, true) == "Mugen");
+}
+
 }  // namespace
 
 int main() {
@@ -251,6 +339,8 @@ int main() {
     test_special_gates_and_once_only_submit();
     test_field_skills_modes_and_synergy_unknown();
     test_party_vm_custom_blade_name_lookup();
+    test_aegis_relaxation_and_dual_nia_slot_ops();
+    test_blade_names_and_native_item_icon_cells();
     if (g_failures) {
         std::fprintf(stderr, "test_alvis_blades_logic: %d failure(s)\n", g_failures);
         return 1;

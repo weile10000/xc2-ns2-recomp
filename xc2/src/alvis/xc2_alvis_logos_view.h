@@ -156,7 +156,8 @@ inline void draw_stacks_subview(const nxrt::gfx::CanvasBuildCtx& c, const LogosL
                                 float alpha, const shell::ShellController& shell_ctrl, const LogosController& ctrl,
                                 const ::alvis::bag::Catalog& catalog, const ::alvis::bag::Holdings& stock,
                                 const std::map<uint32_t, uint32_t>& limits, bool bag_ready, double now_sec,
-                                bool english, int focus_subzone = 0, int sub_cursor = 0) {
+                                bool english, int focus_subzone = 0, int sub_cursor = 0,
+                                const ui::WilayAtlas* item_atlas = nullptr) {
     const float pad = (compact ? 14.f : 18.f) * sc;
     const bool unlocked = ctrl.edits_unlocked();
     const bool content_focus = (shell_ctrl.focus_zone() == shell::FocusZone::Content);
@@ -189,7 +190,15 @@ inline void draw_stacks_subview(const nxrt::gfx::CanvasBuildCtx& c, const LogosL
             else if (sel) theme::draw_cyan_context_box(c, r, sc, alpha);
             else theme::hline(c, r.x + 6.f * sc, r.y + r.h + 1.5f * sc, r.w - 12.f * sc, 1.f * sc, theme::kHairline, alpha);
 
-            c.text(r.x + 12.f * sc, r.y + (r.h - 15.f * sc) * 0.5f, 15.f * sc,
+            const float isz = (compact ? 22.f : 26.f) * sc;
+            float name_x = r.x + 12.f * sc;
+            const int icell = theme::all_item_cell(item.category, item.icon_id);
+            if (theme::draw_all_item_cell(c, item_atlas, icell, {r.x + 8.f * sc, r.y + (r.h - isz) * 0.5f, isz, isz},
+                                          alpha, gold ? theme::kGoldBright : theme::kCyan,
+                                          0x102844C0u, 0x081628D0u, theme::kCyanSoft, 4.f * sc)) {
+                name_x = r.x + 14.f * sc + isz;
+            }
+            c.text(name_x, r.y + (r.h - 15.f * sc) * 0.5f, 15.f * sc,
                    theme::with_alpha(gold ? theme::kGoldBright : theme::kWhite, alpha), item.name.get(english).c_str());
             const std::string qstr = "x" + std::to_string(st.count);
             float qw = 0.f, qh = 0.f;
@@ -208,7 +217,14 @@ inline void draw_stacks_subview(const nxrt::gfx::CanvasBuildCtx& c, const LogosL
 
     if (id && catalog.contains(id)) {
         const auto& item = catalog.at(id);
-        c.text(rx, L.stacks_right.y + pad, 19.f * sc, theme::with_alpha(theme::kWhite, alpha),
+        float hdr_x = rx;
+        const float hisz = 30.f * sc;
+        if (theme::draw_all_item_cell(c, item_atlas, theme::all_item_cell(item.category, item.icon_id),
+                                      {rx, L.stacks_right.y + pad - 2.f * sc, hisz, hisz}, alpha, theme::kCyan,
+                                      0x102844C8u, 0x081628D8u, theme::kCyanSoft, 6.f * sc)) {
+            hdr_x = rx + hisz + 10.f * sc;
+        }
+        c.text(hdr_x, L.stacks_right.y + pad, 19.f * sc, theme::with_alpha(theme::kWhite, alpha),
                item.name.get(english).c_str());
         const std::string meta =
             (english ? "Current: " : "当前持有：") + std::to_string(before) +
@@ -279,7 +295,7 @@ inline void draw_stacks_subview(const nxrt::gfx::CanvasBuildCtx& c, const LogosL
 
 inline void draw_logos_workspace(const nxrt::gfx::CanvasBuildCtx& c, const Rect2D& workspace, float sc, bool compact,
                                  float alpha, const shell::ShellController& shell_ctrl, const LogosViewData& data,
-                                 double now_sec, bool english) {
+                                 double now_sec, bool english, const ui::WilayAtlas* item_atlas = nullptr) {
     static const LogosController kDefCtrl{};
     static const ::alvis::bag::Catalog kDefCatalog{};
     static const ::alvis::bag::Holdings kDefStock{};
@@ -324,7 +340,7 @@ inline void draw_logos_workspace(const nxrt::gfx::CanvasBuildCtx& c, const Rect2
                                     data.catalog ? *data.catalog : kDefCatalog,
                                     data.stock ? *data.stock : kDefStock,
                                     data.limits ? *data.limits : kDefLimits, data.bag_ready, now_sec, english,
-                                    data.focus_subzone, data.sub_cursor);
+                                    data.focus_subzone, data.sub_cursor, item_atlas);
     }
 }
 
