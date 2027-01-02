@@ -302,15 +302,42 @@ struct Plan {
     }
     bool locked() const {
         if (change != Change::Members) return false;
-        return (!from || !to) && before.scenario >= 1001 && before.scenario <= 1031;
+        const bool touches_leader = (!from || !to);
+        return touches_leader && before.scenario >= 1001 && before.scenario <= 1031;
+    }
+    unsigned active_count() const {
+        unsigned n = 0;
+        for (unsigned i = 0; i < 3; ++i) if (before.members[i]) ++n;
+        return n;
+    }
+    unsigned reserve_count() const {
+        unsigned n = 0;
+        for (unsigned i = 3; i < before.members.size(); ++i) if (before.members[i]) ++n;
+        return n;
     }
     Block check() const {
         using B = Block;
         const auto &ids = before.members;
         if (!epoch || !before.editable() || locked()) return B::Invalid;
-        if (change == Change::Members)
-            return from != to && from < ids.size() && to < ids.size() && ids[from] && ids[to] &&
-                   (from < 3 || to < 3) ? B::None : B::Invalid;
+        if (change == Change::Members) {
+            if (from == to || from >= ids.size() || to >= ids.size() || !ids[from]) return B::Invalid;
+            if (ids[to]) {
+                // Ordinary swap between two occupied slots (at least one in active 0..2).
+                return (from < 3 || to < 3) ? B::None : B::Invalid;
+            }
+            // Join active: reserve member (from >= 3) moves into the first free active slot (to == active_count < 3).
+            const unsigned act = active_count();
+            if (from >= 3 && to < 3) {
+                return (act < 3 && to == act) ? B::None : B::Invalid;
+            }
+            // Move to reserve: active member (from < 3) moves to the end of reserve (to == 3 + reserve_count);
+            // forbidden when only 1 active member remains (the lone active Driver must stay active and leader).
+            const unsigned res = reserve_count();
+            if (from < 3 && to >= 3) {
+                return (act > 1 && to == 3 + res && to < ids.size()) ? B::None : B::Invalid;
+            }
+            return B::Invalid;
+        }
         if (direct()) return check_direct();
         if (identity()) return check_identity();
         if (!driver || driver >= before.gear.size() || to >= 3 ||
@@ -359,7 +386,23 @@ struct Plan {
     }
     auto target() const {
         auto ids = before.members;
-        if (change == Change::Members && valid()) std::swap(ids[from], ids[to]);
+        if (change == Change::Members && valid()) {
+            if (ids[to]) {
+                std::swap(ids[from], ids[to]);
+            } else if (from >= 3 && to < 3) {
+                // Join active: place ids[from] into empty active slot `to`, compact reserve [3..9] left.
+                const uint16_t moved = ids[from];
+                for (unsigned i = from; i + 1 < ids.size(); ++i) ids[i] = ids[i + 1];
+                ids[ids.size() - 1] = 0;
+                ids[to] = moved;
+            } else if (from < 3 && to >= 3) {
+                // Move to reserve: append ids[from] at reserve tail `to`, compact active [0..2] left.
+                const uint16_t moved = ids[from];
+                for (unsigned i = from; i + 1 < 3; ++i) ids[i] = ids[i + 1];
+                ids[2] = 0;
+                ids[to] = moved;
+            }
+        }
         return ids;
     }
     Equipped blade_target() const {
@@ -548,8 +591,28 @@ inline bool prepare(uint8_t *req, const Plan &p) {
         write_gear(p.driver, p.blade_target());
         return true;
     }
-    auto *first = req + p.from*stride;
-    std::swap_ranges(first, first+stride, req + p.to*stride);
+    if (p.before.members[p.to]) {
+        auto *first = req + p.from*stride;
+        std::swap_ranges(first, first+stride, req + p.to*stride);
+    } else if (p.from >= 3 && p.to < 3) {
+        // Join active: copy 20-byte reserve entry into empty active slot `to`, shift remaining reserve entries left.
+        uint8_t moved[stride];
+        std::memcpy(moved, req + p.from*stride, stride);
+        for (unsigned i = p.from; i + 1 < p.before.members.size(); ++i) {
+            std::memcpy(req + i*stride, req + (i + 1)*stride, stride);
+        }
+        std::memset(req + (p.before.members.size() - 1)*stride, 0, stride);
+        std::memcpy(req + p.to*stride, moved, stride);
+    } else if (p.from < 3 && p.to >= 3) {
+        // Move to reserve: copy 20-byte active entry into empty reserve tail `to`, shift remaining active entries left.
+        uint8_t moved[stride];
+        std::memcpy(moved, req + p.from*stride, stride);
+        for (unsigned i = p.from; i + 1 < 3; ++i) {
+            std::memcpy(req + i*stride, req + (i + 1)*stride, stride);
+        }
+        std::memset(req + 2*stride, 0, stride);
+        std::memcpy(req + p.to*stride, moved, stride);
+    }
     // Retail menu 0x63d660 sets only the primary pair. Clear the secondary override.
     const uint32_t leaders[] = {3, p.target()[0], 0, 0};
     std::memcpy(req+0x104, leaders, sizeof leaders);

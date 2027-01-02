@@ -12,6 +12,7 @@
 #include "alvis/xc2_alvis_blades_view.h"
 #include "alvis/xc2_alvis_character_logic.h"
 #include "alvis/xc2_alvis_theme.h"
+#include "ui/xc2_pad_labels.h"
 #include "ui/xc2_sdf_widgets.h"
 
 #include <algorithm>
@@ -82,6 +83,8 @@ struct CharacterViewData {
 struct CharacterLayout {
     Rect2D top_bar{};
     Rect2D back_pill{};
+    Rect2D prev_driver_btn{};
+    Rect2D next_driver_btn{};
     std::vector<Rect2D> driver_pills;
     Rect2D left_col{};
     Rect2D center_stage{};
@@ -125,14 +128,20 @@ inline CharacterLayout compute_character_layout(const Rect2D& workspace, float s
     if (ctrl.mode() == CharacterViewMode::BladeDetail) {
         L.back_pill = {L.top_bar.x, L.top_bar.y + 6.f * sc, 210.f * sc, top_h - 12.f * sc};
     } else {
-        const float px = L.top_bar.x + 48.f * sc;
+        const float bw = 38.f * sc;
+        L.prev_driver_btn = {L.top_bar.x, L.top_bar.y + 9.f * sc, bw, 26.f * sc};
+        const float px = L.prev_driver_btn.x + bw + 10.f * sc;
         const float pw = (compact ? 114.f : 132.f) * sc;
         const float ph = top_h - 8.f * sc;
         const int n = (std::min)(driver_count, 6);
         L.driver_pills.reserve(static_cast<size_t>(n));
+        float next_x = px;
         for (int i = 0; i < n; ++i) {
-            L.driver_pills.push_back({px + static_cast<float>(i) * (pw + 8.f * sc), L.top_bar.y + 4.f * sc, pw, ph});
+            const Rect2D pr{px + static_cast<float>(i) * (pw + 8.f * sc), L.top_bar.y + 4.f * sc, pw, ph};
+            L.driver_pills.push_back(pr);
+            next_x = pr.x + pr.w + 8.f * sc;
         }
+        L.next_driver_btn = {next_x, L.top_bar.y + 9.f * sc, bw, 26.f * sc};
     }
 
     const float body_y = L.top_bar.y + L.top_bar.h + (compact ? 8.f : 12.f) * sc;
@@ -651,17 +660,19 @@ inline void draw_character_workspace(const nxrt::gfx::CanvasBuildCtx& c, const R
                                      const CharacterController& ctrl, const CharacterViewData& data,
                                      const codex::LiveProgressSnapshot& snap, const guide::world::Index* db,
                                      double now_sec, bool en, const ui::WilayAtlas* face,
-                                     const ui::WilayAtlas* mnu_face, const ui::WilayAtlas* acc_atlas) {
+                                     const ui::WilayAtlas* mnu_face, const ui::WilayAtlas* acc_atlas,
+                                     ui::PadLabelStyle pad_style = ui::PadLabelStyle::Switch) {
     const auto L = compute_character_layout(workspace, sc, compact, ctrl, static_cast<int>(data.party_drivers.size()));
     const bool content_focus = (shell_ctrl.focus_zone() == shell::FocusZone::Content);
     const float pad = (compact ? 12.f : 16.f) * sc;
+    const auto& pl = ui::pad_labels(pad_style);
 
     // -----------------------------------------------------------------------
-    // 1. Top Context Bar (Driver LB/RB Portrait Quick-Switcher OR Blade Back Pill)
+    // 1. Top Context Bar (Driver L/R Portrait Quick-Switcher OR Blade Back Pill)
     // -----------------------------------------------------------------------
     if (ctrl.mode() == CharacterViewMode::BladeDetail) {
         const std::string drv_nm = blades_ui::detail::resolve_driver_name(data.blade_owner_driver, en);
-        const std::string back_lbl = (en ? "<- Back to " : "<- 返回 ") + drv_nm + "  [B]";
+        const std::string back_lbl = (en ? "<- Back to " : "<- 返回 ") + drv_nm + "  [" + pl.cancel + "]";
         theme::draw_pill(c, L.back_pill, sc, alpha, back_lbl.c_str(), true, false);
 
         const std::string bname = blades_ui::detail::resolve_blade_name(db, snap, data.blade_id, en);
@@ -671,12 +682,14 @@ inline void draw_character_workspace(const nxrt::gfx::CanvasBuildCtx& c, const R
         c.text(L.back_pill.x + L.back_pill.w + 18.f * sc, L.top_bar.y + 12.f * sc, 16.5f * sc,
                theme::with_alpha(blades_ui::detail::elem_col(data.blade_element), alpha), crumb.c_str());
     } else {
-        // LB badge
-        const Rect2D lb_r{L.top_bar.x, L.top_bar.y + 9.f * sc, 38.f * sc, 26.f * sc};
+        // Left shoulder badge (clickable)
+        const Rect2D& lb_r = L.prev_driver_btn;
         theme::fill_rect(c, lb_r, 0x0E243FD8u, 0x081628E0u, alpha, theme::kCyanSoft, 5.f * sc, 1.f * sc);
-        c.text(lb_r.x + 9.f * sc, lb_r.y + 5.f * sc, 13.f * sc, theme::with_alpha(theme::kCyan, alpha), "LB");
+        float lw = 0.f, lh = 0.f;
+        c.measure_text(13.f * sc, pl.l, &lw, &lh);
+        c.text(lb_r.x + (lb_r.w - lw) * 0.5f, lb_r.y + (lb_r.h - lh) * 0.5f, 13.f * sc,
+               theme::with_alpha(theme::kCyan, alpha), pl.l);
 
-        float next_x = lb_r.x + lb_r.w + 10.f * sc;
         for (size_t i = 0; i < L.driver_pills.size() && i < data.party_drivers.size(); ++i) {
             const uint16_t did = data.party_drivers[i];
             const auto& pr = L.driver_pills[i];
@@ -689,12 +702,14 @@ inline void draw_character_workspace(const nxrt::gfx::CanvasBuildCtx& c, const R
             const std::string dnm = blades_ui::detail::resolve_driver_name(did, en);
             c.text(pr.x + psz + 12.f * sc, pr.y + (pr.h - 15.f * sc) * 0.5f, 15.f * sc,
                    theme::with_alpha(active ? theme::kGoldBright : theme::kMuted, alpha), dnm.c_str());
-            next_x = pr.x + pr.w + 8.f * sc;
         }
 
-        const Rect2D rb_r{next_x, L.top_bar.y + 9.f * sc, 38.f * sc, 26.f * sc};
+        const Rect2D& rb_r = L.next_driver_btn;
         theme::fill_rect(c, rb_r, 0x0E243FD8u, 0x081628E0u, alpha, theme::kCyanSoft, 5.f * sc, 1.f * sc);
-        c.text(rb_r.x + 9.f * sc, rb_r.y + 5.f * sc, 13.f * sc, theme::with_alpha(theme::kCyan, alpha), "RB");
+        float rbw = 0.f, rbh = 0.f;
+        c.measure_text(13.f * sc, pl.r, &rbw, &rbh);
+        c.text(rb_r.x + (rb_r.w - rbw) * 0.5f, rb_r.y + (rb_r.h - rbh) * 0.5f, 13.f * sc,
+               theme::with_alpha(theme::kCyan, alpha), pl.r);
 
         char rinfo[128];
         const std::string& cls = en ? data.driver_class_en : data.driver_class_zh;
@@ -843,16 +858,25 @@ inline void draw_character_workspace(const nxrt::gfx::CanvasBuildCtx& c, const R
                    theme::with_alpha(gold ? theme::kGoldBright : bid ? theme::kWhite : theme::kMuted, alpha),
                    fit_nm.c_str());
 
-            char slot_sub[48];
-            std::snprintf(slot_sub, sizeof(slot_sub), "0%d%s", i + 1,
-                          lead ? (en ? " · Lead" : " · 首发") : (bid ? (en ? " · [A] Detail" : " · [A] 详情") : ""));
+            char slot_sub[64];
+            if (lead) {
+                std::snprintf(slot_sub, sizeof(slot_sub), "0%d%s", i + 1, en ? " · Lead" : " · 首发");
+            } else if (bid) {
+                std::snprintf(slot_sub, sizeof(slot_sub), "0%d · [%s] %s", i + 1, pl.confirm, en ? "Detail" : "详情");
+            } else {
+                std::snprintf(slot_sub, sizeof(slot_sub), "0%d", i + 1);
+            }
             c.text(tx, bc.y + 32.f * sc, 12.f * sc, theme::with_alpha(lead ? theme::kCyan : theme::kDim, alpha), slot_sub);
 
             // Explicit separate [X] Swap Blade pill inside card bottom
             theme::fill_rect(c, sb, gold ? 0x164166D8u : 0x0A1C32C0u, 0x071324CCu, alpha,
                              gold ? theme::kCyan : 0x3D638066u, 5.f * sc, 1.0f * sc);
-            const char* sw_lbl = bid ? (en ? "[X] Swap Blade" : "[X] 更换异刃")
-                                     : (en ? "[A/X] Engage" : "[A/X] 装备异刃");
+            char sw_lbl[64];
+            if (bid) {
+                std::snprintf(sw_lbl, sizeof(sw_lbl), "[%s] %s", pl.x, en ? "Swap Blade" : "更换异刃");
+            } else {
+                std::snprintf(sw_lbl, sizeof(sw_lbl), "[%s/%s] %s", pl.confirm, pl.x, en ? "Engage" : "装备异刃");
+            }
             float sw = 0.f, sh = 0.f;
             c.measure_text(12.f * sc, sw_lbl, &sw, &sh);
             c.text(sb.x + (sb.w - sw) * 0.5f, sb.y + (sb.h - sh) * 0.5f, 12.f * sc,

@@ -1,5 +1,7 @@
 # Modifications to fefw-recomp
 
+2027-01-02 — Regenerated `runtime/docs/CONFIG.md` via `tools/ci/config_table.py --emit` after adding `[xc2] hub_pad` (`NXRT_XC2_HUB_PAD`, default `l+minus`) for the F2 Quick Hub gamepad toggle chord.
+
 2027-01-02 — Add an explicit post-stop play::release_overlay() for offscreen rendering tools so their overlay is detached and destroyed before the caller-owned Vulkan renderer and device.
 
 2026-12-29 — Fix #278 GPU use-after-free (`VK_ERROR_DEVICE_LOST` WRITE_INVALID in main G-buffer pass when a secondary view renders at another resolution, e.g. 2292x960 + 344x256/688x512): replace the single global `g_pbr_sem_img` + synchronous `device().destroy_image()` in `runtime/src/gfx/nvn/nvn_replay_pbr_hdr.cpp` (`replay_pbr_sem_id_begin_pass`) with a bounded 4-entry per-resolution `SemIdTarget` cache whose evictions retire via `defer_destroy()`, and gate `replay_pbr_sem_id_begin_pass` on `extras::pbr_lighting_wanted()` so disabling PBR stops binding slot-7 `sem_id`.

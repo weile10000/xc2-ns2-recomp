@@ -20,10 +20,12 @@
 #include "ui/xc2_codex_shared.h"
 #include "ui/xc2_fitting_room.h"
 #include "ui/xc2_hub_language.h"
+#include "ui/xc2_pad_labels.h"
 #include "ui/xc2_quick_hub.h"
 #include "ui/xc2_sdf_widgets.h"
 #include "ui/xc2_studio_viewport.h"
 #include "xc2_game_actions.h"
+#include "xc2_prompts.h"
 
 #include <algorithm>
 #include <cstdio>
@@ -97,6 +99,29 @@ struct ShellModuleState {
     bool char_vp_panning = false;
     float char_vp_x = 0.f;
     float char_vp_y = 0.f;
+
+    // P5-6 2D intra-content gamepad focus subzones (0 = primary list/digits)
+    int form_subzone = 0;    // 0=roster, 1=filter pills(0..2), 2=right engaged blades(0..2)
+    int form_sub_cursor = 0;
+    int blades_subzone = 0;  // 0=list, 1=filters(0..2), 2=equipped slots(0..2), 3=driver pill, 4=right actions
+    int blades_sub_cursor = 0;
+    int field_subzone = 0;   // 0=skill list, 1=mode pills(0..2)
+    int field_sub_cursor = 0;
+    int presets_subzone = 0; // 0=list, 1=toolbar(0..3), 2=right controls
+    int presets_sub_cursor = 0;
+    int inv_subzone = 0;     // 0=list, 1=toolbar(0..5), 2=right actions(0..3)
+    int inv_sub_cursor = 0;
+    int logos_subzone = 0;   // 0=digits/list, 1=boundary toggle, 2=right stack controls(0..6)
+    int logos_sub_cursor = 0;
+
+    void reset_subzones() {
+        form_subzone = form_sub_cursor = 0;
+        blades_subzone = blades_sub_cursor = 0;
+        field_subzone = field_sub_cursor = 0;
+        presets_subzone = presets_sub_cursor = 0;
+        inv_subzone = inv_sub_cursor = 0;
+        logos_subzone = logos_sub_cursor = 0;
+    }
 
     uint64_t last_progress_rev = UINT64_MAX;
     uint64_t last_impact_sig = 0;
@@ -953,6 +978,8 @@ void draw_shell_frame(const Canvas& c, const Rect& safe_rect, float alpha,
     const bool fitting_pure_view = bundle && bundle->fitting_pure_view;
     const uint64_t blade_studio_tex = bundle ? bundle->blade_studio_tex : 0u;
     const double now_sec = bundle ? bundle->now_sec : 0.0;
+    const ui::PadLabelStyle pad_style = bundle ? bundle->pad_style : ui::PadLabelStyle::Switch;
+    const auto& pl = ui::pad_labels(pad_style);
 
     // Pure-View full-16:9 3D appreciation inside embedded Fitting Room: temporarily yields the left rail & chrome!
     if (ctrl.active_section() == shell::Section::FittingRoom && fitting_pure_view) {
@@ -1100,20 +1127,24 @@ void draw_shell_frame(const Canvas& c, const Rect& safe_rect, float alpha,
 
         if (subtab == blades_ui::PartySubTab::Formation) {
             party_ui::draw_party_page(c, L_body, G_party, sc, alpha, ctrl, party_vm, swap, gate, impact, now_sec,
-                                      english, face, mnu_face);
+                                      english, face, mnu_face, bundle ? bundle->form_subzone : 0,
+                                      bundle ? bundle->form_sub_cursor : 0);
         } else if (subtab == blades_ui::PartySubTab::Blades) {
             blades_ui::draw_blades_subview(c, party_body, sc, L.compact, alpha, ctrl, blade_edit, blade_gate,
                                            live_snap, db, blade_rows, blade_acts, now_sec, english, face, mnu_face,
-                                           blade_studio_tex);
+                                           blade_studio_tex, bundle ? bundle->blades_subzone : 0,
+                                           bundle ? bundle->blades_sub_cursor : 0);
         } else if (subtab == blades_ui::PartySubTab::Synergy) {
             blades_ui::draw_synergy_subview(c, party_body, sc, L.compact, alpha, live_snap, db, english);
         } else {
             blades_ui::draw_field_skills_subview(c, party_body, sc, L.compact, alpha, ctrl, field_state, field_rep,
-                                                 field_ids, field_links, live_snap, db, english);
+                                                 field_ids, field_links, live_snap, db, english,
+                                                 bundle ? bundle->field_subzone : 0,
+                                                 bundle ? bundle->field_sub_cursor : 0);
         }
     } else if (ctrl.active_section() == shell::Section::Character) {
         character_ui::draw_character_workspace(c, L.workspace, sc, L.compact, alpha, ctrl, char_ctrl, char_data,
-                                               live_snap, db, now_sec, english, face, mnu_face, acc_atlas);
+                                               live_snap, db, now_sec, english, face, mnu_face, acc_atlas, pad_style);
     } else if (ctrl.active_section() == shell::Section::FittingRoom) {
         const Rect ws_gfx = to_gfx(L.workspace);
         if (bundle && bundle->draw_fitting_override) {
@@ -1145,66 +1176,72 @@ void draw_shell_frame(const Canvas& c, const Rect& safe_rect, float alpha,
     c.measure_text(14.f * sc, left_status, &lsw, &lsh);
     c.text(L.workspace.x, fy - lsh * 0.5f, 14.f * sc, theme::with_alpha(theme::kCyan, alpha), left_status);
 
-    float rx = L.workspace.x + L.workspace.w - (L.compact ? 500.f : 610.f) * sc;
+    float rx = L.workspace.x + L.workspace.w - (L.compact ? 520.f : 650.f) * sc;
     if (modal_review) {
-        rx = theme::draw_footer_hint(c, rx, fy, sc, alpha, "A", english ? "Confirm Apply" : "确认应用", theme::kGold);
-        theme::draw_footer_hint(c, rx, fy, sc, alpha, "B", english ? "Cancel" : "取消", theme::kMuted);
+        rx = theme::draw_footer_hint(c, rx, fy, sc, alpha, pl.confirm, english ? "Confirm Apply" : "确认应用", theme::kGold);
+        theme::draw_footer_hint(c, rx, fy, sc, alpha, pl.cancel, english ? "Cancel" : "取消", theme::kMuted);
     } else if (ctrl.focus_zone() == shell::FocusZone::LeftRail) {
-        rx = theme::draw_footer_hint(c, rx, fy, sc, alpha, "A", english ? "Enter / F2" : "进入 / 返回F2", theme::kGold);
-        rx = theme::draw_footer_hint(c, rx, fy, sc, alpha, "->", english ? "Content" : "进入内容", theme::kCyan);
-        theme::draw_footer_hint(c, rx, fy, sc, alpha, "B", english ? "Back to F2" : "返回 F2", theme::kMuted);
+        rx = theme::draw_footer_hint(c, rx, fy, sc, alpha, pl.confirm, english ? "Lock In" : "锁定进入", theme::kGold);
+        theme::draw_footer_hint(c, rx, fy, sc, alpha, pl.cancel, english ? "F2 Top Bar" : "返回 F2 顶栏", theme::kMuted);
     } else if (ctrl.active_section() == shell::Section::Party && subtab == blades_ui::PartySubTab::Blades) {
-        rx = theme::draw_footer_hint(c, rx, fy, sc, alpha, "A", english ? "Action" : "执行操作", theme::kGold);
-        rx = theme::draw_footer_hint(c, rx, fy, sc, alpha, "Y", english ? "Driver" : "切换御刃者", theme::kCyan);
-        rx = theme::draw_footer_hint(c, rx, fy, sc, alpha, "X", english ? "Filter/Act" : "切筛选/动作", theme::kCyan);
-        theme::draw_footer_hint(c, rx, fy, sc, alpha, "B", english ? "Back" : "返回", theme::kMuted);
+        rx = theme::draw_footer_hint(c, rx, fy, sc, alpha, pl.lr, english ? "Sub-Tab" : "切子页", theme::kCyan);
+        rx = theme::draw_footer_hint(c, rx, fy, sc, alpha, pl.confirm, english ? "Action" : "执行操作", theme::kGold);
+        rx = theme::draw_footer_hint(c, rx, fy, sc, alpha, pl.y, english ? "Driver" : "切御刃者", theme::kCyan);
+        rx = theme::draw_footer_hint(c, rx, fy, sc, alpha, pl.x, english ? "Filter/Act" : "筛选/动作", theme::kCyan);
+        theme::draw_footer_hint(c, rx, fy, sc, alpha, pl.cancel, english ? "Nav Rail" : "返回左栏", theme::kMuted);
     } else if (ctrl.active_section() == shell::Section::Party && subtab == blades_ui::PartySubTab::FieldSkills) {
-        rx = theme::draw_footer_hint(c, rx, fy, sc, alpha, "A", english ? "Open Codex" : "打开图鉴", theme::kGold);
-        rx = theme::draw_footer_hint(c, rx, fy, sc, alpha, "X", english ? "Codex/Mode" : "切百科/筛选", theme::kCyan);
-        theme::draw_footer_hint(c, rx, fy, sc, alpha, "B", english ? "Back" : "返回", theme::kMuted);
+        rx = theme::draw_footer_hint(c, rx, fy, sc, alpha, pl.lr, english ? "Sub-Tab" : "切子页", theme::kCyan);
+        rx = theme::draw_footer_hint(c, rx, fy, sc, alpha, pl.confirm, english ? "Open Codex" : "打开图鉴", theme::kGold);
+        rx = theme::draw_footer_hint(c, rx, fy, sc, alpha, pl.x, english ? "Codex/Mode" : "切百科/筛选", theme::kCyan);
+        theme::draw_footer_hint(c, rx, fy, sc, alpha, pl.cancel, english ? "Nav Rail" : "返回左栏", theme::kMuted);
     } else if (ctrl.active_section() == shell::Section::Character) {
         if (char_ctrl.phase() == character_ui::CharacterEditPhase::PickCandidate) {
-            rx = theme::draw_footer_hint(c, rx, fy, sc, alpha, "A", english ? "Preview Apply" : "准备应用", theme::kGold);
-            rx = theme::draw_footer_hint(c, rx, fy, sc, alpha, "X", english ? "Spare" : "仅闲置", theme::kCyan);
-            rx = theme::draw_footer_hint(c, rx, fy, sc, alpha, "Y", english ? "Sort" : "切换排序", theme::kCyan);
-            theme::draw_footer_hint(c, rx, fy, sc, alpha, "B", english ? "Back" : "返回槽位", theme::kMuted);
+            rx = theme::draw_footer_hint(c, rx, fy, sc, alpha, pl.confirm, english ? "Preview Apply" : "准备应用", theme::kGold);
+            rx = theme::draw_footer_hint(c, rx, fy, sc, alpha, pl.x, english ? "Spare" : "仅闲置", theme::kCyan);
+            rx = theme::draw_footer_hint(c, rx, fy, sc, alpha, pl.y, english ? "Sort" : "切换排序", theme::kCyan);
+            theme::draw_footer_hint(c, rx, fy, sc, alpha, pl.cancel, english ? "Back" : "返回槽位", theme::kMuted);
         } else if (char_ctrl.mode() == character_ui::CharacterViewMode::BladeDetail) {
-            rx = theme::draw_footer_hint(c, rx, fy, sc, alpha, "A", english ? "Edit / Open" : "展开/进入", theme::kGold);
-            rx = theme::draw_footer_hint(c, rx, fy, sc, alpha, "Drag/R", english ? "3D Orbit/Reset" : "拖拽旋转/复位", theme::kCyan);
-            theme::draw_footer_hint(c, rx, fy, sc, alpha, "B", english ? "Back to Driver" : "返回御刃者", theme::kMuted);
+            rx = theme::draw_footer_hint(c, rx, fy, sc, alpha, pl.confirm, english ? "Edit / Open" : "展开/进入", theme::kGold);
+            rx = theme::draw_footer_hint(c, rx, fy, sc, alpha, pl.zlzr, english ? "Zoom 3D" : "3D缩放", theme::kCyan);
+            theme::draw_footer_hint(c, rx, fy, sc, alpha, pl.cancel, english ? "Back to Driver" : "返回御刃者", theme::kMuted);
         } else {
-            rx = theme::draw_footer_hint(c, rx, fy, sc, alpha, "A", english ? "Slot / Detail" : "配置/异刃详情", theme::kGold);
-            rx = theme::draw_footer_hint(c, rx, fy, sc, alpha, "X", english ? "Swap Blade" : "更换异刃", theme::kCyan);
-            rx = theme::draw_footer_hint(c, rx, fy, sc, alpha, "Drag/R", english ? "3D Orbit" : "3D旋转/复位", theme::kCyan);
-            theme::draw_footer_hint(c, rx, fy, sc, alpha, "B", english ? "Nav Rail" : "导航栏", theme::kMuted);
+            rx = theme::draw_footer_hint(c, rx, fy, sc, alpha, pl.lr, english ? "Driver" : "切角色", theme::kCyan);
+            rx = theme::draw_footer_hint(c, rx, fy, sc, alpha, pl.confirm, english ? "Slot / Detail" : "配置/详情", theme::kGold);
+            rx = theme::draw_footer_hint(c, rx, fy, sc, alpha, pl.x, english ? "Swap Blade" : "换异刃", theme::kCyan);
+            rx = theme::draw_footer_hint(c, rx, fy, sc, alpha, pl.zlzr, english ? "Zoom" : "缩放", theme::kCyan);
+            theme::draw_footer_hint(c, rx, fy, sc, alpha, pl.cancel, english ? "Nav Rail" : "左栏", theme::kMuted);
         }
     } else if (ctrl.active_section() == shell::Section::Party && subtab == blades_ui::PartySubTab::Formation) {
-        rx = theme::draw_footer_hint(c, rx, fy, sc, alpha, "A", english ? "Swap" : "换位", theme::kGold);
-        rx = theme::draw_footer_hint(c, rx, fy, sc, alpha, "Y", english ? "Leader" : "设为队长", theme::kCyan);
-        rx = theme::draw_footer_hint(c, rx, fy, sc, alpha, "X", english ? "Filter" : "筛选", theme::kCyan);
-        theme::draw_footer_hint(c, rx, fy, sc, alpha, "B", english ? "Nav Rail" : "导航栏", theme::kMuted);
+        rx = theme::draw_footer_hint(c, rx, fy, sc, alpha, pl.lr, english ? "Sub-Tab" : "切子页", theme::kCyan);
+        rx = theme::draw_footer_hint(c, rx, fy, sc, alpha, pl.confirm, english ? "Swap" : "换位", theme::kGold);
+        rx = theme::draw_footer_hint(c, rx, fy, sc, alpha, pl.y, english ? "Leader" : "设为队长", theme::kCyan);
+        rx = theme::draw_footer_hint(c, rx, fy, sc, alpha, pl.x, english ? "Filter" : "筛选", theme::kCyan);
+        theme::draw_footer_hint(c, rx, fy, sc, alpha, pl.cancel, english ? "Nav Rail" : "左栏", theme::kMuted);
+    } else if (ctrl.active_section() == shell::Section::Party && subtab == blades_ui::PartySubTab::Synergy) {
+        rx = theme::draw_footer_hint(c, rx, fy, sc, alpha, pl.lr, english ? "Sub-Tab" : "切子页", theme::kCyan);
+        theme::draw_footer_hint(c, rx, fy, sc, alpha, pl.cancel, english ? "Nav Rail" : "返回左栏", theme::kMuted);
     } else if (ctrl.active_section() == shell::Section::Presets) {
-        rx = theme::draw_footer_hint(c, rx, fy, sc, alpha, "A", english ? "Review / Apply" : "预检/应用", theme::kGold);
-        rx = theme::draw_footer_hint(c, rx, fy, sc, alpha, "Y", english ? "Undo / Save" : "撤销/保存", theme::kCyan);
-        theme::draw_footer_hint(c, rx, fy, sc, alpha, "B", english ? "Back / Rail" : "返回/导航", theme::kMuted);
+        rx = theme::draw_footer_hint(c, rx, fy, sc, alpha, pl.lr, english ? "Sub-Tab" : "切子页", theme::kCyan);
+        rx = theme::draw_footer_hint(c, rx, fy, sc, alpha, pl.confirm, english ? "Review / Apply" : "预检/应用", theme::kGold);
+        rx = theme::draw_footer_hint(c, rx, fy, sc, alpha, pl.y, english ? "Undo / Save" : "撤销/保存", theme::kCyan);
+        theme::draw_footer_hint(c, rx, fy, sc, alpha, pl.cancel, english ? "Nav Rail" : "返回左栏", theme::kMuted);
     } else if (ctrl.active_section() == shell::Section::Inventory) {
-        rx = theme::draw_footer_hint(c, rx, fy, sc, alpha, "A", english ? "Mark Sell" : "标记清仓", theme::kGold);
-        rx = theme::draw_footer_hint(c, rx, fy, sc, alpha, "X", english ? "Favorite" : "收藏", theme::kCyan);
-        rx = theme::draw_footer_hint(c, rx, fy, sc, alpha, "H", english ? "Search" : "拼音搜索", theme::kCyan);
-        theme::draw_footer_hint(c, rx, fy, sc, alpha, "B", english ? "Nav Rail" : "导航栏", theme::kMuted);
+        rx = theme::draw_footer_hint(c, rx, fy, sc, alpha, pl.lr, english ? "Category" : "切分类", theme::kCyan);
+        rx = theme::draw_footer_hint(c, rx, fy, sc, alpha, pl.confirm, english ? "Mark Sell" : "标记清仓", theme::kGold);
+        rx = theme::draw_footer_hint(c, rx, fy, sc, alpha, pl.x, english ? "Favorite" : "收藏", theme::kCyan);
+        theme::draw_footer_hint(c, rx, fy, sc, alpha, pl.cancel, english ? "Nav Rail" : "左栏", theme::kMuted);
     } else if (ctrl.active_section() == shell::Section::Logos) {
-        rx = theme::draw_footer_hint(c, rx, fy, sc, alpha, "Y", english ? "Lock/Unlock" : "开关边界", theme::kCoral);
-        rx = theme::draw_footer_hint(c, rx, fy, sc, alpha, "A", english ? "Preview/Confirm" : "预览/确认", theme::kGold);
-        rx = theme::draw_footer_hint(c, rx, fy, sc, alpha, "X", english ? "Undo" : "单步撤销", theme::kCyan);
-        theme::draw_footer_hint(c, rx, fy, sc, alpha, "B", english ? "Nav Rail" : "导航栏", theme::kMuted);
+        rx = theme::draw_footer_hint(c, rx, fy, sc, alpha, pl.lr, english ? "Sub-Tab" : "切子页", theme::kCyan);
+        rx = theme::draw_footer_hint(c, rx, fy, sc, alpha, pl.y, english ? "Lock/Unlock" : "开关边界", theme::kCoral);
+        rx = theme::draw_footer_hint(c, rx, fy, sc, alpha, pl.confirm, english ? "Preview/Confirm" : "预览/确认", theme::kGold);
+        theme::draw_footer_hint(c, rx, fy, sc, alpha, pl.cancel, english ? "Nav Rail" : "左栏", theme::kMuted);
     } else if (ctrl.active_section() == shell::Section::FittingRoom) {
-        rx = theme::draw_footer_hint(c, rx, fy, sc, alpha, "Drag", english ? "Orbit 3D" : "旋转/缩放", theme::kCyan);
-        rx = theme::draw_footer_hint(c, rx, fy, sc, alpha, "H", english ? "Full Pure" : "全屏纯享", theme::kGold);
-        rx = theme::draw_footer_hint(c, rx, fy, sc, alpha, "V/P", english ? "Voice/PNG" : "语音/截图", theme::kCyan);
-        theme::draw_footer_hint(c, rx, fy, sc, alpha, "B", english ? "Nav Rail" : "导航栏", theme::kMuted);
+        rx = theme::draw_footer_hint(c, rx, fy, sc, alpha, pl.lr, english ? "Filter" : "切筛选", theme::kCyan);
+        rx = theme::draw_footer_hint(c, rx, fy, sc, alpha, pl.zlzr, english ? "Zoom 3D" : "缩放3D", theme::kCyan);
+        rx = theme::draw_footer_hint(c, rx, fy, sc, alpha, pl.l3, english ? "Full Pure" : "全屏纯享", theme::kGold);
+        theme::draw_footer_hint(c, rx, fy, sc, alpha, pl.cancel, english ? "Nav Rail" : "左栏", theme::kMuted);
     } else {
-        rx = theme::draw_footer_hint(c, rx, fy, sc, alpha, "<-", english ? "Nav Rail" : "切回导航", theme::kCyan);
-        theme::draw_footer_hint(c, rx, fy, sc, alpha, "B", english ? "Back" : "返回", theme::kMuted);
+        theme::draw_footer_hint(c, rx, fy, sc, alpha, pl.cancel, english ? "Nav Rail" : "返回左栏", theme::kMuted);
     }
 }
 
@@ -1306,6 +1343,33 @@ void register_shell_module() {
         xc2::inventory::shell_bag_open(false);
         sync_logos_boundary(false, false);
         if (!keep_bridge) sync_status_bridge(false, false);
+    };
+    d.on_lock = [](bool by_mouse) {
+        auto& st = mod();
+        std::lock_guard<std::mutex> lock(st.mu);
+        if (!by_mouse) {
+            // Scheme 2: entering Alvis from the F2 top bar via gamepad/keyboard lands on the Left Navigation Rail.
+            st.ctrl.set_focus_zone(shell::FocusZone::LeftRail);
+        }
+    };
+    d.on_unlock = [] {
+        bool close_typing = false;
+        {
+            auto& st = mod();
+            std::lock_guard<std::mutex> lock(st.mu);
+            st.ctrl.on_close();
+            st.swap.on_leave_page();
+            st.blade_edit.on_leave_page();
+            st.char_ctrl.on_leave_section();
+            st.party_presets_ctrl.on_leave_section();
+            st.loadout_ctrl.cancel();
+            st.inv_ctrl.on_leave_section();
+            st.logos_ctrl.set_edits_unlocked(false);
+            st.logos_ctrl.on_leave_section();
+            close_typing = true;
+        }
+        if (close_typing) xc2::inventory::shell_bag_set_typing(false);
+        sync_logos_boundary(true, false);
     };
     d.on_tick = [](float dt, bool hub_open) {
         bool stop_bridge = false;
@@ -1429,6 +1493,8 @@ void register_shell_module() {
             in.action_x = e.action_x;
             in.action_y = e.action_y;
             in.action_l = e.action_l;
+            in.tab_prev = e.tab_prev;
+            in.tab_next = e.tab_next;
             in.mouse_in_safe = e.mouse_in_safe;
             in.mouse_x = e.mouse_x;
             in.mouse_y = e.mouse_y;
@@ -1437,6 +1503,12 @@ void register_shell_module() {
             in.now_sec = e.now_sec > 0.f ? static_cast<double>(e.now_sec) : st.last_now_sec;
             st.last_now_sec = in.now_sec;
 
+            // Mouse freedom: clicking or scrolling anywhere inside L.workspace immediately targets the active section
+            // regardless of whether gamepad focus was previously on LeftRail!
+            const bool mouse_in_ws =
+                (in.mouse_click || std::fabs(in.mouse_wheel_y) > 0.001f) && in.mouse_in_safe &&
+                ui::logic::point_in_rect(in.mouse_x, in.mouse_y, L.workspace);
+
             const bool in_party = (st.ctrl.active_section() == shell::Section::Party);
             const bool modal_form = in_party && st.party_subtab == blades_ui::PartySubTab::Formation &&
                                     (st.swap.phase() == party_ui::SwapPhase::Review ||
@@ -1444,47 +1516,210 @@ void register_shell_module() {
             const bool modal_blade = in_party && st.party_subtab == blades_ui::PartySubTab::Blades &&
                                      st.blade_edit.is_modal();
 
-            // Sub-tab pill clicks inside Party (disabled during modal Review/Pending).
-            if (in_party && !modal_form && !modal_blade && in.mouse_click && in.mouse_in_safe) {
-                for (int i = 0; i < blades_ui::kPartySubTabCount; ++i) {
-                    if (ui::logic::point_in_rect(in.mouse_x, in.mouse_y,
-                                                 blades_ui::compute_subtab_pill(L.workspace, i, sc, L.compact))) {
-                        const auto next_st = static_cast<blades_ui::PartySubTab>(i);
-                        if (next_st != st.party_subtab) {
-                            st.swap.on_leave_page();
-                            st.blade_edit.on_leave_page();
-                            st.party_subtab = next_st;
-                            rebuild_blades_and_field_locked(st, guide::shared_codex_store());
+            // Sub-tab switching inside Party: mouse click OR L/R (when locked in Content & not in modal).
+            if (in_party && !modal_form && !modal_blade) {
+                if (in.mouse_click && in.mouse_in_safe) {
+                    for (int i = 0; i < blades_ui::kPartySubTabCount; ++i) {
+                        if (ui::logic::point_in_rect(in.mouse_x, in.mouse_y,
+                                                     blades_ui::compute_subtab_pill(L.workspace, i, sc, L.compact))) {
+                            const auto next_st = static_cast<blades_ui::PartySubTab>(i);
+                            if (next_st != st.party_subtab) {
+                                st.swap.on_leave_page();
+                                st.blade_edit.on_leave_page();
+                                st.party_subtab = next_st;
+                                st.reset_subzones();
+                                rebuild_blades_and_field_locked(st, guide::shared_codex_store());
+                            }
+                            st.ctrl.set_focus_zone(shell::FocusZone::Content);
+                            cmd.kind = shell::CommandKind::Consumed;
+                            break;
                         }
-                        st.ctrl.set_focus_zone(shell::FocusZone::Content);
-                        cmd.kind = shell::CommandKind::Consumed;
-                        break;
                     }
+                } else if (st.ctrl.focus_zone() == shell::FocusZone::Content && (e.tab_prev || e.tab_next)) {
+                    const int cur_i = static_cast<int>(st.party_subtab);
+                    const int next_i = (cur_i + (e.tab_next ? 1 : (blades_ui::kPartySubTabCount - 1))) %
+                                       blades_ui::kPartySubTabCount;
+                    st.swap.on_leave_page();
+                    st.blade_edit.on_leave_page();
+                    st.party_subtab = static_cast<blades_ui::PartySubTab>(next_i);
+                    st.reset_subzones();
+                    rebuild_blades_and_field_locked(st, guide::shared_codex_store());
+                    cmd.kind = shell::CommandKind::Consumed;
                 }
             }
 
-            const bool party_content = in_party && st.ctrl.focus_zone() == shell::FocusZone::Content;
+            const bool party_content = in_party && (st.ctrl.focus_zone() == shell::FocusZone::Content || mouse_in_ws);
+
+            auto focus_blade_in_blades_tab = [&](uint16_t drv_id, uint16_t bid, int target_subzone) {
+                st.swap.on_leave_page();
+                st.party_subtab = blades_ui::PartySubTab::Blades;
+                if (drv_id) st.blade_edit.set_driver(drv_id);
+                rebuild_blades_and_field_locked(st, guide::shared_codex_store());
+                if (bid) {
+                    const auto B_tmp = blades_ui::compute_blades_layout(party_body, sc, L.compact);
+                    auto find_row = [&]() -> int {
+                        for (size_t i = 0; i < st.blade_rows.size(); ++i) {
+                            if (st.blade_rows[i].id == bid) return static_cast<int>(i);
+                        }
+                        return -1;
+                    };
+                    int idx = find_row();
+                    if (idx < 0 && (st.blade_edit.filter().scope != 0 || st.blade_edit.filter().role != 0 ||
+                                    st.blade_edit.filter().element != 0)) {
+                        while (st.blade_edit.filter().scope != 0) st.blade_edit.cycle_scope();
+                        while (st.blade_edit.filter().role != 0) st.blade_edit.cycle_role();
+                        while (st.blade_edit.filter().element != 0) st.blade_edit.cycle_element();
+                        rebuild_blades_and_field_locked(st, guide::shared_codex_store());
+                        idx = find_row();
+                    }
+                    if (idx >= 0) {
+                        st.blade_edit.set_selection(idx, static_cast<int>(st.blade_rows.size()),
+                                                    B_tmp.list.visible_rows, bid, false, in.now_sec);
+                        rebuild_blades_and_field_locked(st, guide::shared_codex_store());
+                    }
+                }
+                st.blades_subzone = (target_subzone == 4 && st.blade_actions.empty()) ? 0 : target_subzone;
+                st.blades_sub_cursor = 0;
+                st.ctrl.set_focus_zone(shell::FocusZone::Content);
+            };
 
             // Route Party sub-views.
             if (cmd.kind == shell::CommandKind::None && in_party &&
                 st.party_subtab == blades_ui::PartySubTab::Formation && (modal_form || party_content)) {
+                auto& pm = st.ctrl.page_memory(shell::Section::Party);
                 const auto filter = static_cast<shell::PartyFilter>(
-                    std::clamp(st.ctrl.page_memory(shell::Section::Party).filter, 0, shell::kPartyFilterCount - 1));
+                    std::clamp(pm.filter, 0, shell::kPartyFilterCount - 1));
                 const auto vis = st.party_vm.filtered_indices(filter);
                 int focused_slot = -1;
+                const shell::PartyMemberRow* focused_row = nullptr;
                 if (!vis.empty()) {
-                    const int sel = std::clamp(st.ctrl.page_memory(shell::Section::Party).selected, 0,
-                                               static_cast<int>(vis.size()) - 1);
-                    focused_slot = st.party_vm.rows[static_cast<size_t>(vis[static_cast<size_t>(sel)])].roster_slot;
+                    const int sel = std::clamp(pm.selected, 0, static_cast<int>(vis.size()) - 1);
+                    focused_row = &st.party_vm.rows[static_cast<size_t>(vis[static_cast<size_t>(sel)])];
+                    focused_slot = focused_row->roster_slot;
                 }
                 const auto btns = party_ui::compute_review_buttons(G_party.right_card, sc, L.compact);
-                const auto sw_cmd = st.swap.handle_party_action(in, st.live_gate, focused_slot, btns);
-                if (sw_cmd.kind == party_ui::SwapCommandKind::SubmitPlan) {
-                    submit_plan = sw_cmd.plan;
-                    submit_is_blade = false;
-                    cmd.kind = shell::CommandKind::Consumed;
-                } else if (sw_cmd.kind == party_ui::SwapCommandKind::Consumed || modal_form) {
-                    cmd.kind = shell::CommandKind::Consumed;
+                const bool picking = (st.swap.phase() == party_ui::SwapPhase::SelectTarget);
+                if (modal_form || picking) st.form_subzone = 0;
+
+                shell::ShellInput form_in = in;
+                // Direct mouse clicks on Formation rows, filter pills & right engaged blade slots.
+                if (!modal_form && in.mouse_click && in.mouse_in_safe) {
+                    bool fhandled = false;
+                    if (!picking && focused_row) {
+                        const auto brooms = party_ui::compute_engaged_blade_slots(L_body, G_party, sc);
+                        for (int b = 0; b < 3; ++b) {
+                            if (ui::logic::point_in_rect(in.mouse_x, in.mouse_y, brooms[static_cast<size_t>(b)])) {
+                                const uint16_t bid = focused_row->blades[static_cast<size_t>(b)];
+                                focus_blade_in_blades_tab(focused_row->driver_id, bid, 0);
+                                fhandled = true;
+                                break;
+                            }
+                        }
+                    }
+                    if (!fhandled) {
+                        const int hit = G_party.list.hit_row(in.mouse_x, in.mouse_y, pm.scroll_top,
+                                                             static_cast<int>(vis.size()));
+                        if (hit >= 0) {
+                            const bool already_sel = (hit == pm.selected);
+                            pm.selected = hit;
+                            pm.scroll_top = ui::logic::adjust_scroll_offset(
+                                pm.selected, pm.scroll_top, G_party.list.visible_rows, static_cast<int>(vis.size()));
+                            focused_row = &st.party_vm.rows[static_cast<size_t>(vis[static_cast<size_t>(hit)])];
+                            focused_slot = focused_row->roster_slot;
+                            st.form_subzone = 0;
+                            st.ctrl.set_focus_zone(shell::FocusZone::Content);
+                            if (picking || already_sel) {
+                                form_in.confirm = true;
+                            } else {
+                                fhandled = true;
+                            }
+                        }
+                    }
+                    if (fhandled) cmd.kind = shell::CommandKind::Consumed;
+                }
+
+                // 2D gamepad navigation inside Formation (Browse):
+                //   subzone 0 = roster list, 1 = filter bar (All/Active/Reserve), 2 = right engaged blade slots (0..2)
+                if (cmd.kind == shell::CommandKind::None && !modal_form && !picking && !in.mouse_click) {
+                    if (st.form_subzone == 1) {
+                        if (in.left) {
+                            st.form_sub_cursor = (st.form_sub_cursor + shell::kPartyFilterCount - 1) % shell::kPartyFilterCount;
+                            pm.filter = st.form_sub_cursor;
+                            pm.selected = 0;
+                            pm.scroll_top = 0;
+                            cmd.kind = shell::CommandKind::Consumed;
+                        } else if (in.right) {
+                            st.form_sub_cursor = (st.form_sub_cursor + 1) % shell::kPartyFilterCount;
+                            pm.filter = st.form_sub_cursor;
+                            pm.selected = 0;
+                            pm.scroll_top = 0;
+                            cmd.kind = shell::CommandKind::Consumed;
+                        } else if (in.down || in.confirm || in.cancel) {
+                            pm.filter = st.form_sub_cursor;
+                            st.form_subzone = 0;
+                            cmd.kind = shell::CommandKind::Consumed;
+                        } else if (in.up) {
+                            cmd.kind = shell::CommandKind::Consumed;
+                        }
+                    } else if (st.form_subzone == 2) {
+                        if (in.up) {
+                            st.form_sub_cursor = (st.form_sub_cursor + 2) % 3;
+                            cmd.kind = shell::CommandKind::Consumed;
+                        } else if (in.down) {
+                            st.form_sub_cursor = (st.form_sub_cursor + 1) % 3;
+                            cmd.kind = shell::CommandKind::Consumed;
+                        } else if (in.left || in.cancel) {
+                            st.form_subzone = 0;
+                            cmd.kind = shell::CommandKind::Consumed;
+                        } else if (in.confirm && focused_row) {
+                            // Scheme A management flow: jump to Party > Blades locked to this Driver & Blade!
+                            const uint16_t bid = focused_row->blades[static_cast<size_t>(std::clamp(st.form_sub_cursor, 0, 2))];
+                            focus_blade_in_blades_tab(focused_row->driver_id, bid, 0);
+                            cmd.kind = shell::CommandKind::Consumed;
+                        } else if (in.action_x && focused_row) {
+                            const int bslot = std::clamp(st.form_sub_cursor, 0, 2);
+                            const uint16_t bid = focused_row->blades[static_cast<size_t>(bslot)];
+                            if (bid) {
+                                st.swap.on_leave_page();
+                                st.ctrl.select_section(shell::Section::Character);
+                                st.ctrl.set_focus_zone(shell::FocusZone::Content);
+                                st.char_ctrl.set_driver(focused_row->driver_id);
+                                st.char_ctrl.enter_blade_detail(bid, bslot, focused_row->driver_id);
+                                st.gear_snap = xc2::inventory::gear_snapshot();
+                                rebuild_character_data_locked(st, guide::shared_codex_store());
+                                update_bag = true;
+                                bag_active = true;
+                            } else {
+                                focus_blade_in_blades_tab(focused_row->driver_id, 0, 0);
+                            }
+                            cmd.kind = shell::CommandKind::Consumed;
+                        } else if (in.right) {
+                            cmd.kind = shell::CommandKind::Consumed;
+                        }
+                    } else {
+                        // subzone 0 (roster list)
+                        if (in.up && (vis.empty() || pm.selected <= 0)) {
+                            st.form_subzone = 1;
+                            st.form_sub_cursor = std::clamp(pm.filter, 0, shell::kPartyFilterCount - 1);
+                            cmd.kind = shell::CommandKind::Consumed;
+                        } else if (in.right && focused_row) {
+                            st.form_subzone = 2;
+                            st.form_sub_cursor = 0;
+                            cmd.kind = shell::CommandKind::Consumed;
+                        }
+                    }
+                }
+
+                if (cmd.kind == shell::CommandKind::None) {
+                    const auto sw_cmd = st.swap.handle_party_action(form_in, st.live_gate, focused_slot, btns);
+                    if (sw_cmd.kind == party_ui::SwapCommandKind::SubmitPlan) {
+                        submit_plan = sw_cmd.plan;
+                        submit_is_blade = false;
+                        cmd.kind = shell::CommandKind::Consumed;
+                    } else if (sw_cmd.kind == party_ui::SwapCommandKind::Consumed || modal_form) {
+                        if (in.mouse_click) st.ctrl.set_focus_zone(shell::FocusZone::Content);
+                        cmd.kind = shell::CommandKind::Consumed;
+                    }
                 }
             } else if (cmd.kind == shell::CommandKind::None && in_party &&
                        st.party_subtab == blades_ui::PartySubTab::Blades && (modal_blade || party_content)) {
@@ -1498,76 +1733,262 @@ void register_shell_module() {
                     }
                     cmd.kind = shell::CommandKind::Consumed;
                 } else {
-                    auto cycle_driver = [&]() {
+                    auto cycle_driver = [&](int dir) {
                         std::vector<uint16_t> drvs;
                         for (auto id : st.live_snap.roster.members) if (id) drvs.push_back(id);
                         if (drvs.size() > 1) {
                             auto it = std::find(drvs.begin(), drvs.end(), st.blade_edit.active_driver());
-                            const size_t idx = (it == drvs.end()) ? 0 : (static_cast<size_t>(it - drvs.begin()) + 1) % drvs.size();
+                            const size_t n = drvs.size();
+                            const size_t cur = (it == drvs.end()) ? 0 : static_cast<size_t>(it - drvs.begin());
+                            const size_t idx = (cur + n + static_cast<size_t>(dir > 0 ? 1 : -1)) % n;
                             st.blade_edit.set_driver(drvs[idx]);
                             rebuild_blades_and_field_locked(st, guide::shared_codex_store());
                         }
                     };
+                    auto sync_slot_blade = [&](int slot_idx) {
+                        const uint16_t did = st.blade_edit.active_driver();
+                        if (did >= st.blade_gate.roster.gear.size() || slot_idx < 0 || slot_idx >= 3) return;
+                        const uint16_t bid = st.blade_gate.roster.gear[did].blades[static_cast<size_t>(slot_idx)];
+                        if (!bid) return;
+                        auto find_row = [&]() -> int {
+                            for (size_t i = 0; i < st.blade_rows.size(); ++i) {
+                                if (st.blade_rows[i].id == bid) return static_cast<int>(i);
+                            }
+                            return -1;
+                        };
+                        int idx = find_row();
+                        if (idx < 0 && (st.blade_edit.filter().scope != 0 || st.blade_edit.filter().role != 0 ||
+                                        st.blade_edit.filter().element != 0)) {
+                            while (st.blade_edit.filter().scope != 0) st.blade_edit.cycle_scope();
+                            while (st.blade_edit.filter().role != 0) st.blade_edit.cycle_role();
+                            while (st.blade_edit.filter().element != 0) st.blade_edit.cycle_element();
+                            rebuild_blades_and_field_locked(st, guide::shared_codex_store());
+                            idx = find_row();
+                        }
+                        if (idx >= 0) {
+                            st.blade_edit.set_selection(idx, static_cast<int>(st.blade_rows.size()),
+                                                        B.list.visible_rows, bid, false, in.now_sec);
+                            rebuild_blades_and_field_locked(st, guide::shared_codex_store());
+                        }
+                    };
+
                     if (in.action_y || (in.mouse_click && in.mouse_in_safe &&
                                         ui::logic::point_in_rect(in.mouse_x, in.mouse_y, B.driver_pill))) {
-                        cycle_driver();
+                        cycle_driver(1);
+                        if (in.mouse_click) {
+                            st.blades_subzone = 0;
+                            st.ctrl.set_focus_zone(shell::FocusZone::Content);
+                        }
                         cmd.kind = shell::CommandKind::Consumed;
                     } else if (in.mouse_click && in.mouse_in_safe) {
-                        if (ui::logic::point_in_rect(in.mouse_x, in.mouse_y, B.filter_pills[0])) {
+                        st.ctrl.set_focus_zone(shell::FocusZone::Content);
+                        bool bhit = false;
+                        for (int s = 0; s < 3; ++s) {
+                            if (ui::logic::point_in_rect(in.mouse_x, in.mouse_y, B.slot_pills[static_cast<size_t>(s)])) {
+                                st.blades_sub_cursor = s;
+                                sync_slot_blade(s);
+                                st.blades_subzone = st.blade_actions.empty() ? 0 : 4;
+                                bhit = true;
+                                break;
+                            }
+                        }
+                        if (!bhit && ui::logic::point_in_rect(in.mouse_x, in.mouse_y, B.filter_pills[0])) {
                             st.blade_edit.cycle_scope();
                             rebuild_blades_and_field_locked(st, guide::shared_codex_store());
-                            cmd.kind = shell::CommandKind::Consumed;
-                        } else if (ui::logic::point_in_rect(in.mouse_x, in.mouse_y, B.filter_pills[1])) {
+                            st.blades_subzone = 0;
+                            bhit = true;
+                        } else if (!bhit && ui::logic::point_in_rect(in.mouse_x, in.mouse_y, B.filter_pills[1])) {
                             st.blade_edit.cycle_role();
                             rebuild_blades_and_field_locked(st, guide::shared_codex_store());
-                            cmd.kind = shell::CommandKind::Consumed;
-                        } else if (ui::logic::point_in_rect(in.mouse_x, in.mouse_y, B.filter_pills[2])) {
+                            st.blades_subzone = 0;
+                            bhit = true;
+                        } else if (!bhit && ui::logic::point_in_rect(in.mouse_x, in.mouse_y, B.filter_pills[2])) {
                             st.blade_edit.cycle_element();
                             rebuild_blades_and_field_locked(st, guide::shared_codex_store());
-                            cmd.kind = shell::CommandKind::Consumed;
-                        } else {
+                            st.blades_subzone = 0;
+                            bhit = true;
+                        } else if (!bhit) {
                             const int total = static_cast<int>(st.blade_rows.size());
                             const int hit = B.list.hit_row(in.mouse_x, in.mouse_y, st.blade_edit.scroll_top(), total);
                             if (hit >= 0) {
+                                st.blades_subzone = 0;
                                 st.blade_edit.set_selection(hit, total, B.list.visible_rows,
                                                             st.blade_rows[static_cast<size_t>(hit)].id, false, in.now_sec);
                                 rebuild_blades_and_field_locked(st, guide::shared_codex_store());
-                                cmd.kind = shell::CommandKind::Consumed;
+                                bhit = true;
                             } else {
                                 const int n_act = (std::min)(static_cast<int>(st.blade_actions.size()), 5);
                                 for (int i = 0; i < n_act; ++i) {
                                     if (ui::logic::point_in_rect(in.mouse_x, in.mouse_y, B.action_pills[static_cast<size_t>(i)])) {
+                                        st.blades_subzone = 4;
                                         st.blade_edit.set_action_cursor(i, n_act);
                                         st.blade_edit.begin_action(st.blade_actions[static_cast<size_t>(i)], in.now_sec);
-                                        cmd.kind = shell::CommandKind::Consumed;
+                                        bhit = true;
                                         break;
                                     }
                                 }
                             }
                         }
-                    } else if (in.up || in.down || std::fabs(in.mouse_wheel_y) > 0.001f) {
+                        if (bhit) cmd.kind = shell::CommandKind::Consumed;
+                    } else if (std::fabs(in.mouse_wheel_y) > 0.001f) {
                         const int total = static_cast<int>(st.blade_rows.size());
                         if (total > 0) {
-                            const int step = (in.down || in.mouse_wheel_y < 0.f) ? 1 : -1;
+                            const int step = in.mouse_wheel_y < 0.f ? 1 : -1;
                             const int next = std::clamp(st.blade_edit.selected_row() + step, 0, total - 1);
+                            st.blades_subzone = 0;
                             st.blade_edit.set_selection(next, total, B.list.visible_rows,
                                                         st.blade_rows[static_cast<size_t>(next)].id, false, in.now_sec);
                             rebuild_blades_and_field_locked(st, guide::shared_codex_store());
                             cmd.kind = shell::CommandKind::Consumed;
                         }
-                    } else if (in.action_x) {
-                        if (!st.blade_actions.empty()) {
-                            st.blade_edit.cycle_action_cursor(static_cast<int>(st.blade_actions.size()));
-                        } else {
-                            st.blade_edit.cycle_scope();
+                    } else if (st.blades_subzone == 1) {
+                        // Filter strip: 0=Scope, 1=Role, 2=Element
+                        if (in.left) {
+                            st.blades_sub_cursor = (st.blades_sub_cursor + 2) % 3;
+                            cmd.kind = shell::CommandKind::Consumed;
+                        } else if (in.right) {
+                            st.blades_sub_cursor = (st.blades_sub_cursor + 1) % 3;
+                            cmd.kind = shell::CommandKind::Consumed;
+                        } else if (in.confirm) {
+                            if (st.blades_sub_cursor == 0) st.blade_edit.cycle_scope();
+                            else if (st.blades_sub_cursor == 1) st.blade_edit.cycle_role();
+                            else st.blade_edit.cycle_element();
                             rebuild_blades_and_field_locked(st, guide::shared_codex_store());
+                            cmd.kind = shell::CommandKind::Consumed;
+                        } else if (in.up) {
+                            st.blades_subzone = 2;
+                            st.blades_sub_cursor = std::clamp(st.blades_sub_cursor, 0, 2);
+                            sync_slot_blade(st.blades_sub_cursor);
+                            cmd.kind = shell::CommandKind::Consumed;
+                        } else if (in.down || in.cancel) {
+                            st.blades_subzone = 0;
+                            cmd.kind = shell::CommandKind::Consumed;
                         }
-                        cmd.kind = shell::CommandKind::Consumed;
-                    } else if (in.confirm && !st.blade_actions.empty()) {
-                        const int ai = std::clamp(st.blade_edit.action_cursor(), 0,
-                                                  static_cast<int>(st.blade_actions.size()) - 1);
-                        st.blade_edit.begin_action(st.blade_actions[static_cast<size_t>(ai)], in.now_sec);
-                        cmd.kind = shell::CommandKind::Consumed;
+                    } else if (st.blades_subzone == 2) {
+                        // Equipped 3 Blade Slots strip (01/02/03): sync list on move, [A] sends focus to right actions!
+                        if (in.left) {
+                            st.blades_sub_cursor = (st.blades_sub_cursor + 2) % 3;
+                            sync_slot_blade(st.blades_sub_cursor);
+                            cmd.kind = shell::CommandKind::Consumed;
+                        } else if (in.right) {
+                            st.blades_sub_cursor = (st.blades_sub_cursor + 1) % 3;
+                            sync_slot_blade(st.blades_sub_cursor);
+                            cmd.kind = shell::CommandKind::Consumed;
+                        } else if (in.confirm) {
+                            sync_slot_blade(st.blades_sub_cursor);
+                            if (!st.blade_actions.empty()) {
+                                st.blades_subzone = 4;
+                                st.blade_edit.set_action_cursor(0, static_cast<int>(st.blade_actions.size()));
+                            } else {
+                                st.blades_subzone = 0;
+                            }
+                            cmd.kind = shell::CommandKind::Consumed;
+                        } else if (in.up) {
+                            st.blades_subzone = 3;
+                            cmd.kind = shell::CommandKind::Consumed;
+                        } else if (in.down) {
+                            st.blades_subzone = 1;
+                            cmd.kind = shell::CommandKind::Consumed;
+                        } else if (in.cancel) {
+                            st.blades_subzone = 0;
+                            cmd.kind = shell::CommandKind::Consumed;
+                        }
+                    } else if (st.blades_subzone == 3) {
+                        // Top Driver selector pill
+                        if (in.left) {
+                            cycle_driver(-1);
+                            cmd.kind = shell::CommandKind::Consumed;
+                        } else if (in.right || in.confirm) {
+                            cycle_driver(1);
+                            cmd.kind = shell::CommandKind::Consumed;
+                        } else if (in.down) {
+                            st.blades_subzone = 2;
+                            st.blades_sub_cursor = 0;
+                            sync_slot_blade(0);
+                            cmd.kind = shell::CommandKind::Consumed;
+                        } else if (in.cancel) {
+                            st.blades_subzone = 0;
+                            cmd.kind = shell::CommandKind::Consumed;
+                        } else if (in.up) {
+                            cmd.kind = shell::CommandKind::Consumed;
+                        }
+                    } else if (st.blades_subzone == 4) {
+                        // Bottom-right 2-column action button grid
+                        const int n_act = (std::min)(static_cast<int>(st.blade_actions.size()), 5);
+                        if (n_act <= 0) {
+                            st.blades_subzone = 0;
+                            cmd.kind = shell::CommandKind::Consumed;
+                        } else {
+                            const int cur = std::clamp(st.blade_edit.action_cursor(), 0, n_act - 1);
+                            if (in.cancel) {
+                                st.blades_subzone = 0;
+                                cmd.kind = shell::CommandKind::Consumed;
+                            } else if (in.left) {
+                                if (cur % 2 == 0) st.blades_subzone = 0;
+                                else st.blade_edit.set_action_cursor(cur - 1, n_act);
+                                cmd.kind = shell::CommandKind::Consumed;
+                            } else if (in.right) {
+                                if (cur % 2 == 0 && cur + 1 < n_act) st.blade_edit.set_action_cursor(cur + 1, n_act);
+                                cmd.kind = shell::CommandKind::Consumed;
+                            } else if (in.up) {
+                                if (cur >= 2) st.blade_edit.set_action_cursor(cur - 2, n_act);
+                                cmd.kind = shell::CommandKind::Consumed;
+                            } else if (in.down) {
+                                if (cur + 2 < n_act) st.blade_edit.set_action_cursor(cur + 2, n_act);
+                                cmd.kind = shell::CommandKind::Consumed;
+                            } else if (in.confirm) {
+                                st.blade_edit.begin_action(st.blade_actions[static_cast<size_t>(cur)], in.now_sec);
+                                cmd.kind = shell::CommandKind::Consumed;
+                            } else if (in.action_x) {
+                                st.blade_edit.cycle_action_cursor(n_act);
+                                cmd.kind = shell::CommandKind::Consumed;
+                            }
+                        }
+                    } else {
+                        // subzone 0 (blade list)
+                        if (in.up) {
+                            const int total = static_cast<int>(st.blade_rows.size());
+                            if (total == 0 || st.blade_edit.selected_row() <= 0) {
+                                st.blades_subzone = 1;
+                                st.blades_sub_cursor = 0;
+                            } else {
+                                const int next = st.blade_edit.selected_row() - 1;
+                                st.blade_edit.set_selection(next, total, B.list.visible_rows,
+                                                            st.blade_rows[static_cast<size_t>(next)].id, false, in.now_sec);
+                                rebuild_blades_and_field_locked(st, guide::shared_codex_store());
+                            }
+                            cmd.kind = shell::CommandKind::Consumed;
+                        } else if (in.down) {
+                            const int total = static_cast<int>(st.blade_rows.size());
+                            if (total > 0) {
+                                const int next = std::clamp(st.blade_edit.selected_row() + 1, 0, total - 1);
+                                st.blade_edit.set_selection(next, total, B.list.visible_rows,
+                                                            st.blade_rows[static_cast<size_t>(next)].id, false, in.now_sec);
+                                rebuild_blades_and_field_locked(st, guide::shared_codex_store());
+                            }
+                            cmd.kind = shell::CommandKind::Consumed;
+                        } else if (in.right) {
+                            if (!st.blade_actions.empty()) {
+                                st.blades_subzone = 4;
+                                st.blade_edit.set_action_cursor(
+                                    std::clamp(st.blade_edit.action_cursor(), 0, static_cast<int>(st.blade_actions.size()) - 1),
+                                    static_cast<int>(st.blade_actions.size()));
+                            }
+                            cmd.kind = shell::CommandKind::Consumed;
+                        } else if (in.action_x) {
+                            if (!st.blade_actions.empty()) {
+                                st.blade_edit.cycle_action_cursor(static_cast<int>(st.blade_actions.size()));
+                            } else {
+                                st.blade_edit.cycle_scope();
+                                rebuild_blades_and_field_locked(st, guide::shared_codex_store());
+                            }
+                            cmd.kind = shell::CommandKind::Consumed;
+                        } else if (in.confirm && !st.blade_actions.empty()) {
+                            const int ai = std::clamp(st.blade_edit.action_cursor(), 0,
+                                                      static_cast<int>(st.blade_actions.size()) - 1);
+                            st.blade_edit.begin_action(st.blade_actions[static_cast<size_t>(ai)], in.now_sec);
+                            cmd.kind = shell::CommandKind::Consumed;
+                        }
                     }
                 }
             } else if (cmd.kind == shell::CommandKind::None && in_party &&
@@ -1578,8 +1999,12 @@ void register_shell_module() {
                     st.field_state.showing_links = !st.field_state.showing_links;
                     st.field_state.link_cursor = 0;
                     st.field_state.link_scroll = 0;
+                    st.field_subzone = 0;
+                    if (in.mouse_click) st.ctrl.set_focus_zone(shell::FocusZone::Content);
                     cmd.kind = shell::CommandKind::Consumed;
                 } else if (in.mouse_click && in.mouse_in_safe) {
+                    st.ctrl.set_focus_zone(shell::FocusZone::Content);
+                    st.field_subzone = 0;
                     for (int i = 0; i < 3; ++i) {
                         if (ui::logic::point_in_rect(in.mouse_x, in.mouse_y, F.mode_pills[static_cast<size_t>(i)])) {
                             st.field_state.mode = static_cast<blades_ui::FieldFilterMode>(i);
@@ -1609,6 +2034,40 @@ void register_shell_module() {
                             }
                         }
                     }
+                } else if (st.field_subzone == 1 && !st.field_state.showing_links) {
+                    if (in.left) {
+                        st.field_sub_cursor = (st.field_sub_cursor + 2) % 3;
+                        st.field_state.mode = static_cast<blades_ui::FieldFilterMode>(st.field_sub_cursor);
+                        st.field_state.selected_row = 0;
+                        st.field_state.scroll_top = 0;
+                        rebuild_blades_and_field_locked(st, guide::shared_codex_store());
+                        cmd.kind = shell::CommandKind::Consumed;
+                    } else if (in.right) {
+                        st.field_sub_cursor = (st.field_sub_cursor + 1) % 3;
+                        st.field_state.mode = static_cast<blades_ui::FieldFilterMode>(st.field_sub_cursor);
+                        st.field_state.selected_row = 0;
+                        st.field_state.scroll_top = 0;
+                        rebuild_blades_and_field_locked(st, guide::shared_codex_store());
+                        cmd.kind = shell::CommandKind::Consumed;
+                    } else if (in.down || in.confirm || in.cancel) {
+                        st.field_subzone = 0;
+                        cmd.kind = shell::CommandKind::Consumed;
+                    } else if (in.up) {
+                        cmd.kind = shell::CommandKind::Consumed;
+                    }
+                } else if (in.right && !st.field_state.showing_links) {
+                    st.field_state.showing_links = true;
+                    st.field_state.link_cursor = 0;
+                    st.field_state.link_scroll = 0;
+                    cmd.kind = shell::CommandKind::Consumed;
+                } else if (in.left && st.field_state.showing_links) {
+                    st.field_state.showing_links = false;
+                    cmd.kind = shell::CommandKind::Consumed;
+                } else if (in.up && !st.field_state.showing_links &&
+                           (st.field_skill_ids.empty() || st.field_state.selected_row <= 0)) {
+                    st.field_subzone = 1;
+                    st.field_sub_cursor = static_cast<int>(st.field_state.mode);
+                    cmd.kind = shell::CommandKind::Consumed;
                 } else if (in.up || in.down || std::fabs(in.mouse_wheel_y) > 0.001f) {
                     const int step = (in.down || in.mouse_wheel_y < 0.f) ? 1 : -1;
                     if (st.field_state.showing_links && !st.field_links.empty()) {
@@ -1696,16 +2155,20 @@ void register_shell_module() {
                         studio::zoom(in.mouse_wheel_y * 0.35f);
                         cmd.kind = shell::CommandKind::Consumed;
                     }
-                    // Gamepad right stick smooth orbit
-                    if (!st.char_ctrl.is_modal() &&
-                        (std::fabs(e.stick_rx) > 0.12f || std::fabs(e.stick_ry) > 0.12f)) {
+                    // Gamepad right stick smooth orbit & ZL/ZR smooth 3D zoom (Scheme 2 keeps ZL/ZR for 3D zoom)
+                    if (!st.char_ctrl.is_modal()) {
                         const float step_dt = std::clamp(e.dt_sec, 0.001f, 0.05f);
-                        studio::orbit(e.stick_rx * step_dt * 2.2f, e.stick_ry * step_dt * 1.5f);
+                        if (std::fabs(e.stick_rx) > 0.12f || std::fabs(e.stick_ry) > 0.12f) {
+                            studio::orbit(e.stick_rx * step_dt * 2.2f, e.stick_ry * step_dt * 1.5f);
+                        }
+                        if (e.zoom_in != e.zoom_out) {
+                            studio::zoom((e.zoom_in ? 1.f : -1.f) * step_dt * 3.5f);
+                        }
                     }
                 }
             }
             if (cmd.kind == shell::CommandKind::None && in_char &&
-                (st.ctrl.focus_zone() == shell::FocusZone::Content || st.char_ctrl.is_modal())) {
+                (st.ctrl.focus_zone() == shell::FocusZone::Content || st.char_ctrl.is_modal() || mouse_in_ws)) {
                 const auto CL = character_ui::compute_character_layout(
                     L.workspace, sc, L.compact, st.char_ctrl, static_cast<int>(st.char_data.party_drivers.size()));
                 const auto exp = st.char_ctrl.active_expansion_mode();
@@ -1732,7 +2195,18 @@ void register_shell_module() {
                         st.char_ctrl.return_to_driver();
                         handled = true;
                     } else if (st.char_ctrl.mode() == character_ui::CharacterViewMode::DriverOverview && !st.char_ctrl.is_modal()) {
-                        for (size_t i = 0; i < CL.driver_pills.size() && i < st.char_data.party_drivers.size(); ++i) {
+                        if (ui::logic::point_in_rect(in.mouse_x, in.mouse_y, CL.prev_driver_btn)) {
+                            character_ui::CharacterInput ci{}; ci.prev_driver = true; ci.now_sec = in.now_sec;
+                            st.char_ctrl.handle_input(ci, st.char_gate, st.char_data.party_drivers,
+                                                      st.char_data.engaged_blades, st.char_data.candidates, vis_cands);
+                            handled = true;
+                        } else if (ui::logic::point_in_rect(in.mouse_x, in.mouse_y, CL.next_driver_btn)) {
+                            character_ui::CharacterInput ci{}; ci.next_driver = true; ci.now_sec = in.now_sec;
+                            st.char_ctrl.handle_input(ci, st.char_gate, st.char_data.party_drivers,
+                                                      st.char_data.engaged_blades, st.char_data.candidates, vis_cands);
+                            handled = true;
+                        }
+                        for (size_t i = 0; !handled && i < CL.driver_pills.size() && i < st.char_data.party_drivers.size(); ++i) {
                             if (ui::logic::point_in_rect(in.mouse_x, in.mouse_y, CL.driver_pills[i])) {
                                 st.char_ctrl.set_driver(st.char_data.party_drivers[i]);
                                 handled = true;
@@ -1767,7 +2241,13 @@ void register_shell_module() {
                             const int hit = CL.drawer_list.hit_row(in.mouse_x, in.mouse_y, st.char_ctrl.candidate_scroll(),
                                                                    static_cast<int>(st.char_data.candidates.size()));
                             if (hit >= 0) {
+                                const bool same = (hit == st.char_ctrl.candidate_cursor());
                                 st.char_ctrl.select_candidate_index(hit, static_cast<int>(st.char_data.candidates.size()), vis_cands);
+                                if (same) {
+                                    character_ui::CharacterInput ci{}; ci.confirm = true; ci.now_sec = in.now_sec;
+                                    char_action = st.char_ctrl.handle_input(ci, st.char_gate, st.char_data.party_drivers,
+                                                                            st.char_data.engaged_blades, st.char_data.candidates, vis_cands);
+                                }
                                 handled = true;
                             }
                         }
@@ -1775,7 +2255,13 @@ void register_shell_module() {
                         const int hit = CL.inline_list.hit_row(in.mouse_x, in.mouse_y, st.char_ctrl.candidate_scroll(),
                                                                static_cast<int>(st.char_data.candidates.size()));
                         if (hit >= 0) {
+                            const bool same = (hit == st.char_ctrl.candidate_cursor());
                             st.char_ctrl.select_candidate_index(hit, static_cast<int>(st.char_data.candidates.size()), vis_cands);
+                            if (same) {
+                                character_ui::CharacterInput ci{}; ci.confirm = true; ci.now_sec = in.now_sec;
+                                char_action = st.char_ctrl.handle_input(ci, st.char_gate, st.char_data.party_drivers,
+                                                                        st.char_data.engaged_blades, st.char_data.candidates, vis_cands);
+                            }
                             handled = true;
                         } else if (ui::logic::point_in_rect(in.mouse_x, in.mouse_y, CL.apply_btn)) {
                             character_ui::CharacterInput ci{}; ci.confirm = true; ci.now_sec = in.now_sec;
@@ -1812,6 +2298,11 @@ void register_shell_module() {
                                 st.char_ctrl.open_candidate_picker(static_cast<int>(st.char_data.candidates.size()));
                                 handled = true;
                             }
+                        }
+                        if (!handled && ui::logic::point_in_rect(in.mouse_x, in.mouse_y, CL.arts_slot)) {
+                            st.char_ctrl.set_driver_slot(character_ui::DriverRingSlot::Arts);
+                            st.char_ctrl.open_candidate_picker(static_cast<int>(st.char_data.candidates.size()));
+                            handled = true;
                         }
                         if (!handled && ui::logic::point_in_rect(in.mouse_x, in.mouse_y, CL.appear_slot)) {
                             char_action = character_ui::CharacterCommand{
@@ -1861,19 +2352,19 @@ void register_shell_module() {
                     rebuild_character_data_locked(st, guide::shared_codex_store());
                     cmd.kind = shell::CommandKind::Consumed;
                 } else if (in.up || in.down || in.left || in.right || in.confirm || in.cancel ||
-                           in.action_x || in.action_y || e.zoom_out || e.zoom_in || in.action_l) {
-                    // Allow Left / B in Driver Overview Browse to return focus to Left Navigation Rail cleanly.
+                           in.action_x || in.action_y || e.tab_prev || e.tab_next) {
+                    // Scheme 2: D-pad/stick never escapes Content on Left; only B in DriverOverview Browse returns to LeftRail.
                     const bool pass_to_rail =
                         !st.char_ctrl.is_modal() &&
                         st.char_ctrl.mode() == character_ui::CharacterViewMode::DriverOverview &&
-                        (in.cancel || (in.left && !character_ui::driver_slot_is_blade(st.char_ctrl.driver_slot())));
+                        in.cancel;
                     if (!pass_to_rail) {
                         character_ui::CharacterInput ci{};
                         ci.up = in.up; ci.down = in.down; ci.left = in.left; ci.right = in.right;
                         ci.confirm = in.confirm; ci.cancel = in.cancel;
                         ci.secondary = in.action_x; ci.tertiary = in.action_y;
-                        ci.prev_driver = e.zoom_out;
-                        ci.next_driver = e.zoom_in || in.action_l;
+                        ci.prev_driver = e.tab_prev;
+                        ci.next_driver = e.tab_next;
                         ci.now_sec = in.now_sec;
                         const auto ccmd = st.char_ctrl.handle_input(ci, st.char_gate, st.char_data.party_drivers,
                                                                     st.char_data.engaged_blades, st.char_data.candidates, vis_cands);
@@ -1893,7 +2384,7 @@ void register_shell_module() {
             // Route P5-5 Presets Center (Dynamic Party Presets + Team Equipment Loadouts)
             if (cmd.kind == shell::CommandKind::None && st.ctrl.active_section() == shell::Section::Presets &&
                 (st.ctrl.focus_zone() == shell::FocusZone::Content || st.party_presets_ctrl.is_modal() ||
-                 st.loadout_ctrl.is_modal())) {
+                 st.loadout_ctrl.is_modal() || mouse_in_ws)) {
                 const bool p_modal = st.party_presets_ctrl.is_modal() || st.loadout_ctrl.is_modal();
                 const auto P = presets_ui::compute_presets_layout(
                     presets_ui::presets_subtab_body(L.workspace, sc, L.compact), sc, L.compact);
@@ -1905,6 +2396,8 @@ void register_shell_module() {
                             const auto next_st = static_cast<presets_ui::PresetsSubTab>(i);
                             if (next_st != st.presets_subtab) {
                                 st.presets_subtab = next_st;
+                                st.presets_subzone = 0;
+                                st.presets_sub_cursor = 0;
                                 update_bridge = true;
                                 bridge_active = true;
                                 bridge_presets = (next_st == presets_ui::PresetsSubTab::PartyPresets) ||
@@ -1916,10 +2409,13 @@ void register_shell_module() {
                         }
                     }
                 }
-                if (cmd.kind == shell::CommandKind::None && !p_modal && (e.zoom_in || e.zoom_out)) {
+                if (cmd.kind == shell::CommandKind::None && !p_modal &&
+                    st.ctrl.focus_zone() == shell::FocusZone::Content && (e.tab_prev || e.tab_next)) {
                     st.presets_subtab = (st.presets_subtab == presets_ui::PresetsSubTab::PartyPresets)
                                             ? presets_ui::PresetsSubTab::TeamLoadouts
                                             : presets_ui::PresetsSubTab::PartyPresets;
+                    st.presets_subzone = 0;
+                    st.presets_sub_cursor = 0;
                     update_bridge = true;
                     bridge_active = true;
                     bridge_presets = (st.presets_subtab == presets_ui::PresetsSubTab::PartyPresets) ||
@@ -2065,17 +2561,63 @@ void register_shell_module() {
                         }
                         cmd.kind = shell::CommandKind::Consumed;
                     } else {
-                        if (in.up || in.down || std::fabs(in.mouse_wheel_y) > 0.001f) {
-                            const int step = (in.down || in.mouse_wheel_y < 0.f) ? 1 : -1;
-                            pc.select_index(pc.selected() + step, P.list.visible_rows);
-                            cmd.kind = shell::CommandKind::Consumed;
-                        } else if (in.confirm && !pc.book().empty()) {
-                            begin_scoped();
-                            cmd.kind = shell::CommandKind::Consumed;
-                        } else if (in.action_y) {
-                            pc.save_current(st.live_snap,
-                                            guide::fitting::active_look(st.studio_fit.capture_team(store)), false);
-                            cmd.kind = shell::CommandKind::Consumed;
+                        if (st.presets_subzone == 1) {
+                            if (in.left) { st.presets_sub_cursor = (st.presets_sub_cursor + 3) % 4; cmd.kind = shell::CommandKind::Consumed; }
+                            else if (in.right) { st.presets_sub_cursor = (st.presets_sub_cursor + 1) % 4; cmd.kind = shell::CommandKind::Consumed; }
+                            else if (in.down || in.cancel) { st.presets_subzone = 0; cmd.kind = shell::CommandKind::Consumed; }
+                            else if (in.confirm) {
+                                if (st.presets_sub_cursor == 0) pc.save_current(st.live_snap, guide::fitting::active_look(st.studio_fit.capture_team(store)), false);
+                                else if (st.presets_sub_cursor == 1) pc.begin_confirm_overwrite();
+                                else if (st.presets_sub_cursor == 2) pc.duplicate_selected();
+                                else pc.begin_confirm_delete();
+                                cmd.kind = shell::CommandKind::Consumed;
+                            } else if (in.up) { cmd.kind = shell::CommandKind::Consumed; }
+                        } else if (st.presets_subzone == 2) {
+                            // 2-col x 4-row grid: 0..3 scope pills, 4=primary, 5=cancel/rail, 6=pouch, 7=chip
+                            int cur = std::clamp(st.presets_sub_cursor, 0, 7);
+                            if (in.cancel) { st.presets_subzone = 0; cmd.kind = shell::CommandKind::Consumed; }
+                            else if (in.left) {
+                                if (cur % 2 == 0) st.presets_subzone = 0;
+                                else st.presets_sub_cursor = cur - 1;
+                                cmd.kind = shell::CommandKind::Consumed;
+                            } else if (in.right) {
+                                if (cur % 2 == 0) st.presets_sub_cursor = cur + 1;
+                                cmd.kind = shell::CommandKind::Consumed;
+                            } else if (in.up) {
+                                if (cur >= 2) st.presets_sub_cursor = cur - 2;
+                                cmd.kind = shell::CommandKind::Consumed;
+                            } else if (in.down) {
+                                if (cur + 2 <= 7) st.presets_sub_cursor = cur + 2;
+                                cmd.kind = shell::CommandKind::Consumed;
+                            } else if (in.confirm) {
+                                if (cur < 4) pc.toggle_scope(cur);
+                                else if (cur == 4) begin_scoped();
+                                else if (cur == 5) { st.presets_subzone = 0; st.ctrl.set_focus_zone(shell::FocusZone::LeftRail); }
+                                else if (cur == 6 && store.loaded) pc.begin_consumables_review(st.live_snap, store.index, st.party_presets_gate, true, false, in.now_sec);
+                                else if (cur == 7 && store.loaded) pc.begin_consumables_review(st.live_snap, store.index, st.party_presets_gate, false, true, in.now_sec);
+                                cmd.kind = shell::CommandKind::Consumed;
+                            }
+                        } else {
+                            if (in.up && (pc.book().empty() || pc.selected() <= 0)) {
+                                st.presets_subzone = 1;
+                                st.presets_sub_cursor = 0;
+                                cmd.kind = shell::CommandKind::Consumed;
+                            } else if (in.right) {
+                                st.presets_subzone = 2;
+                                st.presets_sub_cursor = 0;
+                                cmd.kind = shell::CommandKind::Consumed;
+                            } else if (in.up || in.down || std::fabs(in.mouse_wheel_y) > 0.001f) {
+                                const int step = (in.down || in.mouse_wheel_y < 0.f) ? 1 : -1;
+                                pc.select_index(pc.selected() + step, P.list.visible_rows);
+                                cmd.kind = shell::CommandKind::Consumed;
+                            } else if (in.confirm && !pc.book().empty()) {
+                                begin_scoped();
+                                cmd.kind = shell::CommandKind::Consumed;
+                            } else if (in.action_y) {
+                                pc.save_current(st.live_snap,
+                                                guide::fitting::active_look(st.studio_fit.capture_team(store)), false);
+                                cmd.kind = shell::CommandKind::Consumed;
+                            }
                         }
                     }
                 } else if (cmd.kind == shell::CommandKind::None &&
@@ -2132,20 +2674,59 @@ void register_shell_module() {
                         else if (in.confirm) loadout_cmd = lc.confirm_staged(st.bag_snap.epoch, st.bag_snap.ready, in.now_sec);
                         cmd.kind = shell::CommandKind::Consumed;
                     } else {
-                        if (in.up || in.down || std::fabs(in.mouse_wheel_y) > 0.001f) {
-                            const int step = (in.down || in.mouse_wheel_y < 0.f) ? 1 : -1;
-                            if (in.mouse_in_safe && ui::logic::point_in_rect(in.mouse_x, in.mouse_y, P.detail_list.viewport)) {
-                                lc.scroll_diff(step, 128, P.detail_list.visible_rows);
-                            } else {
-                                lc.select_index(lc.selected() + step, n_presets, P.list.visible_rows);
+                        if (st.presets_subzone == 1) {
+                            if (in.left) { st.presets_sub_cursor = (st.presets_sub_cursor + 3) % 4; cmd.kind = shell::CommandKind::Consumed; }
+                            else if (in.right) { st.presets_sub_cursor = (st.presets_sub_cursor + 1) % 4; cmd.kind = shell::CommandKind::Consumed; }
+                            else if (in.down || in.cancel) { st.presets_subzone = 0; cmd.kind = shell::CommandKind::Consumed; }
+                            else if (in.confirm) {
+                                if (st.presets_sub_cursor == 0) loadout_cmd = presets_ui::LoadoutCommand{presets_ui::LoadoutCommand::Kind::SaveNew, lc.selected(), {}, {}};
+                                else if (st.presets_sub_cursor == 1) loadout_cmd = presets_ui::LoadoutCommand{presets_ui::LoadoutCommand::Kind::OverwriteSelected, lc.selected(), {}, {}};
+                                else if (st.presets_sub_cursor == 2) lc.stage_undo(st.bag_snap.epoch, st.bag_snap.ready, st.bag_snap.undo_loadout, eq, stk, in.now_sec);
+                                else loadout_cmd = presets_ui::LoadoutCommand{presets_ui::LoadoutCommand::Kind::DeleteSelected, lc.selected(), {}, {}};
+                                cmd.kind = shell::CommandKind::Consumed;
+                            } else if (in.up) { cmd.kind = shell::CommandKind::Consumed; }
+                        } else if (st.presets_subzone == 2) {
+                            int cur = std::clamp(st.presets_sub_cursor, 0, 1);
+                            if (in.cancel) { st.presets_subzone = 0; cmd.kind = shell::CommandKind::Consumed; }
+                            else if (in.left) {
+                                if (cur == 0) st.presets_subzone = 0;
+                                else st.presets_sub_cursor = 0;
+                                cmd.kind = shell::CommandKind::Consumed;
+                            } else if (in.right) {
+                                st.presets_sub_cursor = 1;
+                                cmd.kind = shell::CommandKind::Consumed;
+                            } else if (in.confirm) {
+                                if (cur == 0) lc.stage_apply(st.bag_snap.epoch, st.bag_snap.ready, st.bag_snap.presets, eq, stk, in.now_sec);
+                                else lc.stage_undo(st.bag_snap.epoch, st.bag_snap.ready, st.bag_snap.undo_loadout, eq, stk, in.now_sec);
+                                cmd.kind = shell::CommandKind::Consumed;
+                            } else if (in.up || in.down) {
+                                lc.scroll_diff(in.down ? 1 : -1, 128, P.detail_list.visible_rows);
+                                cmd.kind = shell::CommandKind::Consumed;
                             }
-                            cmd.kind = shell::CommandKind::Consumed;
-                        } else if (in.confirm) {
-                            lc.stage_apply(st.bag_snap.epoch, st.bag_snap.ready, st.bag_snap.presets, eq, stk, in.now_sec);
-                            cmd.kind = shell::CommandKind::Consumed;
-                        } else if (in.action_y) {
-                            lc.stage_undo(st.bag_snap.epoch, st.bag_snap.ready, st.bag_snap.undo_loadout, eq, stk, in.now_sec);
-                            cmd.kind = shell::CommandKind::Consumed;
+                        } else {
+                            if (in.up && (n_presets == 0 || lc.selected() <= 0)) {
+                                st.presets_subzone = 1;
+                                st.presets_sub_cursor = 0;
+                                cmd.kind = shell::CommandKind::Consumed;
+                            } else if (in.right) {
+                                st.presets_subzone = 2;
+                                st.presets_sub_cursor = 0;
+                                cmd.kind = shell::CommandKind::Consumed;
+                            } else if (in.up || in.down || std::fabs(in.mouse_wheel_y) > 0.001f) {
+                                const int step = (in.down || in.mouse_wheel_y < 0.f) ? 1 : -1;
+                                if (in.mouse_in_safe && ui::logic::point_in_rect(in.mouse_x, in.mouse_y, P.detail_list.viewport)) {
+                                    lc.scroll_diff(step, 128, P.detail_list.visible_rows);
+                                } else {
+                                    lc.select_index(lc.selected() + step, n_presets, P.list.visible_rows);
+                                }
+                                cmd.kind = shell::CommandKind::Consumed;
+                            } else if (in.confirm) {
+                                lc.stage_apply(st.bag_snap.epoch, st.bag_snap.ready, st.bag_snap.presets, eq, stk, in.now_sec);
+                                cmd.kind = shell::CommandKind::Consumed;
+                            } else if (in.action_y) {
+                                lc.stage_undo(st.bag_snap.epoch, st.bag_snap.ready, st.bag_snap.undo_loadout, eq, stk, in.now_sec);
+                                cmd.kind = shell::CommandKind::Consumed;
+                            }
                         }
                     }
                 }
@@ -2153,7 +2734,8 @@ void register_shell_module() {
 
             // Route P5-5 Inventory Management (+ default-enabled P4.3 Bulk Clearance Sell)
             if (cmd.kind == shell::CommandKind::None && st.ctrl.active_section() == shell::Section::Inventory &&
-                (st.ctrl.focus_zone() == shell::FocusZone::Content || st.inv_ctrl.is_modal() || st.inv_ctrl.search_typing())) {
+                (st.ctrl.focus_zone() == shell::FocusZone::Content || st.inv_ctrl.is_modal() ||
+                 st.inv_ctrl.search_typing() || mouse_in_ws)) {
                 const auto IL = inventory_ui::compute_inventory_layout(L.workspace, sc, L.compact);
                 static const ::alvis::bag::Catalog kEmptyCat{};
                 static const ::alvis::bag::Holdings kEmptyStk{};
@@ -2249,18 +2831,87 @@ void register_shell_module() {
                     }
                     cmd.kind = shell::CommandKind::Consumed;
                 } else {
-                    if (in.up || in.down || std::fabs(in.mouse_wheel_y) > 0.001f) {
-                        ic.select_row(ic.selected() + ((in.down || in.mouse_wheel_y < 0.f) ? 1 : -1), IL.list.visible_rows);
-                        cmd.kind = shell::CommandKind::Consumed;
-                    } else if (in.right || e.zoom_in) {
+                    if (e.tab_next) {
                         ic.cycle_category(1);
                         ic.rebuild(cat, stk, st.bag_snap.favorites, st.bag_snap.owner_names, ui::hub_english(),
                                    IL.list.visible_rows, false);
                         cmd.kind = shell::CommandKind::Consumed;
-                    } else if (e.zoom_out) {
+                    } else if (e.tab_prev) {
                         ic.cycle_category(-1);
                         ic.rebuild(cat, stk, st.bag_snap.favorites, st.bag_snap.owner_names, ui::hub_english(),
                                    IL.list.visible_rows, false);
+                        cmd.kind = shell::CommandKind::Consumed;
+                    } else if (st.inv_subzone == 1) {
+                        // Top toolbar: 0=cat, 1=filter, 2=sort, 3=search, 4=clear, 5=bulk sell
+                        if (in.left) { st.inv_sub_cursor = (st.inv_sub_cursor + 5) % 6; cmd.kind = shell::CommandKind::Consumed; }
+                        else if (in.right) { st.inv_sub_cursor = (st.inv_sub_cursor + 1) % 6; cmd.kind = shell::CommandKind::Consumed; }
+                        else if (in.down || in.cancel) { st.inv_subzone = 0; cmd.kind = shell::CommandKind::Consumed; }
+                        else if (in.confirm) {
+                            if (st.inv_sub_cursor == 0) ic.cycle_category(1);
+                            else if (st.inv_sub_cursor == 1) ic.cycle_filter();
+                            else if (st.inv_sub_cursor == 2) ic.cycle_sort();
+                            else if (st.inv_sub_cursor == 3) {
+                                ic.set_search_typing(!ic.search_typing());
+                                update_typing = true;
+                                typing_active = ic.search_typing();
+                            } else if (st.inv_sub_cursor == 4) {
+                                ic.set_search_text({});
+                                ic.set_search_typing(false);
+                                update_typing = true;
+                                typing_active = false;
+                            } else {
+                                if (ic.in_sell_flow()) ic.exit_sell_mode();
+                                else ic.enter_sell_mode(cat, stk, st.bag_snap.favorites, st.bag_snap.owner_names,
+                                                        ui::hub_english(), IL.list.visible_rows);
+                            }
+                            ic.rebuild(cat, stk, st.bag_snap.favorites, st.bag_snap.owner_names, ui::hub_english(),
+                                       IL.list.visible_rows, true);
+                            cmd.kind = shell::CommandKind::Consumed;
+                        } else if (in.up) { cmd.kind = shell::CommandKind::Consumed; }
+                    } else if (st.inv_subzone == 2) {
+                        // Right 2x2 action grid: 0=fav, 1=mark sell, 2=select all, 3=review sell
+                        int cur = std::clamp(st.inv_sub_cursor, 0, 3);
+                        if (in.cancel) { st.inv_subzone = 0; cmd.kind = shell::CommandKind::Consumed; }
+                        else if (in.left) {
+                            if (cur % 2 == 0) st.inv_subzone = 0;
+                            else st.inv_sub_cursor = cur - 1;
+                            cmd.kind = shell::CommandKind::Consumed;
+                        } else if (in.right) {
+                            if (cur % 2 == 0) st.inv_sub_cursor = cur + 1;
+                            cmd.kind = shell::CommandKind::Consumed;
+                        } else if (in.up) {
+                            if (cur >= 2) st.inv_sub_cursor = cur - 2;
+                            cmd.kind = shell::CommandKind::Consumed;
+                        } else if (in.down) {
+                            if (cur + 2 <= 3) st.inv_sub_cursor = cur + 2;
+                            cmd.kind = shell::CommandKind::Consumed;
+                        } else if (in.confirm) {
+                            if (cur == 0) {
+                                if (const uint32_t sid = ic.selected_item_id()) {
+                                    inv_cmd = inventory_ui::InventoryCommand{inventory_ui::InventoryCommandKind::ToggleFavorite, sid, {}};
+                                }
+                            } else if (cur == 1) {
+                                ic.toggle_sell_mark(ic.selected_item_id(), cat, stk, st.bag_snap.favorites);
+                            } else if (cur == 2) {
+                                ic.select_all_visible_sellable(cat, stk, st.bag_snap.favorites);
+                            } else {
+                                ic.begin_sell_review(st.bag_snap.epoch, st.bag_snap.ready, st.bag_snap.gold, cat, stk,
+                                                     st.bag_snap.favorites, in.now_sec);
+                            }
+                            ic.rebuild(cat, stk, st.bag_snap.favorites, st.bag_snap.owner_names, ui::hub_english(),
+                                       IL.list.visible_rows, true);
+                            cmd.kind = shell::CommandKind::Consumed;
+                        }
+                    } else if (in.up && (ic.rows().empty() || ic.selected() <= 0)) {
+                        st.inv_subzone = 1;
+                        st.inv_sub_cursor = 0;
+                        cmd.kind = shell::CommandKind::Consumed;
+                    } else if (in.right) {
+                        st.inv_subzone = 2;
+                        st.inv_sub_cursor = 0;
+                        cmd.kind = shell::CommandKind::Consumed;
+                    } else if (in.up || in.down || std::fabs(in.mouse_wheel_y) > 0.001f) {
+                        ic.select_row(ic.selected() + ((in.down || in.mouse_wheel_y < 0.f) ? 1 : -1), IL.list.visible_rows);
                         cmd.kind = shell::CommandKind::Consumed;
                     } else if (in.action_y) {
                         ic.cycle_filter();
@@ -2290,7 +2941,7 @@ void register_shell_module() {
             // Route P5-5 Standalone Logos Section (Explicit edit boundary, OFF by default)
             if (cmd.kind == shell::CommandKind::None && st.ctrl.active_section() == shell::Section::Logos &&
                 (st.ctrl.focus_zone() == shell::FocusZone::Content || st.logos_ctrl.is_modal() ||
-                 st.logos_gold_view.has_plan)) {
+                 st.logos_gold_view.has_plan || mouse_in_ws)) {
                 const auto LL = logos_ui::compute_logos_layout(L.workspace, sc, L.compact);
                 static const ::alvis::bag::Catalog kEmptyCat{};
                 static const ::alvis::bag::Holdings kEmptyStk{};
@@ -2323,18 +2974,35 @@ void register_shell_module() {
                     }
                 }
                 if (cmd.kind == shell::CommandKind::None && !lc.is_modal() && !st.logos_gold_view.has_plan &&
-                    (e.zoom_in || e.zoom_out)) {
+                    st.ctrl.focus_zone() == shell::FocusZone::Content && (e.tab_prev || e.tab_next)) {
                     lc.set_subtab(lc.subtab() == logos_ui::LogosSubTab::Gold ? logos_ui::LogosSubTab::Stacks
                                                                              : logos_ui::LogosSubTab::Gold);
+                    st.logos_subzone = 0;
+                    st.logos_sub_cursor = 0;
                     cmd.kind = shell::CommandKind::Consumed;
+                }
+
+                if (cmd.kind == shell::CommandKind::None && !lc.is_modal() && !st.logos_gold_view.has_plan &&
+                    st.logos_subzone == 1 && !in.mouse_click) {
+                    if (in.confirm) {
+                        toggle_boundary();
+                        cmd.kind = shell::CommandKind::Consumed;
+                    } else if (in.down || in.cancel) {
+                        st.logos_subzone = 0;
+                        cmd.kind = shell::CommandKind::Consumed;
+                    } else if (in.up || in.left || in.right) {
+                        cmd.kind = shell::CommandKind::Consumed;
+                    }
                 }
 
                 if (cmd.kind == shell::CommandKind::None && lc.subtab() == logos_ui::LogosSubTab::Gold) {
                     if (!lc.edits_unlocked()) {
-                        // Read-only boundary locked: consume attempts to edit safely without mutating anything.
-                        if (in.confirm) {
-                            lc.set_notice("Logos 修改边界已关闭，按 [Y] 显式开启后方可修改金币",
-                                          "Logos edit boundary is locked. Press [Y] to unlock.", true);
+                        if (in.up) {
+                            st.logos_subzone = 1;
+                            cmd.kind = shell::CommandKind::Consumed;
+                        } else if (in.confirm) {
+                            lc.set_notice("Logos 修改边界已关闭，按 [Y] 或向上选中开关开启后方可修改金币",
+                                          "Logos edit boundary is locked. Press [Y] or Up to unlock.", true);
                             cmd.kind = shell::CommandKind::Consumed;
                         }
                     } else {
@@ -2355,7 +3023,7 @@ void register_shell_module() {
                             }
                             cmd.kind = shell::CommandKind::Consumed;
                         } else {
-                            if (hit == 0) { logos::panel.step_digit(-1); cmd.kind = shell::CommandKind::Consumed; }
+                            if (hit == 0 || in.left) { logos::panel.step_digit(-1); cmd.kind = shell::CommandKind::Consumed; }
                             else if (hit == 1 || in.right) { logos::panel.step_digit(1); cmd.kind = shell::CommandKind::Consumed; }
                             else if (hit == 2 || in.down || in.mouse_wheel_y < -0.001f) { logos::panel.adjust_digit(-1); cmd.kind = shell::CommandKind::Consumed; }
                             else if (hit == 3 || in.up || in.mouse_wheel_y > 0.001f) { logos::panel.adjust_digit(1); cmd.kind = shell::CommandKind::Consumed; }
@@ -2382,6 +3050,7 @@ void register_shell_module() {
                             const int hit = LL.stacks_list.hit_row(in.mouse_x, in.mouse_y, lc.scroll_top(),
                                                                    static_cast<int>(lc.stack_rows().size()));
                             if (hit >= 0) {
+                                st.logos_subzone = 0;
                                 lc.select_stack_row(hit, LL.stacks_list.visible_rows, stk);
                                 handled = true;
                             } else if (ui::logic::point_in_rect(in.mouse_x, in.mouse_y, LL.minus_btn)) {
@@ -2416,12 +3085,50 @@ void register_shell_module() {
                         else if (in.confirm) stack_cmd = lc.confirm_stack_plan(st.bag_snap.epoch, st.bag_snap.ready, stk, in.now_sec);
                         cmd.kind = shell::CommandKind::Consumed;
                     } else {
-                        if (in.up || in.down || std::fabs(in.mouse_wheel_y) > 0.001f) {
-                            lc.select_stack_row(lc.selected_stack_row() + ((in.down || in.mouse_wheel_y < 0.f) ? 1 : -1),
-                                                LL.stacks_list.visible_rows, stk);
+                        if (st.logos_subzone == 2) {
+                            // Right controls: row0=[0:-, 1:step, 2:+], row1=[3:fill, 4:override], row2=[5:preview, 6:undo]
+                            int cur = std::clamp(st.logos_sub_cursor, 0, 6);
+                            if (in.cancel) { st.logos_subzone = 0; cmd.kind = shell::CommandKind::Consumed; }
+                            else if (in.left) {
+                                if (cur == 0 || cur == 3 || cur == 5) st.logos_subzone = 0;
+                                else st.logos_sub_cursor = cur - 1;
+                                cmd.kind = shell::CommandKind::Consumed;
+                            } else if (in.right) {
+                                if (cur != 2 && cur != 4 && cur != 6) st.logos_sub_cursor = cur + 1;
+                                cmd.kind = shell::CommandKind::Consumed;
+                            } else if (in.up) {
+                                if (cur <= 2) st.logos_subzone = 1;
+                                else if (cur == 3) st.logos_sub_cursor = 0;
+                                else if (cur == 4) st.logos_sub_cursor = 2;
+                                else if (cur == 5) st.logos_sub_cursor = 3;
+                                else st.logos_sub_cursor = 4;
+                                cmd.kind = shell::CommandKind::Consumed;
+                            } else if (in.down) {
+                                if (cur <= 1) st.logos_sub_cursor = 3;
+                                else if (cur == 2) st.logos_sub_cursor = 4;
+                                else if (cur == 3) st.logos_sub_cursor = 5;
+                                else if (cur == 4) st.logos_sub_cursor = 6;
+                                cmd.kind = shell::CommandKind::Consumed;
+                            } else if (in.confirm) {
+                                if (cur == 0) lc.adjust_target(-1, before, cap);
+                                else if (cur == 1) lc.cycle_step();
+                                else if (cur == 2) lc.adjust_target(1, before, cap);
+                                else if (cur == 3) lc.fill_to_native_cap(cap);
+                                else if (cur == 4) lc.toggle_override_cap(before, cap);
+                                else if (cur == 5) lc.stage_stack_preview(st.bag_snap.epoch, st.bag_snap.ready, cat, stk, cap, in.now_sec);
+                                else lc.stage_stack_undo(st.bag_snap.epoch, st.bag_snap.ready, stk, in.now_sec);
+                                cmd.kind = shell::CommandKind::Consumed;
+                            }
+                        } else if (in.up && (lc.stack_rows().empty() || lc.selected_stack_row() <= 0)) {
+                            st.logos_subzone = 1;
                             cmd.kind = shell::CommandKind::Consumed;
                         } else if (in.right) {
-                            lc.adjust_target(1, before, cap);
+                            st.logos_subzone = 2;
+                            st.logos_sub_cursor = 2; // focus '+' first for immediate adjustment
+                            cmd.kind = shell::CommandKind::Consumed;
+                        } else if (in.up || in.down || std::fabs(in.mouse_wheel_y) > 0.001f) {
+                            lc.select_stack_row(lc.selected_stack_row() + ((in.down || in.mouse_wheel_y < 0.f) ? 1 : -1),
+                                                LL.stacks_list.visible_rows, stk);
                             cmd.kind = shell::CommandKind::Consumed;
                         } else if (in.confirm) {
                             lc.stage_stack_preview(st.bag_snap.epoch, st.bag_snap.ready, cat, stk, cap, in.now_sec);
@@ -2450,6 +3157,7 @@ void register_shell_module() {
                     cmd.module_id = nullptr;
                 }
                 if (st.ctrl.active_section() != prev_sec) {
+                    st.reset_subzones();
                     st.swap.on_leave_page();
                     st.blade_edit.on_leave_page();
                     st.char_ctrl.on_leave_section();
@@ -2759,6 +3467,8 @@ void register_shell_module() {
         pdata.undo_loadout = &st.bag_snap.undo_loadout;
         pdata.loadout_ready = st.bag_snap.ready;
         pdata.loadout_epoch = st.bag_snap.epoch;
+        pdata.focus_subzone = st.presets_subzone;
+        pdata.sub_cursor = st.presets_sub_cursor;
 
         inventory_ui::InventoryViewData idata{};
         idata.ctrl = &st.inv_ctrl;
@@ -2769,6 +3479,8 @@ void register_shell_module() {
         idata.ready = st.bag_snap.ready;
         idata.catalog_ready = st.bag_snap.catalog_ready;
         idata.epoch = st.bag_snap.epoch;
+        idata.focus_subzone = st.inv_subzone;
+        idata.sub_cursor = st.inv_sub_cursor;
 
         logos_ui::LogosViewData ldata{};
         ldata.ctrl = &st.logos_ctrl;
@@ -2778,6 +3490,8 @@ void register_shell_module() {
         ldata.limits = &st.bag_snap.limits;
         ldata.bag_ready = st.bag_snap.ready;
         ldata.bag_epoch = st.bag_snap.epoch;
+        ldata.focus_subzone = st.logos_subzone;
+        ldata.sub_cursor = st.logos_sub_cursor;
 
         ShellRenderBundle bundle{};
         bundle.swap = &st.swap;
@@ -2803,6 +3517,13 @@ void register_shell_module() {
         bundle.fitting_pure_view = st.embedded_fitting_open && guide::embedded_fitting_room_pure_view();
         bundle.blade_studio_tex = st.blade_studio_tex;
         bundle.now_sec = st.last_now_sec;
+        bundle.pad_style = ui::pad_label_style_from_int(xc2::prompts::active_prompt_style());
+        bundle.form_subzone = st.form_subzone;
+        bundle.form_sub_cursor = st.form_sub_cursor;
+        bundle.blades_subzone = st.blades_subzone;
+        bundle.blades_sub_cursor = st.blades_sub_cursor;
+        bundle.field_subzone = st.field_subzone;
+        bundle.field_sub_cursor = st.field_sub_cursor;
         draw_shell_frame(c, safe_rect, alpha, st.ctrl, st.party_vm, ui::hub_english(), &bundle);
     };
     ui::register_hub_module(std::move(d));

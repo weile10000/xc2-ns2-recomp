@@ -283,6 +283,40 @@ public:
         return false;
     }
 
+    int active_count(const PartyLiveGate& gate) const {
+        int n = 0;
+        for (int i = 0; i < 3; ++i) {
+            if (gate.roster.members[static_cast<size_t>(i)] != 0u) ++n;
+        }
+        return n;
+    }
+
+    int reserve_tail_slot(const PartyLiveGate& gate) const {
+        for (int i = 3; i < static_cast<int>(gate.roster.members.size()); ++i) {
+            if (gate.roster.members[static_cast<size_t>(i)] == 0u) return i;
+        }
+        return -1;
+    }
+
+    bool stage_join_active(int reserve_slot, const PartyLiveGate& gate, double now_sec) {
+        const int act = active_count(gate);
+        if (reserve_slot < 3 || act >= 3) {
+            result_ = formation::Result::Refused;
+            return false;
+        }
+        return stage_swap(reserve_slot, act, gate, now_sec);
+    }
+
+    bool stage_move_reserve(int active_slot, const PartyLiveGate& gate, double now_sec) {
+        const int act = active_count(gate);
+        const int tail = reserve_tail_slot(gate);
+        if (active_slot < 0 || active_slot >= 3 || act <= 1 || tail < 3) {
+            result_ = formation::Result::Refused;
+            return false;
+        }
+        return stage_swap(active_slot, tail, gate, now_sec);
+    }
+
     bool can_pair(int from_slot, int to_slot, const PartyLiveGate& gate) const {
         if (!gate.editable()) return false;
         if (from_slot < 0 || to_slot < 0 || from_slot == to_slot) return false;
@@ -421,7 +455,33 @@ public:
         }
 
         // SwapPhase::Browse
+        // Rules agreed with player:
+        //   - Reserve member + [A]: if active < 3 -> stage Join Active; if active == 3 -> enter swap SelectTarget.
+        //   - Active member  + [A]: if active > 1 -> stage Move to Reserve; if active == 1 -> blocked (sole leader).
+        //   - Any member     + [X]: manual SelectTarget swap (re-order active slots or 1-for-1 replace).
+        //   - Non-leader     + [Y]: promote to slot 01 Leader.
         if (in.confirm && focused_roster_slot >= 0) {
+            if (!gate.editable()) {
+                if (gate.menu_open) result_ = formation::Result::MenuOpen;
+                return {SwapCommandKind::Consumed, {}};
+            }
+            const int act = active_count(gate);
+            if (focused_roster_slot >= 3) {
+                if (act < 3) {
+                    stage_join_active(focused_roster_slot, gate, in.now_sec);
+                } else {
+                    start_select_target(focused_roster_slot, gate, in.now_sec);
+                }
+            } else {
+                if (act > 1) {
+                    stage_move_reserve(focused_roster_slot, gate, in.now_sec);
+                } else {
+                    result_ = formation::Result::Refused;
+                }
+            }
+            return {SwapCommandKind::Consumed, {}};
+        }
+        if (in.action_x && focused_roster_slot >= 0) {
             if (gate.editable()) {
                 start_select_target(focused_roster_slot, gate, in.now_sec);
             } else if (gate.menu_open) {

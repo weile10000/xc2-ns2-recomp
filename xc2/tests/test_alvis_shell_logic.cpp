@@ -100,10 +100,16 @@ void test_gamepad_navigation_and_f2_return() {
     ctrl.handle_input(in, L, G, 1.0f, 5, kPartyFilterCount);
     EXPECT_EQ(ctrl.page_memory(Section::Party).filter, 1);
 
-    // Move Left -> focus transitions cleanly to LeftRail.
+    // Directional Left in Content must stay strictly locked in Content (Scheme 2); only B returns to LeftRail!
     in = {};
     in.now_sec = 1.3;
     in.left = true;
+    ctrl.handle_input(in, L, G, 1.0f, 5, kPartyFilterCount);
+    EXPECT_EQ(static_cast<int>(ctrl.focus_zone()), static_cast<int>(FocusZone::Content));
+
+    in = {};
+    in.now_sec = 1.35;
+    in.cancel = true;
     ctrl.handle_input(in, L, G, 1.0f, 5, kPartyFilterCount);
     EXPECT_EQ(static_cast<int>(ctrl.focus_zone()), static_cast<int>(FocusZone::LeftRail));
     EXPECT_EQ(ctrl.rail_cursor(), 0);
@@ -117,10 +123,16 @@ void test_gamepad_navigation_and_f2_return() {
     EXPECT_EQ(ctrl.page_memory(Section::Party).selected, 2);
     EXPECT_EQ(ctrl.page_memory(Section::Party).filter, 1);
 
-    // Move Right into Character content, press Confirm -> jumps to legacy "wardrobe" module!
+    // Directional Right in LeftRail must NOT leak into Content; press A/Confirm to lock into Content.
+    in = {};
+    in.now_sec = 1.45;
+    in.right = true;
+    ctrl.handle_input(in, L, G, 1.0f, 0, kPartyFilterCount);
+    EXPECT_EQ(static_cast<int>(ctrl.focus_zone()), static_cast<int>(FocusZone::LeftRail));
+
     in = {};
     in.now_sec = 1.5;
-    in.right = true;
+    in.confirm = true;
     ctrl.handle_input(in, L, G, 1.0f, 0, kPartyFilterCount);
     EXPECT_EQ(static_cast<int>(ctrl.focus_zone()), static_cast<int>(FocusZone::Content));
 

@@ -28,6 +28,8 @@ struct PresetsViewData {
     const std::optional<::alvis::loadout::Preset>* undo_loadout = nullptr;
     bool loadout_ready = false;
     uint64_t loadout_epoch = 0;
+    int focus_subzone = 0;  // 0=list, 1=top toolbar(0..3), 2=right controls
+    int sub_cursor = 0;
 };
 
 namespace detail {
@@ -57,10 +59,10 @@ inline void draw_party_presets_view(const nxrt::gfx::CanvasBuildCtx& c, const Re
                                     const PartyPresetsController& ctrl, const PartyPresetLiveGate& gate,
                                     const codex::LiveProgressSnapshot& live, const guide::world::Index* db,
                                     double now_sec, bool english, const ui::WilayAtlas* face,
-                                    const ui::WilayAtlas* mnu_face) {
+                                    const ui::WilayAtlas* mnu_face, int focus_subzone = 0, int sub_cursor = 0) {
     const auto L = compute_presets_layout(body, sc, compact);
     const float pad = (compact ? 14.f : 20.f) * sc;
-    const bool content_focus = (shell_ctrl.focus_zone() == shell::FocusZone::Content);
+    const bool content_focus = (shell_ctrl.focus_zone() == shell::FocusZone::Content) && !ctrl.is_modal();
 
     theme::draw_card(c, L.left_card, sc, alpha, true);
     theme::draw_card(c, L.right_card, sc, alpha, true);
@@ -80,12 +82,16 @@ inline void draw_party_presets_view(const nxrt::gfx::CanvasBuildCtx& c, const Re
 
     // Left toolbar buttons
     const bool has_sel = !book.empty() && ctrl.selected() >= 0 && ctrl.selected() < static_cast<int>(book.size());
-    theme::draw_pill(c, L.save_new_btn, sc, alpha, english ? "+ Save" : "+ 保存当前", false, false);
+    theme::draw_pill(c, L.save_new_btn, sc, alpha, english ? "+ Save" : "+ 保存当前", false,
+                     content_focus && focus_subzone == 1 && sub_cursor == 0);
     theme::draw_pill(c, L.overwrite_btn, sc, alpha, english ? "Overwrite" : "覆盖",
-                     ctrl.phase() == PartyPresetPhase::ConfirmOverwrite, false);
-    theme::draw_pill(c, L.dup_or_undo_btn, sc, alpha, english ? "Copy" : "复制", false, false);
+                     ctrl.phase() == PartyPresetPhase::ConfirmOverwrite,
+                     content_focus && focus_subzone == 1 && sub_cursor == 1);
+    theme::draw_pill(c, L.dup_or_undo_btn, sc, alpha, english ? "Copy" : "复制", false,
+                     content_focus && focus_subzone == 1 && sub_cursor == 2);
     theme::draw_pill(c, L.del_btn, sc, alpha, english ? "Delete" : "删除",
-                     ctrl.phase() == PartyPresetPhase::ConfirmDelete, false);
+                     ctrl.phase() == PartyPresetPhase::ConfirmDelete,
+                     content_focus && focus_subzone == 1 && sub_cursor == 3);
 
     if (!ctrl.library_ready()) {
         c.text(L.list.viewport.x, L.list.viewport.y + 12.f * sc, 15.f * sc, theme::with_alpha(theme::kAmber, alpha),
@@ -101,7 +107,7 @@ inline void draw_party_presets_view(const nxrt::gfx::CanvasBuildCtx& c, const Re
             const auto& p = book[static_cast<size_t>(idx)];
             const auto r = L.list.row_rect(vis);
             const bool sel = (idx == ctrl.selected());
-            const bool gold = sel && content_focus && !ctrl.is_modal();
+            const bool gold = sel && content_focus && focus_subzone == 0;
             if (gold) {
                 theme::draw_gold_focus_box(c, r, sc, alpha);
             } else if (sel) {
@@ -186,7 +192,8 @@ inline void draw_party_presets_view(const nxrt::gfx::CanvasBuildCtx& c, const Re
     const char* s_en[4] = {"Party / Blades / Arts", "Accessories & Aux", "Team Outfits & Skins", "Aegis & Linked Forms"};
     for (int i = 0; i < 4; ++i) {
         const std::string lbl = std::string(flags[i] ? "[+] " : "[-] ") + (english ? s_en[i] : s_zh[i]);
-        theme::draw_pill(c, L.scope_pills[static_cast<size_t>(i)], sc, alpha, lbl.c_str(), flags[i], false);
+        theme::draw_pill(c, L.scope_pills[static_cast<size_t>(i)], sc, alpha, lbl.c_str(), flags[i],
+                         content_focus && focus_subzone == 2 && sub_cursor == i);
     }
 
     // Detail list area
@@ -331,10 +338,13 @@ inline void draw_party_presets_view(const nxrt::gfx::CanvasBuildCtx& c, const Re
     // Bottom buttons on right card
     if (phase == PartyPresetPhase::Browse) {
         theme::draw_pill(c, L.primary_btn, sc, alpha, english ? "Review Restore [A]" : "预检所选配置 [A]", false,
-                         content_focus);
-        theme::draw_pill(c, L.cancel_btn, sc, alpha, english ? "Nav Rail [B]" : "返回导航 [B]", false, false);
-        theme::draw_pill(c, L.pouch_btn, sc, alpha, english ? "Review Pouch Costs" : "单独检查收纳包消耗", false, false);
-        theme::draw_pill(c, L.chip_btn, sc, alpha, english ? "Review Chip Costs" : "单独检查晶片消耗", false, false);
+                         content_focus && focus_subzone == 2 && sub_cursor == 4);
+        theme::draw_pill(c, L.cancel_btn, sc, alpha, english ? "Nav Rail [B]" : "返回导航 [B]", false,
+                         content_focus && focus_subzone == 2 && sub_cursor == 5);
+        theme::draw_pill(c, L.pouch_btn, sc, alpha, english ? "Review Pouch Costs" : "单独检查收纳包消耗", false,
+                         content_focus && focus_subzone == 2 && sub_cursor == 6);
+        theme::draw_pill(c, L.chip_btn, sc, alpha, english ? "Review Chip Costs" : "单独检查晶片消耗", false,
+                         content_focus && focus_subzone == 2 && sub_cursor == 7);
     } else if (phase == PartyPresetPhase::ConfirmOverwrite || phase == PartyPresetPhase::ConfirmDelete) {
         theme::draw_pill(c, L.primary_btn, sc, alpha,
                          phase == PartyPresetPhase::ConfirmDelete ? (english ? "Confirm Delete [A]" : "确认删除 [A]")
@@ -368,10 +378,10 @@ inline void draw_team_loadouts_view(const nxrt::gfx::CanvasBuildCtx& c, const Re
                                     const ::alvis::bag::Catalog* catalog, const ::alvis::bag::Holdings& stock,
                                     const std::optional<::alvis::loadout::Preset>& undo_loadout, bool ready,
                                     const codex::LiveProgressSnapshot& live, const guide::world::Index* db,
-                                    double now_sec, bool english) {
+                                    double now_sec, bool english, int focus_subzone = 0, int sub_cursor = 0) {
     const auto L = compute_presets_layout(body, sc, compact);
     const float pad = (compact ? 14.f : 20.f) * sc;
-    const bool content_focus = (shell_ctrl.focus_zone() == shell::FocusZone::Content);
+    const bool content_focus = (shell_ctrl.focus_zone() == shell::FocusZone::Content) && !ctrl.is_modal();
 
     theme::draw_card(c, L.left_card, sc, alpha, true);
     theme::draw_card(c, L.right_card, sc, alpha, true);
@@ -381,11 +391,14 @@ inline void draw_team_loadouts_view(const nxrt::gfx::CanvasBuildCtx& c, const Re
     c.text(L.left_card.x + pad, L.left_card.y + (compact ? 14.f : 18.f) * sc, (compact ? 17.f : 19.f) * sc,
            theme::with_alpha(theme::kWhite, alpha), lhdr.c_str());
 
-    theme::draw_pill(c, L.save_new_btn, sc, alpha, english ? "+ Snapshot" : "+ 新建快照", false, false);
-    theme::draw_pill(c, L.overwrite_btn, sc, alpha, english ? "Overwrite" : "覆盖所选", false, false);
+    theme::draw_pill(c, L.save_new_btn, sc, alpha, english ? "+ Snapshot" : "+ 新建快照", false,
+                     content_focus && focus_subzone == 1 && sub_cursor == 0);
+    theme::draw_pill(c, L.overwrite_btn, sc, alpha, english ? "Overwrite" : "覆盖所选", false,
+                     content_focus && focus_subzone == 1 && sub_cursor == 1);
     theme::draw_pill(c, L.dup_or_undo_btn, sc, alpha, english ? "Undo [Y]" : "撤销 [Y]", undo_loadout.has_value(),
-                     ctrl.phase() == LoadoutPhase::ConfirmUndo);
-    theme::draw_pill(c, L.del_btn, sc, alpha, english ? "Delete" : "删除", false, false);
+                     ctrl.phase() == LoadoutPhase::ConfirmUndo || (content_focus && focus_subzone == 1 && sub_cursor == 2));
+    theme::draw_pill(c, L.del_btn, sc, alpha, english ? "Delete" : "删除", false,
+                     content_focus && focus_subzone == 1 && sub_cursor == 3);
 
     if (loadouts.empty()) {
         c.text(L.list.viewport.x, L.list.viewport.y + 12.f * sc, 15.f * sc, theme::with_alpha(theme::kMuted, alpha),
@@ -398,7 +411,7 @@ inline void draw_team_loadouts_view(const nxrt::gfx::CanvasBuildCtx& c, const Re
             const auto& p = loadouts[static_cast<size_t>(idx)];
             const auto r = L.list.row_rect(vis);
             const bool sel = (idx == ctrl.selected());
-            const bool gold = sel && content_focus && !ctrl.is_modal();
+            const bool gold = sel && content_focus && focus_subzone == 0;
             if (gold) theme::draw_gold_focus_box(c, r, sc, alpha);
             else if (sel) theme::draw_cyan_context_box(c, r, sc, alpha);
             else theme::hline(c, r.x + 8.f * sc, r.y + r.h + 2.f * sc, r.w - 16.f * sc, 1.f * sc, theme::kHairline, alpha);
@@ -502,9 +515,9 @@ inline void draw_team_loadouts_view(const nxrt::gfx::CanvasBuildCtx& c, const Re
         theme::draw_pill(c, L.cancel_btn, sc, alpha, english ? "Cancel [B]" : "取消 [B]", false, false);
     } else {
         theme::draw_pill(c, L.primary_btn, sc, alpha, english ? "Apply Loadout [A]" : "一键应用快照 [A]",
-                         has_sel && ready, content_focus && has_sel);
+                         has_sel && ready, content_focus && focus_subzone == 2 && sub_cursor == 0);
         theme::draw_pill(c, L.cancel_btn, sc, alpha, english ? "Undo Last Swap [Y]" : "单步撤销上次换装 [Y]",
-                         undo_loadout.has_value() && ready, false);
+                         undo_loadout.has_value() && ready, content_focus && focus_subzone == 2 && sub_cursor == 1);
     }
 }
 
@@ -535,7 +548,7 @@ inline void draw_presets_workspace(const nxrt::gfx::CanvasBuildCtx& c, const Rec
         detail::draw_party_presets_view(c, body, sc, compact, alpha, shell_ctrl,
                                         data.party_ctrl ? *data.party_ctrl : kDefParty,
                                         data.party_gate ? *data.party_gate : kDefGate, live, db, now_sec, english, face,
-                                        mnu_face);
+                                        mnu_face, data.focus_subzone, data.sub_cursor);
     } else {
         detail::draw_team_loadouts_view(c, body, sc, compact, alpha, shell_ctrl,
                                         data.loadout_ctrl ? *data.loadout_ctrl : kDefLoadout,
@@ -543,7 +556,7 @@ inline void draw_presets_workspace(const nxrt::gfx::CanvasBuildCtx& c, const Rec
                                         data.equipped_slots ? *data.equipped_slots : kDefEquip, data.catalog,
                                         data.stock ? *data.stock : kDefStock,
                                         data.undo_loadout ? *data.undo_loadout : kDefUndo, data.loadout_ready, live, db,
-                                        now_sec, english);
+                                        now_sec, english, data.focus_subzone, data.sub_cursor);
     }
 }
 

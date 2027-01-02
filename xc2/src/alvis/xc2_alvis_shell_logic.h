@@ -262,6 +262,8 @@ struct ShellInput {
     bool action_x = false;
     bool action_y = false;
     bool action_l = false;
+    bool tab_prev = false;
+    bool tab_next = false;
     bool mouse_in_safe = false;
     float mouse_x = -1.f;
     float mouse_y = -1.f;
@@ -477,12 +479,9 @@ public:
             return {CommandKind::Consumed, nullptr};
         }
 
-        // 4. Gamepad / Keyboard directional & button focus routing.
-        if (in.action_l) {
-            focus_ = (focus_ == FocusZone::LeftRail) ? FocusZone::Content : FocusZone::LeftRail;
-            return {CommandKind::Consumed, nullptr};
-        }
-
+        // 4. Gamepad / Keyboard directional & button focus routing (Scheme 2 strict lock):
+        //    - LeftRail: Up/Down moves along the 6 sections + Return F2; A locks into Content; B returns to F2 top bar.
+        //    - Content: D-pad/stick stays strictly locked inside the active section; only B returns to LeftRail.
         if (focus_ == FocusZone::LeftRail) {
             if (in.up) {
                 rail_cursor_ = (std::max)(0, rail_cursor_ - 1);
@@ -492,13 +491,6 @@ public:
             if (in.down) {
                 rail_cursor_ = (std::min)(kRailItemCount - 1, rail_cursor_ + 1);
                 if (rail_cursor_ < kSectionCount) select_section(static_cast<Section>(rail_cursor_));
-                return {CommandKind::Consumed, nullptr};
-            }
-            if (in.right) {
-                if (rail_cursor_ == kRailReturnF2Index) {
-                    rail_cursor_ = static_cast<int>(active_);
-                }
-                focus_ = FocusZone::Content;
                 return {CommandKind::Consumed, nullptr};
             }
             if (in.confirm) {
@@ -517,12 +509,7 @@ public:
             return {CommandKind::None, nullptr};
         }
 
-        // FocusZone::Content
-        if (in.left) {
-            rail_cursor_ = static_cast<int>(active_);
-            focus_ = FocusZone::LeftRail;
-            return {CommandKind::Consumed, nullptr};
-        }
+        // FocusZone::Content — never escapes back to LeftRail on directional Left; only B returns to LeftRail.
         if (in.cancel) {
             rail_cursor_ = static_cast<int>(active_);
             focus_ = FocusZone::LeftRail;

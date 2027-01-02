@@ -22,6 +22,8 @@ struct InventoryViewData {
     bool ready = false;
     bool catalog_ready = false;
     uint64_t epoch = 0;
+    int focus_subzone = 0;  // 0=list, 1=top toolbar(0..5), 2=right actions(0..3)
+    int sub_cursor = 0;
 };
 
 namespace detail {
@@ -77,19 +79,21 @@ inline void draw_inventory_workspace(const nxrt::gfx::CanvasBuildCtx& c, const R
 
     const auto L = compute_inventory_layout(workspace, sc, compact);
     const float pad = (compact ? 12.f : 16.f) * sc;
-    const bool content_focus = (shell_ctrl.focus_zone() == shell::FocusZone::Content);
+    const bool content_focus = (shell_ctrl.focus_zone() == shell::FocusZone::Content) && !ctrl.is_modal();
+    const int fz = data.focus_subzone;
+    const int sc_cur = data.sub_cursor;
 
     // 1. Top Toolbar: Category | Filter | Sort | Search (Pinyin / Name / Owner) | Clear | Bulk Sell Toggle
     const auto& cat = category_info(ctrl.query().category);
     const std::string cat_lbl = (english ? "Cat: " : "分类：") + std::string(english ? cat.en : cat.zh);
     const std::string flt_lbl = (english ? "Filter: " : "筛选：") + std::string(filter_label(ctrl.query().filter, english));
     const std::string srt_lbl = (english ? "Sort: " : "排序：") + std::string(sort_label(ctrl.query().sort, english));
-    theme::draw_pill(c, L.cat_pill, sc, alpha, cat_lbl.c_str(), ctrl.query().category != 0, false);
-    theme::draw_pill(c, L.filter_pill, sc, alpha, flt_lbl.c_str(), ctrl.query().filter != ::alvis::bag::Filter::Owned, false);
-    theme::draw_pill(c, L.sort_pill, sc, alpha, srt_lbl.c_str(), ctrl.query().sort != ::alvis::bag::Sort::Id, false);
+    theme::draw_pill(c, L.cat_pill, sc, alpha, cat_lbl.c_str(), ctrl.query().category != 0, content_focus && fz == 1 && sc_cur == 0);
+    theme::draw_pill(c, L.filter_pill, sc, alpha, flt_lbl.c_str(), ctrl.query().filter != ::alvis::bag::Filter::Owned, content_focus && fz == 1 && sc_cur == 1);
+    theme::draw_pill(c, L.sort_pill, sc, alpha, srt_lbl.c_str(), ctrl.query().sort != ::alvis::bag::Sort::Id, content_focus && fz == 1 && sc_cur == 2);
 
     // Search box (highlights in cyan/gold while typing Pinyin or keywords)
-    if (ctrl.search_typing()) {
+    if (ctrl.search_typing() || (content_focus && fz == 1 && sc_cur == 3)) {
         theme::draw_gold_focus_box(c, L.search_box, sc, alpha);
     } else {
         theme::fill_rect(c, L.search_box, 0x0A1B32D8u, 0x061224E0u, alpha, theme::kCyanSoft, 6.f * sc, 1.1f * sc);
@@ -104,13 +108,13 @@ inline void draw_inventory_workspace(const nxrt::gfx::CanvasBuildCtx& c, const R
            theme::with_alpha(ctrl.query().text.empty() && !ctrl.search_typing() ? theme::kDim : theme::kWhite, alpha),
            srch_txt.c_str());
 
-    theme::draw_pill(c, L.clear_search_btn, sc, alpha, english ? "Clr" : "清空", false, false);
+    theme::draw_pill(c, L.clear_search_btn, sc, alpha, english ? "Clr" : "清空", false, content_focus && fz == 1 && sc_cur == 4);
     const std::string sell_btn_lbl =
         ctrl.in_sell_flow()
             ? (english ? "Exit Bulk Sell" : "退出批量清仓")
             : (english ? "Bulk Sell (50%)" : "批量清仓卖出");
     theme::draw_pill(c, L.sell_mode_btn, sc, alpha, sell_btn_lbl.c_str(), ctrl.in_sell_flow(),
-                     ctrl.phase() == InventoryPhase::SellReview);
+                     ctrl.phase() == InventoryPhase::SellReview || (content_focus && fz == 1 && sc_cur == 5));
 
     // 2. Left High-Density Long List
     theme::draw_card(c, L.left_card, sc, alpha, true);
@@ -144,7 +148,7 @@ inline void draw_inventory_workspace(const nxrt::gfx::CanvasBuildCtx& c, const R
             const auto& st = ::alvis::bag::lookup(stock, id);
             const auto r = L.list.row_rect(vis);
             const bool sel = (idx == ctrl.selected());
-            const bool gold = sel && content_focus && !ctrl.is_modal();
+            const bool gold = sel && content_focus && fz == 0;
             const bool is_fav = favs.contains(id);
             const bool is_sell = ctrl.sell_marked().contains(id);
 
@@ -343,16 +347,18 @@ inline void draw_inventory_workspace(const nxrt::gfx::CanvasBuildCtx& c, const R
     const bool is_marked = sel_id && ctrl.sell_marked().contains(sel_id);
     theme::draw_pill(c, L.fav_btn, sc, alpha,
                      is_fav ? (english ? "Unfavorite [X]" : "取消收藏 [X]") : (english ? "Favorite [X]" : "加入收藏 [X]"),
-                     is_fav, false);
+                     is_fav, content_focus && fz == 2 && sc_cur == 0);
     theme::draw_pill(c, L.mark_sell_btn, sc, alpha,
                      is_marked ? (english ? "Unmark Sell [A]" : "移出清仓 [A]")
                                : (english ? "Mark for Sell [A]" : "标记清仓 [A]"),
-                     is_marked, false);
-    theme::draw_pill(c, L.select_all_btn, sc, alpha, english ? "Mark Visible Spare" : "全选当前可售", false, false);
+                     is_marked, content_focus && fz == 2 && sc_cur == 1);
+    theme::draw_pill(c, L.select_all_btn, sc, alpha, english ? "Mark Visible Spare" : "全选当前可售", false,
+                     content_focus && fz == 2 && sc_cur == 2);
     const std::string rev_lbl =
         (english ? "Review Sell (" : "复核清仓 (") + std::to_string(ctrl.sell_marked().size()) + ")";
     theme::draw_pill(c, L.review_sell_btn, sc, alpha, rev_lbl.c_str(),
-                     !ctrl.sell_marked().empty(), !ctrl.sell_marked().empty() && ctrl.in_sell_flow());
+                     !ctrl.sell_marked().empty(),
+                     (!ctrl.sell_marked().empty() && ctrl.in_sell_flow()) || (content_focus && fz == 2 && sc_cur == 3));
 }
 
 }  // namespace xc2::alvis::inventory_ui

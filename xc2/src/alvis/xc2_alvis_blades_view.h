@@ -160,10 +160,11 @@ inline void draw_blades_subview(const nxrt::gfx::CanvasBuildCtx& c, const Rect2D
                                 const guide::world::Index* db, const std::vector<guide::blades::Row>& rows,
                                 const std::vector<BladeActionOption>& actions, double now_sec, bool en,
                                 const ui::WilayAtlas* face, const ui::WilayAtlas* mnu_face,
-                                uint64_t studio_tex_handle = 0) {
+                                uint64_t studio_tex_handle = 0, int focus_subzone = 0, int sub_cursor = 0) {
     const auto B = compute_blades_layout(body, sc, compact);
     const float pad = (compact ? 14.f : 20.f) * sc;
     const uint16_t did = edit.active_driver();
+    const bool content_focus = (ctrl.focus_zone() == shell::FocusZone::Content) && !edit.is_modal();
 
     theme::draw_card(c, B.left_card, sc, alpha, true);
     const bool picking = (edit.phase() == BladeEditPhase::PickSlot && edit.staged_plan().has_value());
@@ -174,7 +175,7 @@ inline void draw_blades_subview(const nxrt::gfx::CanvasBuildCtx& c, const Rect2D
 
     // Driver selector pill + Driver class.
     const std::string drv_lbl = detail::resolve_driver_name(did, en) + "  [Y]";
-    theme::draw_pill(c, B.driver_pill, sc, alpha, drv_lbl.c_str(), true, false);
+    theme::draw_pill(c, B.driver_pill, sc, alpha, drv_lbl.c_str(), true, content_focus && focus_subzone == 3);
 
     if (db) {
         if (const auto dit = snap.driver_status.find(did); dit != snap.driver_status.end()) {
@@ -199,7 +200,8 @@ inline void draw_blades_subview(const nxrt::gfx::CanvasBuildCtx& c, const Rect2D
             cand.to = static_cast<unsigned>(i);
             pick_valid = cand.valid();
         }
-        const bool gold_slot = picking && pick_valid && edit.slot_cursor() == static_cast<unsigned>(i);
+        const bool gold_slot = (picking && pick_valid && edit.slot_cursor() == static_cast<unsigned>(i)) ||
+                               (content_focus && focus_subzone == 2 && sub_cursor == i);
         const bool cyan_slot = picking ? pick_valid : (!bid && !locked) || is_lead;
 
         if (gold_slot) theme::draw_gold_focus_box(c, sr, sc, alpha);
@@ -229,12 +231,14 @@ inline void draw_blades_subview(const nxrt::gfx::CanvasBuildCtx& c, const Rect2D
     const auto& flt = edit.filter();
     const char* scope_names[] = {en ? "All" : "全部", en ? "Candidates" : "候选",
                                  en ? "Engaged" : "已配置", en ? "Idle" : "未配置"};
-    theme::draw_pill(c, B.filter_pills[0], sc, alpha, scope_names[flt.scope % 4], flt.scope == 0, false);
+    theme::draw_pill(c, B.filter_pills[0], sc, alpha, scope_names[flt.scope % 4], flt.scope == 0,
+                     content_focus && focus_subzone == 1 && sub_cursor == 0);
     theme::draw_pill(c, B.filter_pills[1], sc, alpha,
-                     flt.role ? detail::role_lbl(flt.role, en) : (en ? "Role" : "定位"), flt.role != 0, false);
+                     flt.role ? detail::role_lbl(flt.role, en) : (en ? "Role" : "定位"), flt.role != 0,
+                     content_focus && focus_subzone == 1 && sub_cursor == 1);
     theme::draw_pill(c, B.filter_pills[2], sc, alpha,
                      flt.element ? party_ui::element_label(flt.element, en) : (en ? "Element" : "属性"),
-                     flt.element != 0, false);
+                     flt.element != 0, content_focus && focus_subzone == 1 && sub_cursor == 2);
 
     // Table headers.
     const float th_y = B.filter_pills[0].y + B.filter_pills[0].h + 8.f * sc;
@@ -260,7 +264,7 @@ inline void draw_blades_subview(const nxrt::gfx::CanvasBuildCtx& c, const Rect2D
             const auto& r = rows[static_cast<size_t>(idx)];
             const auto rr = B.list.row_rect(vis);
             const bool is_sel = (idx == sel);
-            const bool is_gold = is_sel && ctrl.focus_zone() == shell::FocusZone::Content && !edit.is_modal();
+            const bool is_gold = is_sel && content_focus && focus_subzone == 0;
 
             if (is_gold) theme::draw_gold_focus_box(c, rr, sc, alpha);
             else if (is_sel) theme::draw_cyan_context_box(c, rr, sc, alpha);
@@ -521,10 +525,11 @@ inline void draw_blades_subview(const nxrt::gfx::CanvasBuildCtx& c, const Rect2D
     const int n_act = (std::min)(static_cast<int>(actions.size()), 5);
     for (int i = 0; i < n_act; ++i) {
         const auto& opt = actions[static_cast<size_t>(i)];
-        const bool focused = (i == edit.action_cursor()) && opt.enabled;
+        const bool gold_act = content_focus && focus_subzone == 4 && (i == edit.action_cursor());
+        const bool ctx_act = !gold_act && (i == edit.action_cursor());
         theme::draw_pill(c, B.action_pills[static_cast<size_t>(i)], sc,
                          opt.enabled ? alpha : alpha * 0.42f, blade_action_label(opt.plan, en),
-                         !opt.enabled && i == edit.action_cursor(), focused);
+                         ctx_act, gold_act);
         if (!opt.enabled && !block_msg) block_msg = block_reason_label(opt.block, en);
     }
     const char* res_msg = party_ui::result_message(edit.last_result(), en);
@@ -696,9 +701,11 @@ inline void draw_field_skills_subview(const nxrt::gfx::CanvasBuildCtx& c, const 
                                       float alpha, const shell::ShellController& ctrl, const FieldSkillsState& fs,
                                       const guide::field::Report& report, const std::vector<uint32_t>& skill_ids,
                                       const std::vector<guide::FieldLink>& links,
-                                      const codex::LiveProgressSnapshot& snap, const guide::world::Index* db, bool en) {
+                                      const codex::LiveProgressSnapshot& snap, const guide::world::Index* db, bool en,
+                                      int focus_subzone = 0, int sub_cursor = 0) {
     const auto F = compute_field_layout(body, sc, compact);
     const float pad = (compact ? 14.f : 20.f) * sc;
+    const bool content_focus = (ctrl.focus_zone() == shell::FocusZone::Content);
     theme::draw_card(c, F.left_card, sc, alpha, true);
     theme::draw_card(c, F.right_card, sc, alpha, true);
 
@@ -708,7 +715,8 @@ inline void draw_field_skills_subview(const nxrt::gfx::CanvasBuildCtx& c, const 
     const char* modes[] = {en ? "Owned" : "持有", en ? "Owned Gaps" : "持有缺口", en ? "All Checks" : "全表"};
     for (int i = 0; i < 3; ++i) {
         theme::draw_pill(c, F.mode_pills[static_cast<size_t>(i)], sc, alpha, modes[i],
-                         i == static_cast<int>(fs.mode), false);
+                         i == static_cast<int>(fs.mode),
+                         content_focus && !fs.showing_links && focus_subzone == 1 && sub_cursor == i);
     }
 
     char stat_line[128];
@@ -736,7 +744,7 @@ inline void draw_field_skills_subview(const nxrt::gfx::CanvasBuildCtx& c, const 
             const auto& sk = report.skills.at(sid);
             const auto rr = F.list.row_rect(vis);
             const bool is_sel = (idx == sel);
-            const bool is_gold = is_sel && ctrl.focus_zone() == shell::FocusZone::Content && !fs.showing_links;
+            const bool is_gold = is_sel && content_focus && !fs.showing_links && focus_subzone == 0;
 
             if (is_gold) theme::draw_gold_focus_box(c, rr, sc, alpha);
             else if (is_sel) theme::draw_cyan_context_box(c, rr, sc, alpha);

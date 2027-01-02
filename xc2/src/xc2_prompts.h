@@ -27,6 +27,9 @@ bool swap_confirm_active();
 // here, so a gamepad user never sees a different context than before.
 bool keyboard_style_active();
 
+// Active effective prompt style (0=Switch, 1=Xbox, 2=PlayStation, 3=Keyboard) for HUD / QuickHub / Alvis button hints.
+int active_prompt_style();
+
 // Which device the player used last, for [prompts] style = auto: 1 keyboard/mouse, 2 pad. The play layer tracks this itself, but only
 // from its own frame hook, which this game does not have - so without this the style would stay "keyboard" for the whole session.
 void note_last_device(int device);

@@ -137,29 +137,46 @@ inline void draw_swap_review(const nxrt::gfx::CanvasBuildCtx& c, const shell::Sh
         y += row_h + row_gap;
     }
 
-    // Right Card: Swap Pair Banner + Impact Summary + Countdown + Pinned Confirm/Cancel.
+    // Right Card: Swap / Join / Reserve Pair Banner + Impact Summary + Countdown + Pinned Confirm/Cancel.
     theme::draw_card(c, G.right_card, sc, alpha, true);
     const uint16_t id_a = before[plan.from];
     const uint16_t id_b = before[plan.to];
+    const bool is_join = (id_b == 0u && plan.from >= 3u && plan.to < 3u);
+    const bool is_leave = (id_b == 0u && plan.from < 3u && plan.to >= 3u);
+    const char* hdr_txt = is_join  ? (english ? "/ Join Active Party · Unapplied" : "/ 加入出战队列 · 未应用")
+                        : is_leave ? (english ? "/ Move to Reserve · Unapplied" : "/ 转为待命 · 未应用")
+                                   : (english ? "/ Swap Impact · Unapplied" : "/ 换位影响 · 未应用");
     c.text(G.right_card.x + pad, G.right_card.y + (L.compact ? 16.f : 20.f) * sc,
-           (L.compact ? 18.f : 21.f) * sc, theme::with_alpha(theme::kGoldBright, alpha),
-           english ? "/ Swap Impact · Unapplied" : "/ 换位影响 · 未应用");
+           (L.compact ? 18.f : 21.f) * sc, theme::with_alpha(theme::kGoldBright, alpha), hdr_txt);
 
     const float pair_y = G.right_card.y + (L.compact ? 50.f : 60.f) * sc;
     const float pair_sz = (L.compact ? 64.f : 78.f) * sc;
     const Rect2D pa{G.right_card.x + pad, pair_y, pair_sz, pair_sz};
     const Rect2D pb{G.right_card.x + G.right_card.w - pad - pair_sz, pair_y, pair_sz, pair_sz};
     theme::draw_portrait(c, face, mnu_face, id_a, pa, sc, alpha, theme::kCyan);
-    theme::draw_portrait(c, face, mnu_face, id_b, pb, sc, alpha, theme::kGold);
+    if (id_b != 0u) {
+        theme::draw_portrait(c, face, mnu_face, id_b, pb, sc, alpha, theme::kGold);
+    } else {
+        theme::fill_rect(c, pb, is_join ? 0x10394FD8u : 0x262014D8u, 0x071524E0u, alpha,
+                         is_join ? theme::kMint : theme::kAmber, 10.f * sc, 1.5f * sc);
+        const char* badge = is_join ? (english ? "ACTIVE" : "出战") : (english ? "RESERVE" : "待命");
+        float bw = 0.f, bh = 0.f;
+        c.measure_text(16.f * sc, badge, &bw, &bh);
+        c.text(pb.x + (pb.w - bw) * 0.5f, pb.y + (pb.h - bh) * 0.5f, 16.f * sc,
+               theme::with_alpha(is_join ? theme::kMint : theme::kAmber, alpha), badge);
+    }
 
-    const std::string pair_title = driver_label(vm, id_a, english) + "  <->  " + driver_label(vm, id_b, english);
+    const std::string pair_title =
+        is_join  ? (driver_label(vm, id_a, english) + (english ? "  ->  Active" : "  ->  加入出战"))
+      : is_leave ? (driver_label(vm, id_a, english) + (english ? "  ->  Reserve" : "  ->  转为待命"))
+                 : (driver_label(vm, id_a, english) + "  <->  " + driver_label(vm, id_b, english));
     float ptw = 0.f, pth = 0.f;
     c.measure_text((L.compact ? 18.f : 21.f) * sc, pair_title.c_str(), &ptw, &pth);
     const float mid_x = G.right_card.x + G.right_card.w * 0.5f;
     c.text(mid_x - ptw * 0.5f, pair_y + 10.f * sc, (L.compact ? 18.f : 21.f) * sc,
            theme::with_alpha(theme::kWhite, alpha), pair_title.c_str());
 
-    const std::string new_leader = (english ? "New Leader: " : "换位后队长：") + driver_label(vm, after[0], english);
+    const std::string new_leader = (english ? "Leader After: " : "变更后队长：") + driver_label(vm, after[0], english);
     float nlw = 0.f, nlh = 0.f;
     c.measure_text(14.5f * sc, new_leader.c_str(), &nlw, &nlh);
     c.text(mid_x - nlw * 0.5f, pair_y + 42.f * sc, 14.5f * sc,
@@ -218,12 +235,31 @@ inline void draw_swap_review(const nxrt::gfx::CanvasBuildCtx& c, const shell::Sh
 
 }  // namespace detail
 
+inline std::array<Rect2D, 3> compute_engaged_blade_slots(const shell::ShellLayout& L,
+                                                         const shell::PartyPanelGeometry& G, float sc) {
+    const float pad = (L.compact ? 14.f : 20.f) * sc;
+    const float hero_y = G.right_card.y + (L.compact ? 54.f : 64.f) * sc;
+    const float hero_sz = (L.compact ? 84.f : 104.f) * sc;
+    const float div_y = hero_y + hero_sz + (L.compact ? 14.f : 20.f) * sc;
+    const float slot_top = div_y + (L.compact ? 38.f : 46.f) * sc;
+    const float slot_h = (L.compact ? 56.f : 64.f) * sc;
+    const float slot_gap = (L.compact ? 8.f : 10.f) * sc;
+    std::array<Rect2D, 3> out{};
+    for (int b = 0; b < 3; ++b) {
+        out[static_cast<size_t>(b)] = {G.right_card.x + pad,
+                                       slot_top + static_cast<float>(b) * (slot_h + slot_gap),
+                                       G.right_card.w - pad * 2.f, slot_h};
+    }
+    return out;
+}
+
 inline void draw_party_page(const nxrt::gfx::CanvasBuildCtx& c, const shell::ShellLayout& L,
                             const shell::PartyPanelGeometry& G, float sc, float alpha,
                             const shell::ShellController& ctrl, const shell::PartyViewModel& vm,
                             const PartySwapController& swap, const PartyLiveGate& gate,
                             const PartyImpactSummary& impact, double now_sec, bool english,
-                            const ui::WilayAtlas* face, const ui::WilayAtlas* mnu_face) {
+                            const ui::WilayAtlas* face, const ui::WilayAtlas* mnu_face,
+                            int focus_subzone = 0, int sub_cursor = 0) {
     if (swap.phase() == SwapPhase::Review && swap.staged_plan()) {
         detail::draw_swap_review(c, L, G, sc, alpha, vm, swap, impact, now_sec, english, face, mnu_face);
         return;
@@ -257,10 +293,12 @@ inline void draw_party_page(const nxrt::gfx::CanvasBuildCtx& c, const shell::She
     c.text(G.left_card.x + G.left_card.w - pad - cw, G.left_card.y + (L.compact ? 19.f : 24.f) * sc,
            14.f * sc, theme::with_alpha(theme::kCyan, alpha), count_buf);
 
+    const bool content_focus = (ctrl.focus_zone() == shell::FocusZone::Content);
     for (int f = 0; f < shell::kPartyFilterCount; ++f) {
         const auto pr = shell::compute_filter_pill(G.filter_bar, f, shell::kPartyFilterCount, sc);
+        const bool pill_gold = content_focus && !picking_target && focus_subzone == 1 && sub_cursor == f;
         theme::draw_pill(c, pr, sc, alpha, shell::party_filter_label(static_cast<shell::PartyFilter>(f), english),
-                         f == static_cast<int>(filter), false);
+                         f == static_cast<int>(filter), pill_gold);
     }
 
     if (total == 0) {
@@ -285,7 +323,7 @@ inline void draw_party_page(const nxrt::gfx::CanvasBuildCtx& c, const shell::She
             const auto& row = vm.rows[static_cast<size_t>(visible_ids[static_cast<size_t>(list_idx)])];
             const auto rr = G.list.row_rect(vis);
             const bool is_sel = (list_idx == selected);
-            const bool is_gold_focus = is_sel && ctrl.focus_zone() == shell::FocusZone::Content;
+            const bool is_gold_focus = is_sel && content_focus && (picking_target || focus_subzone == 0);
             const bool is_source = picking_target && row.roster_slot == swap.source_slot();
             const bool valid_target = picking_target && !is_source &&
                                       swap.can_pair(swap.source_slot(), row.roster_slot, gate);
@@ -419,17 +457,16 @@ inline void draw_party_page(const nxrt::gfx::CanvasBuildCtx& c, const shell::She
         c.text(G.right_card.x + pad, div_y + (L.compact ? 10.f : 14.f) * sc, 16.f * sc,
                theme::with_alpha(theme::kCyan, alpha), english ? "/ Engaged Blades" : "/ 同调异刃槽位");
 
-        const float slot_top = div_y + (L.compact ? 38.f : 46.f) * sc;
-        const float slot_h = (L.compact ? 56.f : 64.f) * sc;
-        const float slot_gap = (L.compact ? 8.f : 10.f) * sc;
+        const auto blade_rects = compute_engaged_blade_slots(L, G, sc);
         for (int b = 0; b < 3; ++b) {
-            const Rect2D sr{G.right_card.x + pad, slot_top + static_cast<float>(b) * (slot_h + slot_gap),
-                            G.right_card.w - pad * 2.f, slot_h};
+            const Rect2D& sr = blade_rects[static_cast<size_t>(b)];
             const uint16_t bid = sel.blades[static_cast<size_t>(b)];
             const bool is_lead = bid && (bid == sel.lead_blade_id || (sel.lead_blade_id == 0 && b == 0));
             const bool locked = !bid && (b >= static_cast<int>(vm.unlocked_blade_slots));
+            const bool is_gold_blade = content_focus && !picking_target && focus_subzone == 2 && sub_cursor == b;
 
-            if (is_lead) theme::draw_cyan_context_box(c, sr, sc, alpha);
+            if (is_gold_blade) theme::draw_gold_focus_box(c, sr, sc, alpha);
+            else if (is_lead) theme::draw_cyan_context_box(c, sr, sc, alpha);
             else theme::fill_rect(c, sr, 0x0C2038C8u, 0x081628D4u, alpha,
                                   locked ? 0x3D556B66u : 0x4B82A666u, 8.f * sc, 1.1f * sc);
 
@@ -490,11 +527,32 @@ inline void draw_party_page(const nxrt::gfx::CanvasBuildCtx& c, const shell::She
             (english ? " · Choose partner [A] or Cancel [B]" : " · 选择另一名成员 [A] 进入对比，或 [B] 取消");
         c.text(banner.x + 14.f * sc, banner.y + 13.f * sc, 14.f * sc, theme::with_alpha(theme::kCyan, alpha), tip.c_str());
     } else {
-        const char* hint = gate.editable()
-                               ? (english ? "[A] Pick swap source   ·   [Y] Promote to Leader"
-                                          : "[A] 选为换位起点   ·   [Y] 设为队长（槽位 01）")
-                               : (english ? "Read-only preview. Party swap unlocks in base-game field exploration."
-                                          : "只读预览。进入本篇大地图自由探索后可直接换位并对比影响。");
+        const char* hint = nullptr;
+        if (!gate.editable()) {
+            hint = english ? "Read-only preview. Party edits unlock in base-game field exploration."
+                           : "只读预览。进入本篇大地图自由探索后可编成出战、待命或换位。";
+        } else if (focus_subzone == 2) {
+            hint = english ? "[A] Manage in Party > Blades   ·   [X] Blade Detail   ·   [Left] Back to Roster"
+                           : "[A] 前往队伍→异刃管理   ·   [X] 查看异刃详情   ·   [←] 返回成员列表";
+        } else if (selected >= 0) {
+            const auto& row = vm.rows[static_cast<size_t>(visible_ids[static_cast<size_t>(selected)])];
+            const int act = swap.active_count(gate);
+            if (!row.active) {
+                hint = act < 3 ? (english ? "[A] Join Active   ·   [X] Swap   ·   [Y] Leader   ·   [Right] Blades"
+                                          : "[A] 加入出战   ·   [X] 换位   ·   [Y] 设为队长   ·   [→] 选异刃")
+                               : (english ? "[A] Swap into Party (Full)   ·   [Y] Leader   ·   [Right] Blades"
+                                          : "[A] 与出战成员交换（满3人） · [Y] 设为队长 · [→] 选异刃");
+            } else if (act > 1) {
+                hint = english ? "[A] Move to Reserve   ·   [X] Swap   ·   [Y] Leader   ·   [Right] Blades"
+                               : "[A] 转为待命   ·   [X] 换位   ·   [Y] 设为队长   ·   [→] 选异刃";
+            } else {
+                hint = english ? "Sole active Driver (locked as Leader)   ·   [X] Swap   ·   [Right] Blades"
+                               : "仅剩 1 人出战（不可待命 · 锁定队长） · [X] 换位 · [→] 选异刃";
+            }
+        } else {
+            hint = english ? "[A] Active/Reserve   ·   [X] Swap   ·   [Y] Leader"
+                           : "[A] 出战/待命   ·   [X] 换位   ·   [Y] 设为队长";
+        }
         c.text(banner.x + 4.f * sc, banner.y + 14.f * sc, 13.5f * sc, theme::with_alpha(theme::kDim, alpha), hint);
     }
 }

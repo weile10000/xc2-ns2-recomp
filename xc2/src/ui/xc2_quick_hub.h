@@ -26,7 +26,9 @@ struct HubInputEvent {
     bool cancel = false;    // Gamepad B / Esc
     bool action_x = false;  // Gamepad X / N
     bool action_y = false;  // Gamepad Y / Delete
-    bool action_l = false;  // L / Lock / Toggle helper (keyboard L / Pad StickR)
+    bool action_l = false;  // L / Lock / Toggle helper (keyboard L / Pad Minus)
+    bool tab_prev = false;  // Gamepad L/LB/L1 / Keyboard Q (forwarded to locked module for flat sub-tabs)
+    bool tab_next = false;  // Gamepad R/RB/R1 / Keyboard E/Tab (forwarded to locked module for flat sub-tabs)
     bool mouse_in_safe = false;
     float mouse_x = -1.f;   // canvas pixels inside safe_rect (valid iff mouse_in_safe)
     float mouse_y = -1.f;
@@ -64,6 +66,10 @@ struct HubModuleDesc {
 
     std::function<void()> on_open;
     std::function<void()> on_close;
+    // Optional focus-lock hooks: called when the user locks into the module from the F2 top bar
+    // (by_mouse = true when triggered by clicking directly into the module body) or unlocks back to the top bar.
+    std::function<void(bool by_mouse)> on_lock;
+    std::function<void()> on_unlock;
     // Returns true if the module handled `cancel` internally (e.g. dismissed a confirmation dialog).
     std::function<bool(const HubInputEvent&, const nxrt::gfx::RectF& body_rect, float scale)> on_input;
     // Called every frame on the present thread (even while closed, so background tasks like Auto-Save can tick!).
@@ -119,6 +125,7 @@ bool quick_hub_enabled();
 bool legacy_appearance_ui();
 void set_fitting_unavailable(bool unavailable);
 bool quick_hub_open();
+bool quick_hub_locked();
 void close_quick_hub();
 
 // Registers a module tab in Quick Hub (safe to call before or after init_quick_hub).

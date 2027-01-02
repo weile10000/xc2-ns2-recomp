@@ -59,10 +59,10 @@ void test_swap_1_4_leader_and_cancel_zero_write() {
     const ReviewButtons btns = compute_review_buttons({1000.f, 100.f, 800.f, 800.f}, 1.0f, false);
     PartySwapController ctrl;
 
-    // 1. Confirm on slot 0 (Rex) enters SelectTarget.
+    // 1. Confirm on active slot 0 (Rex, with 3 active) stages Move to Reserve; X enters manual SelectTarget.
     shell::ShellInput in{};
     in.now_sec = 1.0;
-    in.confirm = true;
+    in.action_x = true;
     auto cmd = ctrl.handle_party_action(in, gate, 0, btns);
     EXPECT_EQ(static_cast<int>(cmd.kind), static_cast<int>(SwapCommandKind::Consumed));
     EXPECT_EQ(static_cast<int>(ctrl.phase()), static_cast<int>(SwapPhase::SelectTarget));
@@ -78,13 +78,14 @@ void test_swap_1_4_leader_and_cancel_zero_write() {
     EXPECT_EQ(static_cast<int>(ctrl.phase()), static_cast<int>(SwapPhase::Browse));
     EXPECT_EQ(ctrl.submit_count(), 0u);
 
-    // 3. Re-select slot 0 -> pair with slot 3 (Morag) -> Review with correct new Leader (Morag = 6).
+    // 3. Reserve member + Confirm when party is full (3 active) enters SelectTarget; pair with slot 0 -> Review!
     in = {};
     in.now_sec = 3.0;
     in.confirm = true;
-    ctrl.handle_party_action(in, gate, 0, btns);
-    in.now_sec = 4.0;
     ctrl.handle_party_action(in, gate, 3, btns);
+    EXPECT_EQ(static_cast<int>(ctrl.phase()), static_cast<int>(SwapPhase::SelectTarget));
+    in.now_sec = 4.0;
+    ctrl.handle_party_action(in, gate, 0, btns);
     EXPECT_EQ(static_cast<int>(ctrl.phase()), static_cast<int>(SwapPhase::Review));
     EXPECT_TRUE(ctrl.staged_plan().has_value());
     const auto after = ctrl.staged_plan()->target();
@@ -103,7 +104,48 @@ void test_swap_1_4_leader_and_cancel_zero_write() {
     EXPECT_TRUE(!ctrl.staged_plan().has_value());
     EXPECT_EQ(ctrl.submit_count(), 0u);
 
-    // 5. Quick Promote to Leader via Y on slot 3 (Morag) stages 3 <-> 0 directly.
+    // 5. Active member + Confirm when active > 1 stages Move to Reserve (compacting active slots left).
+    in = {};
+    in.now_sec = 7.5;
+    in.confirm = true;
+    cmd = ctrl.handle_party_action(in, gate, 1, btns);
+    EXPECT_EQ(static_cast<int>(ctrl.phase()), static_cast<int>(SwapPhase::Review));
+    EXPECT_TRUE(ctrl.staged_plan().has_value());
+    const auto after_leave = ctrl.staged_plan()->target();
+    EXPECT_EQ(after_leave[0], 1u);
+    EXPECT_EQ(after_leave[1], 4u);
+    EXPECT_EQ(after_leave[2], 0u);
+    EXPECT_EQ(after_leave[5], 2u);
+    in = {};
+    in.now_sec = 7.6;
+    in.cancel = true;
+    ctrl.handle_party_action(in, gate, 1, btns);
+
+    // 6. When only 1 active member remains, Confirm on slot 0 is refused, while Confirm on reserve stages Join Active!
+    auto solo = gate;
+    solo.roster.members = {6, 0, 0, 1, 2, 4, 3, 0, 0, 0};
+    solo.roster.leader_id = 6;
+    in = {};
+    in.now_sec = 7.7;
+    in.confirm = true;
+    ctrl.handle_party_action(in, solo, 0, btns);
+    EXPECT_EQ(static_cast<int>(ctrl.phase()), static_cast<int>(SwapPhase::Browse));
+    EXPECT_EQ(static_cast<int>(ctrl.last_result()), static_cast<int>(xc2::formation::Result::Refused));
+
+    ctrl.handle_party_action(in, solo, 3, btns);  // Rex in reserve joins active slot 1!
+    EXPECT_EQ(static_cast<int>(ctrl.phase()), static_cast<int>(SwapPhase::Review));
+    EXPECT_TRUE(ctrl.staged_plan().has_value());
+    const auto after_join = ctrl.staged_plan()->target();
+    EXPECT_EQ(after_join[0], 6u);
+    EXPECT_EQ(after_join[1], 1u);
+    EXPECT_EQ(after_join[2], 0u);
+    EXPECT_EQ(after_join[3], 2u);  // reserve compacted left!
+    in = {};
+    in.now_sec = 7.8;
+    in.cancel = true;
+    ctrl.handle_party_action(in, solo, 3, btns);
+
+    // 7. Quick Promote to Leader via Y on slot 3 (Morag) stages 3 <-> 0 directly.
     in = {};
     in.now_sec = 8.0;
     in.action_y = true;

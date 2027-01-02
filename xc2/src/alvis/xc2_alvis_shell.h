@@ -16,6 +16,7 @@
 #include "nxrt/overlay_canvas.h"
 #include "ui/xc2_fitting_room.h"
 #include "ui/xc2_guide.h"
+#include "ui/xc2_pad_labels.h"
 #pragma pop_macro("max")
 #pragma pop_macro("min")
 
@@ -49,6 +50,13 @@ struct ShellRenderBundle {
     std::function<void(const nxrt::gfx::CanvasBuildCtx&, const nxrt::gfx::RectF&, float)> draw_fitting_override;
     uint64_t blade_studio_tex = 0;
     double now_sec = 0.0;
+    ui::PadLabelStyle pad_style = ui::PadLabelStyle::Switch;
+    int form_subzone = 0;
+    int form_sub_cursor = 0;
+    int blades_subzone = 0;
+    int blades_sub_cursor = 0;
+    int field_subzone = 0;
+    int field_sub_cursor = 0;
 };
 
 // Registers the full-bleed Alvis P5 common framework module ("alvis_shell") with Quick Hub.

@@ -416,7 +416,11 @@ bool WorldPanel::input(const Event &e, Rect r, float s) {
     }
 
     if (!vp.pure_view()) {
-        if (e.action_l) {
+        if (e.tab_prev) {
+            switch_mode(ui::studio_logic::next_codex_mode(mode, -1));
+            return false;
+        }
+        if (e.tab_next || e.action_l) {
             switch_mode(ui::studio_logic::next_codex_mode(mode, 1));
             return false;
         }

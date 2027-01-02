@@ -5024,6 +5024,13 @@ struct StandaloneWardrobePanel {
             focus_current_character(false);
             return false;
         }
+        if (e.tab_prev || e.tab_next) {
+            filter_tab = (filter_tab + (e.tab_next ? 1 : 5)) % 6;
+            user_picked_tab = true;
+            rebuild_roster();
+            focus_current_character(false);
+            return false;
+        }
         for (int ti = 0; ti < 6; ++ti) {
             if (hit_click(e, w.filter_tabs[static_cast<size_t>(ti)]) ||
                 (e.action_l && ti == ((filter_tab + 1) % 6))) {

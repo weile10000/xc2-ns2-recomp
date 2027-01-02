@@ -24,6 +24,8 @@ struct LogosViewData {
     const std::map<uint32_t, uint32_t>* limits = nullptr;
     bool bag_ready = false;
     uint64_t bag_epoch = 0;
+    int focus_subzone = 0;  // 0=digits/list, 1=boundary toggle, 2=right stack controls(0..6)
+    int sub_cursor = 0;
 };
 
 namespace detail {
@@ -154,7 +156,7 @@ inline void draw_stacks_subview(const nxrt::gfx::CanvasBuildCtx& c, const LogosL
                                 float alpha, const shell::ShellController& shell_ctrl, const LogosController& ctrl,
                                 const ::alvis::bag::Catalog& catalog, const ::alvis::bag::Holdings& stock,
                                 const std::map<uint32_t, uint32_t>& limits, bool bag_ready, double now_sec,
-                                bool english) {
+                                bool english, int focus_subzone = 0, int sub_cursor = 0) {
     const float pad = (compact ? 14.f : 18.f) * sc;
     const bool unlocked = ctrl.edits_unlocked();
     const bool content_focus = (shell_ctrl.focus_zone() == shell::FocusZone::Content);
@@ -182,7 +184,7 @@ inline void draw_stacks_subview(const nxrt::gfx::CanvasBuildCtx& c, const LogosL
             const auto& st = ::alvis::bag::lookup(stock, id);
             const auto r = L.stacks_list.row_rect(vis);
             const bool sel = (idx == ctrl.selected_stack_row());
-            const bool gold = sel && content_focus && !ctrl.is_modal();
+            const bool gold = sel && content_focus && !ctrl.is_modal() && focus_subzone == 0;
             if (gold) theme::draw_gold_focus_box(c, r, sc, alpha);
             else if (sel) theme::draw_cyan_context_box(c, r, sc, alpha);
             else theme::hline(c, r.x + 6.f * sc, r.y + r.h + 1.5f * sc, r.w - 12.f * sc, 1.f * sc, theme::kHairline, alpha);
@@ -250,26 +252,27 @@ inline void draw_stacks_subview(const nxrt::gfx::CanvasBuildCtx& c, const LogosL
     }
 
     const bool can_edit = unlocked && bag_ready && id != 0;
+    const bool r_focus = content_focus && !ctrl.is_modal() && focus_subzone == 2;
     const std::string step_lbl = (english ? "Step ±" : "步进 ±") + std::to_string(LogosController::step_amount(ctrl.step_index()));
-    theme::draw_pill(c, L.minus_btn, sc, can_edit ? alpha : alpha * 0.35f, "-", false, false);
-    theme::draw_pill(c, L.step_btn, sc, can_edit ? alpha : alpha * 0.35f, step_lbl.c_str(), false, false);
-    theme::draw_pill(c, L.plus_btn, sc, can_edit ? alpha : alpha * 0.35f, "+", false, false);
+    theme::draw_pill(c, L.minus_btn, sc, can_edit ? alpha : alpha * 0.35f, "-", false, r_focus && sub_cursor == 0);
+    theme::draw_pill(c, L.step_btn, sc, can_edit ? alpha : alpha * 0.35f, step_lbl.c_str(), false, r_focus && sub_cursor == 1);
+    theme::draw_pill(c, L.plus_btn, sc, can_edit ? alpha : alpha * 0.35f, "+", false, r_focus && sub_cursor == 2);
     theme::draw_pill(c, L.fill_cap_btn, sc, can_edit ? alpha : alpha * 0.35f,
-                     english ? "Fill Native Cap" : "填满原生上限", false, false);
+                     english ? "Fill Native Cap" : "填满原生上限", false, r_focus && sub_cursor == 3);
     theme::draw_pill(c, L.override_cap_btn, sc, can_edit ? alpha : alpha * 0.35f,
                      ctrl.override_cap() ? (english ? "Over-Cap: ON (999)" : "超限放行：开 (999)")
                                          : (english ? "Over-Cap: Guarded" : "超限护栏：原生上限"),
-                     ctrl.override_cap(), false);
+                     ctrl.override_cap(), r_focus && sub_cursor == 4);
 
     const bool in_rev = (ctrl.stack_phase() == StackEditPhase::Review);
     theme::draw_pill(c, L.stack_confirm_btn, sc, can_edit ? alpha : alpha * 0.35f,
                      in_rev ? (english ? "Confirm Apply [A]" : "确认写入 [A]")
                             : (english ? "Preview Edit [A]" : "预览修改 [A]"),
-                     can_edit, in_rev);
+                     can_edit, in_rev || (r_focus && sub_cursor == 5));
     const bool can_undo = unlocked && bag_ready && (in_rev || ctrl.has_stack_undo());
     theme::draw_pill(c, L.stack_undo_btn, sc, can_undo ? alpha : alpha * 0.35f,
                      in_rev ? (english ? "Cancel [B]" : "取消 [B]") : (english ? "Undo Last [X]" : "单步撤销 [X]"),
-                     ctrl.has_stack_undo() && !in_rev, false);
+                     ctrl.has_stack_undo() && !in_rev, r_focus && sub_cursor == 6);
 }
 
 }  // namespace detail
@@ -300,10 +303,11 @@ inline void draw_logos_workspace(const nxrt::gfx::CanvasBuildCtx& c, const Rect2
            english ? "Isolated from Party / Gear / Inventory browsing · Toggle [Y] to lock/unlock writes"
                    : "与日常队伍/配装/清仓浏览完全隔离 · 按 [Y] 或点击右侧按钮显式开关写入权限");
 
+    const bool logos_focus = (shell_ctrl.focus_zone() == shell::FocusZone::Content) && !ctrl.is_modal();
     theme::draw_pill(c, L.boundary_toggle_btn, sc, alpha,
                      unlocked ? (english ? "Lock Boundary [Y]" : "关闭修改边界 [Y]")
                               : (english ? "Unlock Edits [Y]" : "开启修改边界 [Y]"),
-                     unlocked, false);
+                     unlocked, logos_focus && data.focus_subzone == 1);
 
     // 2. Sub-tab bar: Live Gold (GP) | Stack Quantities
     for (int i = 0; i < kLogosSubTabCount; ++i) {
@@ -319,7 +323,8 @@ inline void draw_logos_workspace(const nxrt::gfx::CanvasBuildCtx& c, const Rect2
         detail::draw_stacks_subview(c, L, sc, compact, alpha, shell_ctrl, ctrl,
                                     data.catalog ? *data.catalog : kDefCatalog,
                                     data.stock ? *data.stock : kDefStock,
-                                    data.limits ? *data.limits : kDefLimits, data.bag_ready, now_sec, english);
+                                    data.limits ? *data.limits : kDefLimits, data.bag_ready, now_sec, english,
+                                    data.focus_subzone, data.sub_cursor);
     }
 }
 

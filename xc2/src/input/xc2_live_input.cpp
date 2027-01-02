@@ -11,6 +11,7 @@
 #include <windows.h>
 
 #include <algorithm>
+#include <cctype>
 #include <chrono>
 #include <cmath>
 #include <cstddef>
@@ -688,8 +689,46 @@ void LiveInput::live(nxrt::hid::InputSnapshot &out) {
             NXLOG_I("party", "LB+face chord: cycle mode %d requested", static_cast<int>(trig));
         }
     }
-    const uint64_t menu_mask = nxrt::play::note_external_pad(b_all, sx, sy, rx, ry) | nav_pad_mask | leader_chord.pad_mask;
-    // ConduitRT QuickHub input polling (F2 toggle, D-Pad/Stick/KBM/Mouse thin mapping; strictly gated by [xc2] ui_conduit).
+    // Gamepad chord for F2 Quick Hub ([xc2] hub_pad, default "l+minus", "none" = disabled).
+    // Uses the same Switch button vocabulary as [gfx] overlay_pad so players can customize or disable it.
+    static uint64_t hub_pad_chord = []() -> uint64_t {
+        std::string chord = nxrt::config_get_str("xc2", "hub_pad", "l+minus");
+        for (char& c : chord) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+        static const std::pair<const char*, nxrt::hid::NpadButtonBit> kNames[] = {
+            {"a", kBtnA},           {"b", kBtnB},           {"x", kBtnX},         {"y", kBtnY},
+            {"l", kBtnL},           {"r", kBtnR},           {"zl", kBtnZL},       {"zr", kBtnZR},
+            {"plus", kBtnPlus},     {"minus", kBtnMinus},   {"up", kBtnUp},       {"down", kBtnDown},
+            {"left", kBtnLeft},     {"right", kBtnRight},   {"lstick", kBtnStickL}, {"rstick", kBtnStickR},
+        };
+        if (chord == "none" || chord.empty()) return 0ull;
+        uint64_t bits = 0ull;
+        bool ok = true;
+        size_t from = 0;
+        while (from <= chord.size()) {
+            size_t plus = chord.find('+', from);
+            if (plus == std::string::npos) plus = chord.size();
+            const std::string name = chord.substr(from, plus - from);
+            bool found = false;
+            for (const auto& kv : kNames) {
+                if (name == kv.first) { bits |= btn(kv.second); found = true; break; }
+            }
+            ok = ok && found;
+            from = plus + 1;
+        }
+        if (!ok || bits == 0ull) {
+            NXLOG_W("input", "unknown [xc2] hub_pad '%s': using l+minus", chord.c_str());
+            bits = btn(kBtnL) | btn(kBtnMinus);
+        }
+        return bits;
+    }();
+    static uint64_t hub_pad_mask = 0ull;
+    const bool hub_chord_down =
+        focused && !menu_blocked && hub_pad_chord != 0ull && ((pb & hub_pad_chord) == hub_pad_chord);
+    if (hub_chord_down) hub_pad_mask |= hub_pad_chord;
+    hub_pad_mask &= pb;
+
+    const uint64_t menu_mask = nxrt::play::note_external_pad(b_all, sx, sy, rx, ry) | nav_pad_mask | leader_chord.pad_mask | hub_pad_mask;
+    // ConduitRT QuickHub input polling (F2 / [xc2] hub_pad toggle, D-Pad/Stick/KBM/Mouse thin mapping; strictly gated by [xc2] ui_conduit).
     if (xc2::ui::quick_hub_enabled()) {
         static auto s_hub_prev_t = std::chrono::steady_clock::now();
         const auto hub_now_t = std::chrono::steady_clock::now();
@@ -699,7 +738,7 @@ void LiveInput::live(nxrt::hid::InputSnapshot &out) {
         xc2::ui::RawHubPoll hp{};
         hp.focused = focused;
         hp.dt_sec = hub_dt;
-        hp.f2_down = focused && (down(VK_F2) || tapped(VK_F2));
+        hp.f2_down = focused && (down(VK_F2) || tapped(VK_F2) || hub_chord_down);
         // Always drain accumulated mouse wheel notches while QuickHub is enabled so stale gameplay scrolls
         // never jump the list when F2 opens; forward only while QuickHub is open and F1 debug menu is closed.
         const nxrt::input::MouseWheelDelta wheel = nxrt::input::mouse_wheel_take();

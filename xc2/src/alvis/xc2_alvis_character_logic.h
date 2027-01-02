@@ -651,14 +651,25 @@ public:
             driver_slot_ = static_cast<DriverRingSlot>((cur + 1) % cnt);
             return {CharacterCommandKind::Consumed};
         }
-        if (in.left && driver_slot_is_blade(driver_slot_)) {
-            const int b = driver_blade_slot_index(driver_slot_);
-            driver_slot_ = static_cast<DriverRingSlot>(static_cast<int>(DriverRingSlot::Blade0) + (b + 2) % 3);
+        if (in.left) {
+            if (driver_slot_is_blade(driver_slot_)) {
+                const int b = driver_blade_slot_index(driver_slot_);
+                if (b > 0) {
+                    driver_slot_ = static_cast<DriverRingSlot>(static_cast<int>(DriverRingSlot::Blade0) + b - 1);
+                } else {
+                    driver_slot_ = DriverRingSlot::Accessory0;
+                }
+                return {CharacterCommandKind::Consumed};
+            }
             return {CharacterCommandKind::Consumed};
         }
-        if (in.right && driver_slot_is_blade(driver_slot_)) {
-            const int b = driver_blade_slot_index(driver_slot_);
-            driver_slot_ = static_cast<DriverRingSlot>(static_cast<int>(DriverRingSlot::Blade0) + (b + 1) % 3);
+        if (in.right) {
+            if (driver_slot_is_blade(driver_slot_)) {
+                const int b = driver_blade_slot_index(driver_slot_);
+                driver_slot_ = static_cast<DriverRingSlot>(static_cast<int>(DriverRingSlot::Blade0) + (b + 1) % 3);
+            } else {
+                driver_slot_ = DriverRingSlot::Blade0;
+            }
             return {CharacterCommandKind::Consumed};
         }
 
