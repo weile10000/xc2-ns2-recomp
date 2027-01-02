@@ -1,9 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-// Full-bleed Alvis P5 workspace module (P5-2B common framework + P5-3A Party Management).
-// Provides the Fusion V1 left-rail shell, Return-to-F2 navigation, bilingual ZH/EN UI,
-// single-gold-focus gamepad & mouse routing, preserved per-page rows/filters, stale
-// confirmation expiry, and live Party swap + read-only impact preview + native commit.
+// Full-bleed Alvis P5 workspace module (P5-2B framework + P5-3A Party + P5-3B Blades/Synergy/Field Skills).
 #include "alvis/xc2_alvis_shell.h"
+#include "alvis/xc2_alvis_blades_view.h"
 #include "alvis/xc2_alvis_party_view.h"
 #include "alvis/xc2_alvis_theme.h"
 #include "alvis/xc2_inventory.h"
@@ -18,6 +16,7 @@
 #include <cstdio>
 #include <mutex>
 #include <string>
+#include <vector>
 
 namespace xc2::alvis {
 namespace {
@@ -32,9 +31,23 @@ struct ShellModuleState {
     shell::ShellController ctrl{};
     codex::LiveProgressSnapshot live_snap{};
     shell::PartyViewModel party_vm{};
+    blades_ui::PartySubTab party_subtab = blades_ui::PartySubTab::Formation;
+
+    // P5-3A Formation swap
     party_ui::PartySwapController swap{};
     party_ui::PartyLiveGate live_gate{};
     party_ui::PartyImpactSummary impact{};
+
+    // P5-3B Blades, Synergy & Field Skills
+    blades_ui::BladeEditController blade_edit{};
+    blades_ui::BladeLiveGate blade_gate{};
+    std::vector<guide::blades::Row> blade_rows{};
+    std::vector<blades_ui::BladeActionOption> blade_actions{};
+    blades_ui::FieldSkillsState field_state{};
+    guide::field::Report field_report{};
+    std::vector<uint32_t> field_skill_ids{};
+    std::vector<guide::FieldLink> field_links{};
+
     uint64_t last_progress_rev = UINT64_MAX;
     uint64_t last_impact_sig = 0;
     double last_now_sec = 0.0;
@@ -60,27 +73,110 @@ uint64_t plan_signature(const std::optional<formation::Plan>& p, bool db_loaded)
     return h ? h : 1u;
 }
 
+void rebuild_blades_and_field_locked(ShellModuleState& s, const guide::CodexStore& store) {
+    // Keep active_driver pinned to a present base-game Driver.
+    uint16_t drv = s.blade_edit.active_driver();
+    bool drv_present = false;
+    uint16_t first_drv = 0;
+    for (auto id : s.live_snap.roster.members) {
+        if (!id) continue;
+        if (!first_drv) first_drv = id;
+        if (id == drv) drv_present = true;
+    }
+    if (!drv_present && first_drv) {
+        s.blade_edit.set_driver(first_drv);
+        drv = first_drv;
+    }
+
+    s.blade_rows.clear();
+    s.blade_actions.clear();
+    if (store.loaded && drv && s.live_snap.valid && !s.live_snap.is_torna) {
+        auto all = guide::blades::collect(store.index, s.live_snap, drv);
+        const auto& flt = s.blade_edit.filter();
+        for (auto& r : all) {
+            if (flt.accepts(r)) s.blade_rows.push_back(std::move(r));
+        }
+        if (!s.blade_rows.empty()) {
+            const int sel = std::clamp(s.blade_edit.selected_row(), 0, static_cast<int>(s.blade_rows.size()) - 1);
+            const auto& row = s.blade_rows[static_cast<size_t>(sel)];
+            s.blade_actions = blades_ui::collect_blade_actions(s.blade_gate, drv, row);
+            s.blade_edit.set_action_cursor(s.blade_edit.action_cursor(), static_cast<int>(s.blade_actions.size()));
+            s.blade_edit.model_gate().on_selection_changed(row.id, false, s.last_now_sec);
+        }
+    }
+
+    s.field_skill_ids.clear();
+    s.field_links.clear();
+    if (store.loaded && s.live_snap.valid && !s.live_snap.is_torna) {
+        s.field_report = guide::field::analyze(store.index, s.live_snap);
+        s.field_skill_ids = blades_ui::collect_field_skill_ids(s.field_report, s.field_state.mode);
+        if (!s.field_skill_ids.empty()) {
+            const int sel = std::clamp(s.field_state.selected_row, 0, static_cast<int>(s.field_skill_ids.size()) - 1);
+            const uint32_t sid = s.field_skill_ids[static_cast<size_t>(sel)];
+            const auto& sk = s.field_report.skills.at(sid);
+            for (const auto& src : sk.sources) {
+                for (const auto& bl : store.index.showcase.blades) {
+                    if (bl.id != src.blade || bl.torna || bl.group == guide::world::BladeGroup::Common) continue;
+                    if (store.blade_unlock(bl).unlocked && store.index.affinity.by_blade.contains(bl.id)) {
+                        s.field_links.push_back({guide::FieldLinkKind::Blade, bl.id});
+                    }
+                    break;
+                }
+            }
+            auto uses = guide::visible_field_links(sid);
+            s.field_links.insert(s.field_links.end(), uses.begin(), uses.end());
+        }
+    } else {
+        s.field_report = {};
+    }
+}
+
 void refresh_party_locked(ShellModuleState& s, bool force = false) {
     auto& store = guide::shared_codex_store();
     store.ensure_loading();
-    store.poll_and_refresh(force);
+    const bool store_changed = store.poll_and_refresh(force);
 
     const uint64_t rev = saves::codex_progress_rev();
-    if (force || rev != s.last_progress_rev) {
+    const bool prog_changed = force || store_changed || rev != s.last_progress_rev;
+    if (prog_changed) {
         s.last_progress_rev = rev;
         s.live_snap = saves::codex_progress_snapshot();
-        s.party_vm = shell::build_party_view_model(s.live_snap);
+        s.party_vm = shell::build_party_view_model_with_names(
+            s.live_snap, [&](uint16_t bid, bool en) {
+                return blades_ui::detail::resolve_blade_name(store.loaded ? &store.index : nullptr, s.live_snap, bid, en);
+            });
     }
 
     const bool menu_open = xc2::inventory::formation_menu_open();
+    const uint64_t epoch = (s.live_snap.valid && s.live_snap.in_game && !menu_open)
+                               ? xc2::inventory::status_epoch()
+                               : 0u;
+    const bool relaxed = epoch ? xc2::inventory::blade_relaxed(epoch) : false;
+
     s.live_gate.in_game = s.live_snap.valid && s.live_snap.in_game;
     s.live_gate.is_torna = s.live_snap.is_torna;
     s.live_gate.menu_open = menu_open;
-    s.live_gate.epoch = (s.live_gate.in_game && !menu_open) ? xc2::inventory::status_epoch() : 0u;
+    s.live_gate.epoch = epoch;
     s.live_gate.roster = s.live_snap.roster;
 
-    const auto native_res = s.swap.is_pending() ? xc2::inventory::formation_result() : s.swap.last_result();
-    s.swap.sync_live(s.live_gate, native_res, s.last_now_sec);
+    s.blade_gate.in_game = s.live_gate.in_game;
+    s.blade_gate.is_torna = s.live_gate.is_torna;
+    s.blade_gate.menu_open = menu_open;
+    s.blade_gate.epoch = epoch;
+    s.blade_gate.native_relaxed = relaxed;
+    s.blade_gate.roster = s.live_snap.roster;
+
+    const auto native_res = (s.swap.is_pending() || s.blade_edit.is_pending())
+                                ? xc2::inventory::formation_result()
+                                : formation::Result::Idle;
+    s.swap.sync_live(s.live_gate, s.swap.is_pending() ? native_res : s.swap.last_result(), s.last_now_sec);
+    s.blade_edit.sync_live(s.blade_gate, s.blade_edit.is_pending() ? native_res : s.blade_edit.last_result(),
+                           s.last_now_sec);
+
+    if (prog_changed || s.party_subtab == blades_ui::PartySubTab::Blades ||
+        s.party_subtab == blades_ui::PartySubTab::FieldSkills) {
+        rebuild_blades_and_field_locked(s, store);
+    }
 
     const uint64_t sig = plan_signature(s.swap.staged_plan(), store.loaded);
     if (sig != s.last_impact_sig) {
@@ -206,21 +302,46 @@ void draw_migration_bridge(const Canvas& c, const shell::ShellLayout& L, const s
 
 void draw_shell_frame(const Canvas& c, const Rect& safe_rect, float alpha,
                       const shell::ShellController& ctrl, const shell::PartyViewModel& party_vm, bool english,
-                      const party_ui::PartySwapController* swap_ptr, const party_ui::PartyLiveGate* gate_ptr,
-                      const party_ui::PartyImpactSummary* impact_ptr, double now_sec) {
-    static const party_ui::PartySwapController kDefaultSwap{};
-    static const party_ui::PartyLiveGate kDefaultGate{};
-    static const party_ui::PartyImpactSummary kDefaultImpact{};
-    const auto& swap = swap_ptr ? *swap_ptr : kDefaultSwap;
-    const auto& gate = gate_ptr ? *gate_ptr : kDefaultGate;
-    const auto& impact = impact_ptr ? *impact_ptr : kDefaultImpact;
+                      const ShellRenderBundle* bundle) {
+    static const party_ui::PartySwapController kDefSwap{};
+    static const party_ui::PartyLiveGate kDefGate{};
+    static const party_ui::PartyImpactSummary kDefImpact{};
+    static const blades_ui::BladeEditController kDefBladeEdit{};
+    static const blades_ui::BladeLiveGate kDefBladeGate{};
+    static const codex::LiveProgressSnapshot kDefSnap{};
+    static const std::vector<guide::blades::Row> kDefRows{};
+    static const std::vector<blades_ui::BladeActionOption> kDefActs{};
+    static const blades_ui::FieldSkillsState kDefFieldState{};
+    static const guide::field::Report kDefFieldRep{};
+    static const std::vector<uint32_t> kDefFieldIds{};
+    static const std::vector<guide::FieldLink> kDefFieldLinks{};
+
+    const auto& swap = (bundle && bundle->swap) ? *bundle->swap : kDefSwap;
+    const auto& gate = (bundle && bundle->party_gate) ? *bundle->party_gate : kDefGate;
+    const auto& impact = (bundle && bundle->impact) ? *bundle->impact : kDefImpact;
+    const auto subtab = bundle ? bundle->party_subtab : blades_ui::PartySubTab::Formation;
+    const auto& blade_edit = (bundle && bundle->blade_edit) ? *bundle->blade_edit : kDefBladeEdit;
+    const auto& blade_gate = (bundle && bundle->blade_gate) ? *bundle->blade_gate : kDefBladeGate;
+    const auto& live_snap = (bundle && bundle->live_snap) ? *bundle->live_snap : kDefSnap;
+    const auto* db = bundle ? bundle->codex_db : nullptr;
+    const auto& blade_rows = (bundle && bundle->blade_rows) ? *bundle->blade_rows : kDefRows;
+    const auto& blade_acts = (bundle && bundle->blade_actions) ? *bundle->blade_actions : kDefActs;
+    const auto& field_state = (bundle && bundle->field_state) ? *bundle->field_state : kDefFieldState;
+    const auto& field_rep = (bundle && bundle->field_report) ? *bundle->field_report : kDefFieldRep;
+    const auto& field_ids = (bundle && bundle->field_skill_ids) ? *bundle->field_skill_ids : kDefFieldIds;
+    const auto& field_links = (bundle && bundle->field_links) ? *bundle->field_links : kDefFieldLinks;
+    const double now_sec = bundle ? bundle->now_sec : 0.0;
 
     const float sc = safe_rect.h > 0.f ? (safe_rect.h / 1080.f) : c.scale;
     const shell::Rect2D safe = to_r2(safe_rect);
     const shell::ShellLayout L = shell::compute_shell_layout(safe, sc);
-    const shell::PartyPanelGeometry G = shell::compute_party_geometry(L, sc);
+    const shell::Rect2D party_body = blades_ui::party_subtab_body(L.workspace, sc, L.compact);
+    shell::ShellLayout L_body = L;
+    L_body.workspace = party_body;
+    const shell::PartyPanelGeometry G_party = shell::compute_party_geometry(L_body, sc);
+    const shell::PartyPanelGeometry G_full = shell::compute_party_geometry(L, sc);
 
-    // 1. Full-bleed twilight sky + native cloud sea backdrop.
+    // 1. Backdrop.
     mod().backdrop.draw(c, safe, alpha);
 
     // 2. Left fixed navigation rail.
@@ -234,12 +355,17 @@ void draw_shell_frame(const Canvas& c, const Rect& safe_rect, float alpha,
     c.text(emb_cx + 28.f * sc, emb_cy - (L.compact ? 12.f : 14.f) * sc, (L.compact ? 22.f : 26.f) * sc,
            theme::with_alpha(theme::kWhite, alpha), "ALVIS");
 
+    const bool modal_review =
+        (ctrl.active_section() == shell::Section::Party &&
+         ((subtab == blades_ui::PartySubTab::Formation && swap.phase() == party_ui::SwapPhase::Review) ||
+          (subtab == blades_ui::PartySubTab::Blades && blade_edit.phase() == blades_ui::BladeEditPhase::Review)));
+
     for (int i = 0; i < shell::kSectionCount; ++i) {
         const auto sec = static_cast<shell::Section>(i);
         const auto& meta = shell::section_meta(sec);
         const auto& r = L.nav_items[static_cast<size_t>(i)];
         const bool is_active = (ctrl.active_section() == sec);
-        const bool is_gold = ctrl.is_rail_focused(i) && swap.phase() != party_ui::SwapPhase::Review;
+        const bool is_gold = ctrl.is_rail_focused(i) && !modal_review;
 
         if (is_gold) {
             theme::fill_rect(c, r, 0x8F6628D8u, 0x4A3316B8u, alpha);
@@ -257,8 +383,8 @@ void draw_shell_frame(const Canvas& c, const Rect& safe_rect, float alpha,
     }
 
     theme::draw_pill(c, L.lang_btn, sc, alpha, "中文 / EN [G]", false, false);
-    const bool ret_gold = ctrl.is_rail_focused(shell::kRailReturnF2Index) && swap.phase() != party_ui::SwapPhase::Review;
-    theme::draw_pill(c, L.return_f2_btn, sc, alpha, english ? "< F2 Hub" : "< 返回 F2", false, ret_gold);
+    theme::draw_pill(c, L.return_f2_btn, sc, alpha, english ? "< F2 Hub" : "< 返回 F2", false,
+                     ctrl.is_rail_focused(shell::kRailReturnF2Index) && !modal_review);
 
     // 3. Top Header Bar.
     theme::fill_rect(c, L.header, 0x051126C8u, 0x06163010u, alpha);
@@ -273,20 +399,19 @@ void draw_shell_frame(const Canvas& c, const Rect& safe_rect, float alpha,
 
     float tw = 0.f, th = 0.f;
     c.measure_text(title_sz, title_str, &tw, &th);
-    const char* sub =
+    const std::string sub =
         ctrl.active_section() == shell::Section::Party
-            ? (swap.phase() == party_ui::SwapPhase::Review       ? (english ? "/ Swap Preview" : "/ 换位预览")
-               : swap.phase() == party_ui::SwapPhase::SelectTarget ? (english ? "/ Pick Target" : "/ 选择换位目标")
-               : swap.phase() == party_ui::SwapPhase::Pending      ? (english ? "/ Syncing..." : "/ 原生编成中…")
-                                                                   : (english ? "/ Active & Reserve" : "/ 出战与待命"))
-            : (english ? "/ Framework Ready" : "/ 框架就绪");
+            ? (std::string("/ ") + blades_ui::party_subtab_label(subtab, english))
+            : std::string(english ? "/ Framework Ready" : "/ 框架就绪");
     c.text(hdr_x + tw + 16.f * sc, L.header.y + (L.compact ? 26.f : 32.f) * sc, (L.compact ? 16.f : 18.f) * sc,
-           theme::with_alpha(theme::kMuted, alpha), sub);
+           theme::with_alpha(theme::kMuted, alpha), sub.c_str());
 
-    const bool unapplied = (ctrl.active_section() == shell::Section::Party &&
-                            (swap.phase() == party_ui::SwapPhase::Review || swap.phase() == party_ui::SwapPhase::SelectTarget));
-    const char* badge = unapplied ? (english ? "UNAPPLIED" : "未应用")
-                                  : (english ? "P5-3A · ALVIS" : "P5-3A · ALVIS");
+    const bool unapplied =
+        ctrl.active_section() == shell::Section::Party &&
+        ((subtab == blades_ui::PartySubTab::Formation &&
+          (swap.phase() == party_ui::SwapPhase::Review || swap.phase() == party_ui::SwapPhase::SelectTarget)) ||
+         (subtab == blades_ui::PartySubTab::Blades && blade_edit.is_modal()));
+    const char* badge = unapplied ? (english ? "UNAPPLIED" : "未应用") : "P5-3B · ALVIS";
     float bw = 0.f, bh = 0.f;
     c.measure_text(13.5f * sc, badge, &bw, &bh);
     const shell::Rect2D hdr_pill{L.workspace.x + L.workspace.w - bw - 26.f * sc,
@@ -300,9 +425,29 @@ void draw_shell_frame(const Canvas& c, const Rect& safe_rect, float alpha,
     const ui::WilayAtlas* face = ui::acquire_wilay("/menu/image/face.wilay");
     const ui::WilayAtlas* mnu_face = ui::acquire_wilay("/menu/image/mnu_face.wilay");
     if (ctrl.active_section() == shell::Section::Party) {
-        party_ui::draw_party_page(c, L, G, sc, alpha, ctrl, party_vm, swap, gate, impact, now_sec, english, face, mnu_face);
+        // Sub-tab bar across top of Party workspace: 编成 | 异刃 | 协同 | 场技
+        for (int i = 0; i < blades_ui::kPartySubTabCount; ++i) {
+            const auto r = blades_ui::compute_subtab_pill(L.workspace, i, sc, L.compact);
+            const bool active = (static_cast<int>(subtab) == i);
+            theme::draw_pill(c, r, sc, alpha,
+                             blades_ui::party_subtab_label(static_cast<blades_ui::PartySubTab>(i), english),
+                             active, false);
+        }
+
+        if (subtab == blades_ui::PartySubTab::Formation) {
+            party_ui::draw_party_page(c, L_body, G_party, sc, alpha, ctrl, party_vm, swap, gate, impact, now_sec,
+                                      english, face, mnu_face);
+        } else if (subtab == blades_ui::PartySubTab::Blades) {
+            blades_ui::draw_blades_subview(c, party_body, sc, L.compact, alpha, ctrl, blade_edit, blade_gate,
+                                           live_snap, db, blade_rows, blade_acts, now_sec, english, face, mnu_face);
+        } else if (subtab == blades_ui::PartySubTab::Synergy) {
+            blades_ui::draw_synergy_subview(c, party_body, sc, L.compact, alpha, live_snap, db, english);
+        } else {
+            blades_ui::draw_field_skills_subview(c, party_body, sc, L.compact, alpha, ctrl, field_state, field_rep,
+                                                 field_ids, field_links, live_snap, db, english);
+        }
     } else {
-        draw_migration_bridge(c, L, G, sc, alpha, ctrl, english);
+        draw_migration_bridge(c, L, G_full, sc, alpha, ctrl, english);
     }
 
     // 5. Fixed Bottom Action Bar.
@@ -311,36 +456,37 @@ void draw_shell_frame(const Canvas& c, const Rect& safe_rect, float alpha,
 
     const float fy = L.footer.y + L.footer.h * 0.5f;
     const char* left_status =
-        (ctrl.active_section() == shell::Section::Party && swap.phase() == party_ui::SwapPhase::Review)
-            ? (english ? "Review & Confirm · Cancel leaves live party untouched" : "换位复核 · 取消或超时不会写入游戏")
-        : (ctrl.active_section() == shell::Section::Party && swap.phase() == party_ui::SwapPhase::Pending)
-            ? (english ? "Submitting native formation..." : "正在等待原生编成核验…")
+        modal_review ? (english ? "Review & Confirm · Cancel or timeout never writes" : "操作复核 · 取消或超时绝不写入")
         : ctrl.focus_zone() == shell::FocusZone::LeftRail
             ? (english ? "Focus: Navigation Rail" : "焦点：左侧导航栏")
-            : (english ? "State Preserved Across Tabs" : "切页保留行与筛选 · 返回不丢上下文");
+            : (english ? "Preserves filters, row & Codex return context" : "保留筛选、行位置与世界图鉴返回上下文");
     float lsh = 0.f, lsw = 0.f;
     c.measure_text(14.f * sc, left_status, &lsw, &lsh);
     c.text(L.workspace.x, fy - lsh * 0.5f, 14.f * sc, theme::with_alpha(theme::kCyan, alpha), left_status);
 
     float rx = L.workspace.x + L.workspace.w - (L.compact ? 500.f : 610.f) * sc;
-    if (ctrl.active_section() == shell::Section::Party && swap.phase() == party_ui::SwapPhase::Review) {
+    if (modal_review) {
         rx = theme::draw_footer_hint(c, rx, fy, sc, alpha, "A", english ? "Confirm Apply" : "确认应用", theme::kGold);
-        theme::draw_footer_hint(c, rx, fy, sc, alpha, "B", english ? "Cancel (No Write)" : "取消（不写入）", theme::kMuted);
-    } else if (ctrl.active_section() == shell::Section::Party && swap.phase() == party_ui::SwapPhase::SelectTarget) {
-        rx = theme::draw_footer_hint(c, rx, fy, sc, alpha, "A", english ? "Preview Swap" : "进入对比预览", theme::kGold);
-        rx = theme::draw_footer_hint(c, rx, fy, sc, alpha, "X", english ? "Filter" : "切换筛选", theme::kCyan);
-        theme::draw_footer_hint(c, rx, fy, sc, alpha, "B", english ? "Cancel Source" : "取消起点", theme::kMuted);
+        theme::draw_footer_hint(c, rx, fy, sc, alpha, "B", english ? "Cancel" : "取消", theme::kMuted);
     } else if (ctrl.focus_zone() == shell::FocusZone::LeftRail) {
         rx = theme::draw_footer_hint(c, rx, fy, sc, alpha, "A", english ? "Enter / F2" : "进入 / 返回F2", theme::kGold);
         rx = theme::draw_footer_hint(c, rx, fy, sc, alpha, "->", english ? "Content" : "进入内容", theme::kCyan);
         theme::draw_footer_hint(c, rx, fy, sc, alpha, "B", english ? "Back to F2" : "返回 F2", theme::kMuted);
-    } else if (ctrl.active_section() == shell::Section::Party) {
+    } else if (ctrl.active_section() == shell::Section::Party && subtab == blades_ui::PartySubTab::Blades) {
+        rx = theme::draw_footer_hint(c, rx, fy, sc, alpha, "A", english ? "Action" : "执行操作", theme::kGold);
+        rx = theme::draw_footer_hint(c, rx, fy, sc, alpha, "Y", english ? "Driver" : "切换御刃者", theme::kCyan);
+        rx = theme::draw_footer_hint(c, rx, fy, sc, alpha, "X", english ? "Filter/Act" : "切筛选/动作", theme::kCyan);
+        theme::draw_footer_hint(c, rx, fy, sc, alpha, "B", english ? "Back" : "返回", theme::kMuted);
+    } else if (ctrl.active_section() == shell::Section::Party && subtab == blades_ui::PartySubTab::FieldSkills) {
+        rx = theme::draw_footer_hint(c, rx, fy, sc, alpha, "A", english ? "Open Codex" : "打开图鉴", theme::kGold);
+        rx = theme::draw_footer_hint(c, rx, fy, sc, alpha, "X", english ? "Codex/Mode" : "切百科/筛选", theme::kCyan);
+        theme::draw_footer_hint(c, rx, fy, sc, alpha, "B", english ? "Back" : "返回", theme::kMuted);
+    } else if (ctrl.active_section() == shell::Section::Party && subtab == blades_ui::PartySubTab::Formation) {
         rx = theme::draw_footer_hint(c, rx, fy, sc, alpha, "A", english ? "Swap" : "换位", theme::kGold);
         rx = theme::draw_footer_hint(c, rx, fy, sc, alpha, "Y", english ? "Leader" : "设为队长", theme::kCyan);
         rx = theme::draw_footer_hint(c, rx, fy, sc, alpha, "X", english ? "Filter" : "筛选", theme::kCyan);
         theme::draw_footer_hint(c, rx, fy, sc, alpha, "B", english ? "Nav Rail" : "导航栏", theme::kMuted);
     } else {
-        rx = theme::draw_footer_hint(c, rx, fy, sc, alpha, "A", english ? "Open Module" : "打开现有模块", theme::kGold);
         rx = theme::draw_footer_hint(c, rx, fy, sc, alpha, "<-", english ? "Nav Rail" : "切回导航", theme::kCyan);
         theme::draw_footer_hint(c, rx, fy, sc, alpha, "B", english ? "Back" : "返回", theme::kMuted);
     }
@@ -356,8 +502,8 @@ void register_shell_module() {
     d.id = "alvis_shell";
     d.title = "Alvis 界面";
     d.title_en = "Alvis UI";
-    d.subtitle = "全幅融合界面 · 队伍与公共框架（P5-3A）";
-    d.subtitle_en = "Full-bleed Alvis workspace (P5-3A)";
+    d.subtitle = "全幅融合界面 · 队伍 / 异刃 / 协同 / 场技（P5-3B）";
+    d.subtitle_en = "Full-bleed Alvis workspace (P5-3B)";
     d.order = 25;
     d.full_bleed = true;
     d.on_open = [] {
@@ -368,7 +514,9 @@ void register_shell_module() {
             st.open = true;
             st.ctrl.clear_confirmation();
             st.swap.on_leave_page();
-            need_bridge = (st.ctrl.active_section() == shell::Section::Party) || st.swap.is_pending();
+            st.blade_edit.on_leave_page();
+            need_bridge = (st.ctrl.active_section() == shell::Section::Party) ||
+                          st.swap.is_pending() || st.blade_edit.is_pending();
         }
         sync_status_bridge(need_bridge);
         {
@@ -385,7 +533,8 @@ void register_shell_module() {
             st.open = false;
             st.ctrl.on_close();
             st.swap.on_leave_page();
-            keep_bridge = st.swap.is_pending();
+            st.blade_edit.on_leave_page();
+            keep_bridge = st.swap.is_pending() || st.blade_edit.is_pending();
         }
         if (!keep_bridge) sync_status_bridge(false);
     };
@@ -396,12 +545,11 @@ void register_shell_module() {
             std::lock_guard<std::mutex> lock(st.mu);
             st.last_now_sec += static_cast<double>(std::clamp(dt, 0.f, 0.1f));
             st.ctrl.tick_expiry(st.last_now_sec);
-            if (hub_open || st.swap.is_pending()) {
-                const bool was_pending = st.swap.is_pending();
+            if (hub_open || st.swap.is_pending() || st.blade_edit.is_pending()) {
+                const bool was_pending = st.swap.is_pending() || st.blade_edit.is_pending();
                 refresh_party_locked(st, false);
-                if (was_pending && !st.swap.is_pending() && !st.open) {
-                    stop_bridge = true;
-                }
+                const bool still_pending = st.swap.is_pending() || st.blade_edit.is_pending();
+                if (was_pending && !still_pending && !st.open) stop_bridge = true;
             }
         }
         if (stop_bridge) sync_status_bridge(false);
@@ -409,8 +557,11 @@ void register_shell_module() {
     d.on_input = [](const ui::HubInputEvent& e, const Rect& safe_rect, float scale) -> bool {
         shell::ShellCommand cmd{};
         std::optional<formation::Plan> submit_plan;
+        bool submit_is_blade = false;
+        std::optional<guide::FieldLink> codex_jump;
         bool bridge_active = false;
         bool update_bridge = false;
+
         {
             auto& st = mod();
             std::lock_guard<std::mutex> lock(st.mu);
@@ -418,12 +569,11 @@ void register_shell_module() {
 
             const float sc = safe_rect.h > 0.f ? (safe_rect.h / 1080.f) : scale;
             const shell::ShellLayout L = shell::compute_shell_layout(to_r2(safe_rect), sc);
-            const shell::PartyPanelGeometry G = shell::compute_party_geometry(L, sc);
-            const auto filter = static_cast<shell::PartyFilter>(
-                std::clamp(st.ctrl.page_memory(shell::Section::Party).filter, 0, shell::kPartyFilterCount - 1));
-            const auto visible_ids = st.party_vm.filtered_indices(filter);
-            const int total_rows =
-                st.ctrl.active_section() == shell::Section::Party ? static_cast<int>(visible_ids.size()) : 0;
+            const shell::Rect2D party_body = blades_ui::party_subtab_body(L.workspace, sc, L.compact);
+            shell::ShellLayout L_body = L;
+            L_body.workspace = party_body;
+            const shell::PartyPanelGeometry G_party = shell::compute_party_geometry(L_body, sc);
+            const shell::PartyPanelGeometry G_full = shell::compute_party_geometry(L, sc);
 
             shell::ShellInput in{};
             in.up = e.up;
@@ -443,50 +593,231 @@ void register_shell_module() {
             in.now_sec = e.now_sec > 0.f ? static_cast<double>(e.now_sec) : st.last_now_sec;
             st.last_now_sec = in.now_sec;
 
-            // Route Party swap actions first when in Party Review/Pending or Party Content focus.
             const bool in_party = (st.ctrl.active_section() == shell::Section::Party);
-            const bool modal_swap = in_party && (st.swap.phase() == party_ui::SwapPhase::Review ||
-                                                 st.swap.phase() == party_ui::SwapPhase::Pending);
+            const bool modal_form = in_party && st.party_subtab == blades_ui::PartySubTab::Formation &&
+                                    (st.swap.phase() == party_ui::SwapPhase::Review ||
+                                     st.swap.phase() == party_ui::SwapPhase::Pending);
+            const bool modal_blade = in_party && st.party_subtab == blades_ui::PartySubTab::Blades &&
+                                     st.blade_edit.is_modal();
+
+            // Sub-tab pill clicks inside Party (disabled during modal Review/Pending).
+            if (in_party && !modal_form && !modal_blade && in.mouse_click && in.mouse_in_safe) {
+                for (int i = 0; i < blades_ui::kPartySubTabCount; ++i) {
+                    if (ui::logic::point_in_rect(in.mouse_x, in.mouse_y,
+                                                 blades_ui::compute_subtab_pill(L.workspace, i, sc, L.compact))) {
+                        const auto next_st = static_cast<blades_ui::PartySubTab>(i);
+                        if (next_st != st.party_subtab) {
+                            st.swap.on_leave_page();
+                            st.blade_edit.on_leave_page();
+                            st.party_subtab = next_st;
+                            rebuild_blades_and_field_locked(st, guide::shared_codex_store());
+                        }
+                        st.ctrl.set_focus_zone(shell::FocusZone::Content);
+                        cmd.kind = shell::CommandKind::Consumed;
+                        break;
+                    }
+                }
+            }
+
             const bool party_content = in_party && st.ctrl.focus_zone() == shell::FocusZone::Content;
 
-            int focused_roster_slot = -1;
-            if (in_party && total_rows > 0) {
-                const int sel = std::clamp(st.ctrl.page_memory(shell::Section::Party).selected, 0, total_rows - 1);
-                focused_roster_slot = st.party_vm.rows[static_cast<size_t>(visible_ids[static_cast<size_t>(sel)])].roster_slot;
-            }
-
-            if (modal_swap || party_content) {
-                const auto btns = party_ui::compute_review_buttons(G.right_card, sc, L.compact);
-                const auto sw_cmd = st.swap.handle_party_action(in, st.live_gate, focused_roster_slot, btns);
+            // Route Party sub-views.
+            if (cmd.kind == shell::CommandKind::None && in_party &&
+                st.party_subtab == blades_ui::PartySubTab::Formation && (modal_form || party_content)) {
+                const auto filter = static_cast<shell::PartyFilter>(
+                    std::clamp(st.ctrl.page_memory(shell::Section::Party).filter, 0, shell::kPartyFilterCount - 1));
+                const auto vis = st.party_vm.filtered_indices(filter);
+                int focused_slot = -1;
+                if (!vis.empty()) {
+                    const int sel = std::clamp(st.ctrl.page_memory(shell::Section::Party).selected, 0,
+                                               static_cast<int>(vis.size()) - 1);
+                    focused_slot = st.party_vm.rows[static_cast<size_t>(vis[static_cast<size_t>(sel)])].roster_slot;
+                }
+                const auto btns = party_ui::compute_review_buttons(G_party.right_card, sc, L.compact);
+                const auto sw_cmd = st.swap.handle_party_action(in, st.live_gate, focused_slot, btns);
                 if (sw_cmd.kind == party_ui::SwapCommandKind::SubmitPlan) {
                     submit_plan = sw_cmd.plan;
+                    submit_is_blade = false;
                     cmd.kind = shell::CommandKind::Consumed;
-                } else if (sw_cmd.kind == party_ui::SwapCommandKind::Consumed || modal_swap) {
+                } else if (sw_cmd.kind == party_ui::SwapCommandKind::Consumed || modal_form) {
+                    cmd.kind = shell::CommandKind::Consumed;
+                }
+            } else if (cmd.kind == shell::CommandKind::None && in_party &&
+                       st.party_subtab == blades_ui::PartySubTab::Blades && (modal_blade || party_content)) {
+                const auto B = blades_ui::compute_blades_layout(party_body, sc, L.compact);
+                if (modal_blade) {
+                    const auto btns = party_ui::compute_review_buttons(B.right_card, sc, L.compact);
+                    const auto bcmd = st.blade_edit.handle_modal_input(in, st.blade_gate, btns);
+                    if (bcmd.kind == blades_ui::BladeCommandKind::SubmitPlan) {
+                        submit_plan = bcmd.plan;
+                        submit_is_blade = true;
+                    }
+                    cmd.kind = shell::CommandKind::Consumed;
+                } else {
+                    auto cycle_driver = [&]() {
+                        std::vector<uint16_t> drvs;
+                        for (auto id : st.live_snap.roster.members) if (id) drvs.push_back(id);
+                        if (drvs.size() > 1) {
+                            auto it = std::find(drvs.begin(), drvs.end(), st.blade_edit.active_driver());
+                            const size_t idx = (it == drvs.end()) ? 0 : (static_cast<size_t>(it - drvs.begin()) + 1) % drvs.size();
+                            st.blade_edit.set_driver(drvs[idx]);
+                            rebuild_blades_and_field_locked(st, guide::shared_codex_store());
+                        }
+                    };
+                    if (in.action_y || (in.mouse_click && in.mouse_in_safe &&
+                                        ui::logic::point_in_rect(in.mouse_x, in.mouse_y, B.driver_pill))) {
+                        cycle_driver();
+                        cmd.kind = shell::CommandKind::Consumed;
+                    } else if (in.mouse_click && in.mouse_in_safe) {
+                        if (ui::logic::point_in_rect(in.mouse_x, in.mouse_y, B.filter_pills[0])) {
+                            st.blade_edit.cycle_scope();
+                            rebuild_blades_and_field_locked(st, guide::shared_codex_store());
+                            cmd.kind = shell::CommandKind::Consumed;
+                        } else if (ui::logic::point_in_rect(in.mouse_x, in.mouse_y, B.filter_pills[1])) {
+                            st.blade_edit.cycle_role();
+                            rebuild_blades_and_field_locked(st, guide::shared_codex_store());
+                            cmd.kind = shell::CommandKind::Consumed;
+                        } else if (ui::logic::point_in_rect(in.mouse_x, in.mouse_y, B.filter_pills[2])) {
+                            st.blade_edit.cycle_element();
+                            rebuild_blades_and_field_locked(st, guide::shared_codex_store());
+                            cmd.kind = shell::CommandKind::Consumed;
+                        } else {
+                            const int total = static_cast<int>(st.blade_rows.size());
+                            const int hit = B.list.hit_row(in.mouse_x, in.mouse_y, st.blade_edit.scroll_top(), total);
+                            if (hit >= 0) {
+                                st.blade_edit.set_selection(hit, total, B.list.visible_rows,
+                                                            st.blade_rows[static_cast<size_t>(hit)].id, false, in.now_sec);
+                                rebuild_blades_and_field_locked(st, guide::shared_codex_store());
+                                cmd.kind = shell::CommandKind::Consumed;
+                            } else {
+                                const int n_act = (std::min)(static_cast<int>(st.blade_actions.size()), 5);
+                                for (int i = 0; i < n_act; ++i) {
+                                    if (ui::logic::point_in_rect(in.mouse_x, in.mouse_y, B.action_pills[static_cast<size_t>(i)])) {
+                                        st.blade_edit.set_action_cursor(i, n_act);
+                                        st.blade_edit.begin_action(st.blade_actions[static_cast<size_t>(i)], in.now_sec);
+                                        cmd.kind = shell::CommandKind::Consumed;
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                    } else if (in.up || in.down || std::fabs(in.mouse_wheel_y) > 0.001f) {
+                        const int total = static_cast<int>(st.blade_rows.size());
+                        if (total > 0) {
+                            const int step = (in.down || in.mouse_wheel_y < 0.f) ? 1 : -1;
+                            const int next = std::clamp(st.blade_edit.selected_row() + step, 0, total - 1);
+                            st.blade_edit.set_selection(next, total, B.list.visible_rows,
+                                                        st.blade_rows[static_cast<size_t>(next)].id, false, in.now_sec);
+                            rebuild_blades_and_field_locked(st, guide::shared_codex_store());
+                            cmd.kind = shell::CommandKind::Consumed;
+                        }
+                    } else if (in.action_x) {
+                        if (!st.blade_actions.empty()) {
+                            st.blade_edit.cycle_action_cursor(static_cast<int>(st.blade_actions.size()));
+                        } else {
+                            st.blade_edit.cycle_scope();
+                            rebuild_blades_and_field_locked(st, guide::shared_codex_store());
+                        }
+                        cmd.kind = shell::CommandKind::Consumed;
+                    } else if (in.confirm && !st.blade_actions.empty()) {
+                        const int ai = std::clamp(st.blade_edit.action_cursor(), 0,
+                                                  static_cast<int>(st.blade_actions.size()) - 1);
+                        st.blade_edit.begin_action(st.blade_actions[static_cast<size_t>(ai)], in.now_sec);
+                        cmd.kind = shell::CommandKind::Consumed;
+                    }
+                }
+            } else if (cmd.kind == shell::CommandKind::None && in_party &&
+                       st.party_subtab == blades_ui::PartySubTab::FieldSkills && party_content) {
+                const auto F = blades_ui::compute_field_layout(party_body, sc, L.compact);
+                if (in.action_x || (in.mouse_click && in.mouse_in_safe &&
+                                    ui::logic::point_in_rect(in.mouse_x, in.mouse_y, F.codex_toggle_btn))) {
+                    st.field_state.showing_links = !st.field_state.showing_links;
+                    st.field_state.link_cursor = 0;
+                    st.field_state.link_scroll = 0;
+                    cmd.kind = shell::CommandKind::Consumed;
+                } else if (in.mouse_click && in.mouse_in_safe) {
+                    for (int i = 0; i < 3; ++i) {
+                        if (ui::logic::point_in_rect(in.mouse_x, in.mouse_y, F.mode_pills[static_cast<size_t>(i)])) {
+                            st.field_state.mode = static_cast<blades_ui::FieldFilterMode>(i);
+                            st.field_state.selected_row = 0;
+                            st.field_state.scroll_top = 0;
+                            st.field_state.showing_links = false;
+                            rebuild_blades_and_field_locked(st, guide::shared_codex_store());
+                            cmd.kind = shell::CommandKind::Consumed;
+                            break;
+                        }
+                    }
+                    if (cmd.kind == shell::CommandKind::None) {
+                        const int hit = F.list.hit_row(in.mouse_x, in.mouse_y, st.field_state.scroll_top,
+                                                       static_cast<int>(st.field_skill_ids.size()));
+                        if (hit >= 0) {
+                            st.field_state.selected_row = hit;
+                            st.field_state.showing_links = false;
+                            rebuild_blades_and_field_locked(st, guide::shared_codex_store());
+                            cmd.kind = shell::CommandKind::Consumed;
+                        } else if (st.field_state.showing_links) {
+                            const int lhit = F.link_list.hit_row(in.mouse_x, in.mouse_y, st.field_state.link_scroll,
+                                                                 static_cast<int>(st.field_links.size()));
+                            if (lhit >= 0) {
+                                st.field_state.link_cursor = lhit;
+                                codex_jump = st.field_links[static_cast<size_t>(lhit)];
+                                cmd.kind = shell::CommandKind::Consumed;
+                            }
+                        }
+                    }
+                } else if (in.up || in.down || std::fabs(in.mouse_wheel_y) > 0.001f) {
+                    const int step = (in.down || in.mouse_wheel_y < 0.f) ? 1 : -1;
+                    if (st.field_state.showing_links && !st.field_links.empty()) {
+                        const int n = static_cast<int>(st.field_links.size());
+                        st.field_state.link_cursor = std::clamp(st.field_state.link_cursor + step, 0, n - 1);
+                        st.field_state.link_scroll = ui::logic::adjust_scroll_offset(
+                            st.field_state.link_cursor, st.field_state.link_scroll, F.link_list.visible_rows, n);
+                        cmd.kind = shell::CommandKind::Consumed;
+                    } else if (!st.field_skill_ids.empty()) {
+                        const int n = static_cast<int>(st.field_skill_ids.size());
+                        st.field_state.selected_row = std::clamp(st.field_state.selected_row + step, 0, n - 1);
+                        st.field_state.scroll_top = ui::logic::adjust_scroll_offset(
+                            st.field_state.selected_row, st.field_state.scroll_top, F.list.visible_rows, n);
+                        rebuild_blades_and_field_locked(st, guide::shared_codex_store());
+                        cmd.kind = shell::CommandKind::Consumed;
+                    }
+                } else if (in.confirm && st.field_state.showing_links && !st.field_links.empty()) {
+                    const int li = std::clamp(st.field_state.link_cursor, 0, static_cast<int>(st.field_links.size()) - 1);
+                    codex_jump = st.field_links[static_cast<size_t>(li)];
+                    cmd.kind = shell::CommandKind::Consumed;
+                } else if (in.cancel && st.field_state.showing_links) {
+                    st.field_state.showing_links = false;
                     cmd.kind = shell::CommandKind::Consumed;
                 }
             }
 
+            // Fall back to shared ShellController (left rail, F2 return, language, Formation list scroll/filter).
             if (cmd.kind == shell::CommandKind::None) {
+                const auto filter = static_cast<shell::PartyFilter>(
+                    std::clamp(st.ctrl.page_memory(shell::Section::Party).filter, 0, shell::kPartyFilterCount - 1));
+                const int total_rows =
+                    (in_party && st.party_subtab == blades_ui::PartySubTab::Formation)
+                        ? static_cast<int>(st.party_vm.filtered_indices(filter).size())
+                        : 0;
                 const auto prev_sec = st.ctrl.active_section();
-                cmd = st.ctrl.handle_input(in, L, G, sc, total_rows, shell::kPartyFilterCount);
+                cmd = st.ctrl.handle_input(in, L, in_party ? G_party : G_full, sc, total_rows, shell::kPartyFilterCount);
                 if (st.ctrl.active_section() != prev_sec) {
                     st.swap.on_leave_page();
+                    st.blade_edit.on_leave_page();
                     update_bridge = true;
-                    bridge_active = (st.ctrl.active_section() == shell::Section::Party) || st.swap.is_pending();
+                    bridge_active = (st.ctrl.active_section() == shell::Section::Party) ||
+                                    st.swap.is_pending() || st.blade_edit.is_pending();
                 }
             }
 
-            // Recompute impact immediately when Review enters on this frame.
             const auto& store = guide::shared_codex_store();
             const uint64_t sig = plan_signature(st.swap.staged_plan(), store.loaded);
             if (sig != st.last_impact_sig) {
                 st.last_impact_sig = sig;
-                if (st.swap.staged_plan()) {
-                    st.impact = party_ui::compute_party_impact(store.loaded ? &store.index : nullptr,
-                                                              st.live_snap, *st.swap.staged_plan());
-                } else {
-                    st.impact = {};
-                }
+                st.impact = st.swap.staged_plan()
+                                ? party_ui::compute_party_impact(store.loaded ? &store.index : nullptr,
+                                                                 st.live_snap, *st.swap.staged_plan())
+                                : party_ui::PartyImpactSummary{};
             }
         }
 
@@ -494,7 +825,18 @@ void register_shell_module() {
             const auto res = xc2::inventory::submit_formation(*submit_plan);
             auto& st = mod();
             std::lock_guard<std::mutex> lock(st.mu);
-            st.swap.note_submit_result(res);
+            if (submit_is_blade) st.blade_edit.note_submit_result(res);
+            else st.swap.note_submit_result(res);
+            return true;
+        }
+        if (codex_jump) {
+            const bool opened =
+                codex_jump->kind == guide::FieldLinkKind::Blade   ? guide::jump_to_blade_affinity(codex_jump->id)
+                : codex_jump->kind == guide::FieldLinkKind::Quest ? guide::jump_to_quest(codex_jump->id)
+                                                                  : guide::jump_to_material(codex_jump->id, codex_jump->site);
+            auto& st = mod();
+            std::lock_guard<std::mutex> lock(st.mu);
+            st.field_state.jump_failed = !opened;
             return true;
         }
         if (update_bridge) sync_status_bridge(bridge_active);
@@ -516,8 +858,24 @@ void register_shell_module() {
     d.on_draw = [](const Canvas& c, const Rect& safe_rect, float alpha) {
         auto& st = mod();
         std::lock_guard<std::mutex> lock(st.mu);
-        draw_shell_frame(c, safe_rect, alpha, st.ctrl, st.party_vm, ui::hub_english(),
-                         &st.swap, &st.live_gate, &st.impact, st.last_now_sec);
+        const auto& store = guide::shared_codex_store();
+        ShellRenderBundle bundle{};
+        bundle.swap = &st.swap;
+        bundle.party_gate = &st.live_gate;
+        bundle.impact = &st.impact;
+        bundle.party_subtab = st.party_subtab;
+        bundle.blade_edit = &st.blade_edit;
+        bundle.blade_gate = &st.blade_gate;
+        bundle.live_snap = &st.live_snap;
+        bundle.codex_db = store.loaded ? &store.index : nullptr;
+        bundle.blade_rows = &st.blade_rows;
+        bundle.blade_actions = &st.blade_actions;
+        bundle.field_state = &st.field_state;
+        bundle.field_report = &st.field_report;
+        bundle.field_skill_ids = &st.field_skill_ids;
+        bundle.field_links = &st.field_links;
+        bundle.now_sec = st.last_now_sec;
+        draw_shell_frame(c, safe_rect, alpha, st.ctrl, st.party_vm, ui::hub_english(), &bundle);
     };
     ui::register_hub_module(std::move(d));
 }
@@ -529,6 +887,7 @@ void shutdown_shell() {
         s.open = false;
         s.ctrl.on_close();
         s.swap.on_leave_page();
+        s.blade_edit.on_leave_page();
         s.backdrop.release();
     }
     sync_status_bridge(false);

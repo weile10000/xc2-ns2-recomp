@@ -463,6 +463,7 @@ inline int render_party_p53a_sample(nxrt::gfx::Device& device, nxrt::gfx::Render
     snap.in_game = true;
     snap.chapter = 8;
     snap.unlocked_slots = 3;
+    snap.roster.unlocked = 3;
     snap.roster.scenario = 8000;
     snap.roster.leader_kind = 3;
     snap.roster.leader_id = 1;
@@ -502,7 +503,13 @@ inline int render_party_p53a_sample(nxrt::gfx::Device& device, nxrt::gfx::Render
 
     const auto token = nxrt::gfx::register_canvas(
         nxrt::gfx::CanvasLayerId::ModalHub, {}, [&](const nxrt::gfx::CanvasBuildCtx& c) {
-            draw_shell_frame(c, c.safe_rect, 1.0f, ctrl, vm, english, &swap, &gate, &impact, now_sec);
+            ShellRenderBundle bundle{};
+            bundle.swap = &swap;
+            bundle.party_gate = &gate;
+            bundle.impact = &impact;
+            bundle.party_subtab = blades_ui::PartySubTab::Formation;
+            bundle.now_sec = now_sec;
+            draw_shell_frame(c, c.safe_rect, 1.0f, ctrl, vm, english, &bundle);
         });
 
     auto capture_one = [&](const char* file) -> bool {
@@ -554,10 +561,197 @@ inline int render_party_p53a_sample(nxrt::gfx::Device& device, nxrt::gfx::Render
     return ok ? 0 : 4;
 }
 
+inline int render_p53b_sample(nxrt::gfx::Device& device, nxrt::gfx::Renderer& renderer) {
+    const char* root = std::getenv("NXRT_FS_ROMFS");
+    if (!root || !*root) return 2;
+    nxrt::play::StartOptions opts{};
+    opts.device = &device;
+    opts.renderer = &renderer;
+    if (!nxrt::play::start(opts)) return 3;
+    nav::mesh_init(root);
+
+    codex::LiveProgressSnapshot snap{};
+    snap.valid = true;
+    snap.in_game = true;
+    snap.chapter = 8;
+    snap.unlocked_slots = 3;
+    snap.roster.unlocked = 3;
+    snap.roster.scenario = 8000;
+    snap.roster.leader_kind = 3;
+    snap.roster.leader_id = 1;
+    snap.roster.control = {1, 2, 3};
+    snap.roster.overdrives = 3;
+    snap.roster.members = {1, 2, 4, 6, 3, 0, 0, 0, 0, 0};
+    snap.roster.gear[1].blades = {1001, 0, 1008, 1002, 0};
+    snap.roster.gear[1].bonded = {1, 0, 1, 1, 0};
+    snap.roster.gear[2].blades = {1004, 0, 0, 0, 0};
+    snap.roster.gear[2].bonded = {2, 0, 0, 0, 0};
+    snap.roster.gear[4].blades = {1005, 1006, 1007, 0, 0};
+    snap.roster.gear[6].blades = {1009, 1014, 0, 0, 0};
+    snap.roster.gear[3].blades = {1010, 0, 0, 0, 0};
+    snap.driver_status[1].level = 84; snap.driver_status[1].blades = {1001, 0, 1008}; snap.driver_status[1].lead_blade = 1001; snap.driver_status[1].arts[1] = {10, 0, 0};
+    snap.driver_status[2].level = 83; snap.driver_status[2].blades = {1004, 0, 0}; snap.driver_status[2].lead_blade = 1004; snap.driver_status[2].arts[2] = {20, 0, 0};
+    snap.driver_status[4].level = 82; snap.driver_status[4].blades = {1005, 1006, 1007}; snap.driver_status[4].lead_blade = 1005; snap.driver_status[4].arts[3] = {30, 0, 0};
+
+    auto add_bl = [&](uint16_t id, uint16_t bond, uint16_t own, uint8_t elem, uint8_t wt, uint8_t state = 1,
+                      uint16_t fsk = 0, uint8_t flv = 0) {
+        auto& bs = snap.blade_status[id];
+        bs.state = state;
+        bs.bonded_driver = bond;
+        bs.owner_driver = own;
+        bs.element = elem;
+        bs.weapon_type = wt;
+        bs.hana_element = elem;
+        bs.hana_role = 2;
+        if (fsk) bs.field_skills[0] = {fsk, flv};
+        const uint16_t idx = static_cast<uint16_t>(id - (id >= 1014 && id <= 1189 ? 994 : 1001));
+        snap.roster.records.push_back({id, state, bond, own, idx, 0, 0, wt});
+    };
+    add_bl(1001, 1, 1, 1, 1, 1, 1, 3);  // Pyra: Fire Mastery Lv.3
+    add_bl(1008, 1, 1, 3, 1, 1, 3, 3);  // Roc: Wind Mastery Lv.3
+    add_bl(1024, 1, 0, 2, 1, 1, 2, 2);  // Praxis: Water Mastery Lv.2 + Superstrength Lv.1
+    snap.blade_status[1024].field_skills[1] = {5, 1};
+    add_bl(1014, 6, 6, 2, 4, 1, 2, 3);  // Aegaeon
+    add_bl(1015, 1, 0, 6, 4, 1, 4, 2);  // Godfrey
+    add_bl(1029, 2, 0, 6, 2, 2, 4, 3);  // Ursula (Merc)
+    add_bl(1004, 2, 2, 2, 2, 1, 2, 3);  // Dromarch
+    add_bl(1005, 4, 4, 4, 3, 1, 1, 2);  // Poppi alpha
+    add_bl(1006, 4, 4, 1, 3, 1, 1, 2);  // Poppi QT
+    add_bl(1007, 4, 4, 6, 3, 1, 4, 3);  // Poppi QTpi
+    snap.roster.mercs[0] = 1029;
+    snap.roster.teams[0] = 1;
+    snap.roster.missions[0] = 101;
+
+    guide::world::Index db{};
+    auto add_blade_name = [&](uint16_t id, const char* zh, const char* en) {
+        guide::world::BladeEntry e{};
+        e.id = id;
+        e.name = {zh, en};
+        db.showcase.blades.push_back(std::move(e));
+    };
+    add_blade_name(1001, "焰", "Pyra");
+    add_blade_name(1002, "光", "Mythra");
+    add_blade_name(1004, "白虎", "Dromarch");
+    add_blade_name(1005, "花JS", "Poppi alpha");
+    add_blade_name(1006, "花JK", "Poppi QT");
+    add_blade_name(1007, "花JD", "Poppi QTpi");
+    add_blade_name(1008, "朱雀", "Roc");
+    add_blade_name(1009, "迦具土", "Brighid");
+    add_blade_name(1010, "彩歌", "Pandoria");
+    add_blade_name(1014, "绵津见", "Aegaeon");
+    add_blade_name(1015, "红莲", "Godfrey");
+    add_blade_name(1024, "水分", "Praxis");
+    add_blade_name(1029, "七冰", "Ursula");
+    db.driver_classes[{0, 1, 1}] = {"大师攻击者", "Master Attacker"};
+    db.driver_classes[{1, 1, 1}] = {"大师攻击者", "Master Attacker"};
+    db.weapon_roles = {{1, 1}, {2, 3}, {3, 2}, {4, 2}};
+    for (uint32_t e = 1; e <= 8; ++e) db.hana_elements[e] = static_cast<uint8_t>(e);
+    db.hana_roles[2] = 2;
+    db.wpn_type_names[1] = {"圣杯之剑 / 长枪", "Aegis / Megalance"};
+    db.wpn_type_names[2] = {"双环 / 拳套", "Twin Rings / Knuckle"};
+    db.wpn_type_names[3] = {"人造盾剑", "Poppi"};
+    db.wpn_type_names[4] = {"武士刀 / 盾锤", "Katana / Shield Hammer"};
+    db.arts_by_weapon[{1, 1}] = {10};
+    db.arts_by_weapon[{2, 2}] = {20};
+    db.arts_by_weapon[{4, 3}] = {30};
+    db.art_details[10].combo_mask = 1u << 0;
+    db.art_details[20].combo_mask = 1u << 1;
+    db.art_details[30].combo_mask = 1u << 2;
+    db.blade_routes = {{1, 2, 1}, {1, 2, 6}, {2, 2, 2}, {3, 3, 4}, {4, 1, 3}, {6, 2, 3}};
+    db.field_names[1] = {"火属性之力", "Fire Mastery"};
+    db.field_names[2] = {"水属性之力", "Water Mastery"};
+    db.field_names[3] = {"风属性之力", "Wind Mastery"};
+    db.field_names[4] = {"冰属性之力", "Ice Mastery"};
+    db.field_names[5] = {"怪力", "Superstrength"};
+    auto add_check = [&](uint16_t sk, uint8_t lv) {
+        guide::world::FieldCheck fc{};
+        fc.needs[0] = {sk, lv};
+        db.field_checks.push_back(fc);
+    };
+    add_check(1, 5);
+    add_check(1, 9);
+    add_check(2, 5);
+    db.field_individual.push_back({1, 3});
+
+    const auto vm = shell::build_party_view_model(snap);
+    blades_ui::BladeLiveGate bgate{true, false, false, 77, true, snap.roster};
+    blades_ui::BladeEditController bedit{};
+    bedit.set_driver(1);
+    auto brows = guide::blades::collect(db, snap, 1);
+    int praxis_idx = 0;
+    for (int i = 0; i < static_cast<int>(brows.size()); ++i) {
+        if (brows[static_cast<size_t>(i)].id == 1024) { praxis_idx = i; break; }
+    }
+    bedit.set_selection(praxis_idx, static_cast<int>(brows.size()), 6, 1024, false, 1.0);
+    const auto bacts = blades_ui::collect_blade_actions(bgate, 1, brows[static_cast<size_t>(praxis_idx)]);
+
+    const auto frep = guide::field::analyze(db, snap);
+    blades_ui::FieldSkillsState fstate{};
+    const auto fids = blades_ui::collect_field_skill_ids(frep, fstate.mode);
+    const std::vector<guide::FieldLink> flinks{{guide::FieldLinkKind::Blade, 1001}};
+
+    shell::ShellController ctrl{};
+    ctrl.select_section(shell::Section::Party);
+    ctrl.set_focus_zone(shell::FocusZone::Content);
+    blades_ui::PartySubTab subtab = blades_ui::PartySubTab::Blades;
+
+    const auto token = nxrt::gfx::register_canvas(
+        nxrt::gfx::CanvasLayerId::ModalHub, {}, [&](const nxrt::gfx::CanvasBuildCtx& c) {
+            ShellRenderBundle bundle{};
+            bundle.party_subtab = subtab;
+            bundle.blade_edit = &bedit;
+            bundle.blade_gate = &bgate;
+            bundle.live_snap = &snap;
+            bundle.codex_db = &db;
+            bundle.blade_rows = &brows;
+            bundle.blade_actions = &bacts;
+            bundle.field_state = &fstate;
+            bundle.field_report = &frep;
+            bundle.field_skill_ids = &fids;
+            bundle.field_links = &flinks;
+            bundle.now_sec = 2.0;
+            draw_shell_frame(c, c.safe_rect, 1.0f, ctrl, vm, false, &bundle);
+        });
+
+    auto capture_one = [&](const char* file) -> bool {
+        for (int f = 0; f < 4; ++f) {
+            nxrt::gfx::FrameInfo frame{};
+            if (!renderer.begin_frame(&frame)) return false;
+            std::vector<uint8_t> pixels;
+            uint32_t w = 0, h = 0;
+            const bool want = (f == 3);
+            if (want) renderer.capture_next_frame(&pixels, &w, &h);
+            renderer.end_frame();
+            if (want) {
+                if (w != 1920 || h != 1080 || pixels.size() != size_t(w) * h * 4 ||
+                    !nxrt::gfx::save_png_rgba(file, pixels.data(), w, h))
+                    return false;
+                NXLOG_I("alvis", "p53b %s %ux%u", file, w, h);
+            }
+        }
+        return true;
+    };
+
+    bool ok = token != 0;
+    if (ok) { subtab = blades_ui::PartySubTab::Blades; ok = capture_one("p53b-blades-zh.png"); }
+    if (ok) { subtab = blades_ui::PartySubTab::Synergy; ok = capture_one("p53b-synergy-zh.png"); }
+    if (ok) { subtab = blades_ui::PartySubTab::FieldSkills; ok = capture_one("p53b-field-zh.png"); }
+
+    renderer.wait_idle();
+    nxrt::gfx::unregister_canvas(token);
+    shutdown_shell();
+    ui::reset_atlas_cache();
+    nav::mesh_shutdown();
+    nxrt::play::stop();
+    nxrt::play::release_overlay();
+    return ok ? 0 : 4;
+}
+
 inline int render_sample(nxrt::gfx::Device &device, nxrt::gfx::Renderer &renderer) {
     if (const char* mode = std::getenv("XC2_ALVIS_RENDER_SAMPLE")) {
         if (std::string(mode) == "p52b") return render_shell_sample(device, renderer);
         if (std::string(mode) == "p53a") return render_party_p53a_sample(device, renderer);
+        if (std::string(mode) == "p53b") return render_p53b_sample(device, renderer);
     }
     const char *root = std::getenv("NXRT_FS_ROMFS");
     if (!root || !*root)

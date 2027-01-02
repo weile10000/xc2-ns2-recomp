@@ -671,7 +671,9 @@ inline std::string resolve_blade_label(const codex::LiveProgressSnapshot& snap, 
     return (english ? "Blade #" : "异刃 #") + std::to_string(bid);
 }
 
-inline PartyViewModel build_party_view_model(const codex::LiveProgressSnapshot& snap) {
+template <typename ResolveBladeFn>
+inline PartyViewModel build_party_view_model_with_names(const codex::LiveProgressSnapshot& snap,
+                                                        ResolveBladeFn&& resolve_blade) {
     PartyViewModel vm{};
     vm.valid = snap.valid;
     vm.in_game = snap.in_game;
@@ -723,8 +725,8 @@ inline PartyViewModel build_party_view_model(const codex::LiveProgressSnapshot& 
         }
 
         for (size_t b = 0; b < 3; ++b) {
-            row.blade_zh[b] = resolve_blade_label(snap, row.blades[b], false);
-            row.blade_en[b] = resolve_blade_label(snap, row.blades[b], true);
+            row.blade_zh[b] = resolve_blade(row.blades[b], false);
+            row.blade_en[b] = resolve_blade(row.blades[b], true);
         }
         vm.rows.push_back(std::move(row));
     };
@@ -742,6 +744,11 @@ inline PartyViewModel build_party_view_model(const codex::LiveProgressSnapshot& 
         }
     }
     return vm;
+}
+
+inline PartyViewModel build_party_view_model(const codex::LiveProgressSnapshot& snap) {
+    return build_party_view_model_with_names(
+        snap, [&](uint16_t bid, bool en) { return resolve_blade_label(snap, bid, en); });
 }
 
 }  // namespace xc2::alvis::shell
