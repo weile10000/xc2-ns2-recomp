@@ -138,19 +138,26 @@ int main() {
     for (float sc : {0.5f, 1.f, 2.f}) {
         const Rect2D bar{100, 70, 932*sc, 34*sc};
         const auto exp = expand_button(bar, sc);
+        const auto fnt = font_scale_button(bar, sc);
         const auto zh = language_button(bar, false, sc);
         const auto en = language_button(bar, true, sc);
-        // Expand button sits cleanly to the left of "[G / R3]" + "中文 / EN"
-        EXPECT_TRUE(exp.x + exp.w <= zh.x - 68.f * sc);
-        // 3, 4, and 5 top-level Hub tabs must all stay strictly left of Expand + "[G / R3]" + "中文 / EN"
-        for (int ntabs : {3, 4, 5}) {
+        // Font-size button sits cleanly between Expand and "[G / R3]" + "中文 / EN"
+        EXPECT_TRUE(exp.x + exp.w <= fnt.x - 4.f * sc);
+        EXPECT_TRUE(fnt.x + fnt.w <= zh.x - 68.f * sc);
+        // 3, 4, 5, and 6 top-level Hub tabs must all stay strictly left of Expand + Font + "[G / R3]" + "中文 / EN"
+        for (int ntabs : {3, 4, 5, 6}) {
             const auto tab = compute_tab_rect(bar, ntabs - 1, ntabs, sc);
             EXPECT_TRUE(tab.x + tab.w <= exp.x - 4.f * sc);
         }
         EXPECT_TRUE(en.x > zh.x + zh.w);
         EXPECT_TRUE(point_in_rect(en.x + 20*sc, en.y + 15*sc, en));
         EXPECT_TRUE(!point_in_rect(en.x + 20*sc, en.y + 15*sc, zh));
+        EXPECT_TRUE(point_in_rect(fnt.x + 20*sc, fnt.y + 15*sc, fnt));
+        EXPECT_TRUE(!point_in_rect(fnt.x + 20*sc, fnt.y + 15*sc, exp));
     }
+    EXPECT_EQ(hub_text_scale_percent(next_hub_text_scale(1.00f)), 115);
+    EXPECT_EQ(hub_text_scale_percent(next_hub_text_scale(1.15f)), 130);
+    EXPECT_EQ(hub_text_scale_percent(next_hub_text_scale(1.30f)), 100);
     hub_language.store(HubLanguage::English);
     EXPECT_TRUE(hub_message("自动保存 02") == "Auto 02");
     EXPECT_TRUE(hub_message("第 3 章 · 战争 · 二周目") == "Chapter 3 · NG+");

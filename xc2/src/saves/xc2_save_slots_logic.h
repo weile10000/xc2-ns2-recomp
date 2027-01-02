@@ -37,6 +37,7 @@ constexpr int kMaxManualSlots = 32;
 constexpr int kMaxAutoSlots = 5;
 constexpr int kMaxAutoBackups = 15;
 constexpr int kMinNativeBackupReserve = 5;
+constexpr int kMaxAlvisBackups = 10;
 constexpr int kMaxPreRestoreBackups = kMaxAutoBackups;  // legacy alias for tests/callers
 
 inline std::string path_to_u8(const stdfs::path& p) {
@@ -129,6 +130,10 @@ inline bool is_manual_backup_name(const std::string& name) {
     return is_backup_folder_name(name) && name.find("_manual") != std::string::npos;
 }
 
+inline bool is_alvis_backup_name(const std::string& name) {
+    return is_backup_folder_name(name) && name.find("_alvis") != std::string::npos;
+}
+
 inline bool is_pre_restore_backup_name(const std::string& name) {
     return is_backup_folder_name(name) && name.find("_pre_restore") != std::string::npos;
 }
@@ -138,16 +143,16 @@ inline bool is_native_backup_name(const std::string& name) {
 }
 
 // Unified automatic-backup rotation (Plan A):
-// - Keeps total non-manual backups (native rolling + *_pre_restore) <= max_total (default 15).
+// - Keeps total non-manual, non-Alvis backups (native rolling + *_pre_restore) <= max_total (default 15).
 // - Reserves up to `min_native_reserve` (default 5) newest native backups so rapid consecutive hot-loads
 //   never wipe out cross-day native safety snapshots.
-// - Never touches *_manual backups created explicitly by the player.
+// - Never touches *_manual backups created explicitly by the player or *_alvis rolling backups.
 inline std::vector<std::string> auto_backups_to_prune(std::vector<std::string> names,
                                                       int max_total = kMaxAutoBackups,
                                                       int min_native_reserve = kMinNativeBackupReserve) {
     std::vector<std::string> autos;
     for (auto& n : names) {
-        if (is_backup_folder_name(n) && !is_manual_backup_name(n)) {
+        if (is_backup_folder_name(n) && !is_manual_backup_name(n) && !is_alvis_backup_name(n)) {
             autos.push_back(std::move(n));
         }
     }
@@ -223,6 +228,55 @@ inline std::vector<std::string> pre_restore_backups_to_prune(std::vector<std::st
 
 inline int prune_pre_restore_backups(const stdfs::path& backup_root, int max_keep = kMaxPreRestoreBackups) {
     return prune_auto_backups(backup_root, max_keep, kMinNativeBackupReserve);
+}
+
+// Dedicated rolling rotation for *_alvis backups: keeps newest `max_keep` (default 10)
+// and never touches *_manual, *_pre_restore, or native timestamp backups.
+inline std::vector<std::string> alvis_backups_to_prune(std::vector<std::string> names,
+                                                       int max_keep = kMaxAlvisBackups) {
+    std::vector<std::string> alvis;
+    for (auto& n : names) {
+        if (is_alvis_backup_name(n)) alvis.push_back(std::move(n));
+    }
+    std::sort(alvis.begin(), alvis.end(), std::greater<>());
+    alvis.erase(std::unique(alvis.begin(), alvis.end()), alvis.end());
+    std::vector<std::string> drop;
+    const size_t keep = (max_keep > 0) ? static_cast<size_t>(max_keep) : 0u;
+    for (size_t i = keep; i < alvis.size(); ++i) {
+        drop.push_back(std::move(alvis[i]));
+    }
+    return drop;
+}
+
+inline int prune_alvis_backups(const stdfs::path& backup_root, int max_keep = kMaxAlvisBackups) {
+    std::error_code ec;
+    if (!stdfs::is_directory(backup_root, ec)) return 0;
+    std::vector<std::string> names;
+    for (const auto& ent : stdfs::directory_iterator(backup_root, ec)) {
+        std::error_code e2;
+        if (!ent.is_directory(e2)) continue;
+        names.push_back(path_to_u8(ent.path().filename()));
+    }
+    int removed = 0;
+    for (const auto& old_name : alvis_backups_to_prune(std::move(names), max_keep)) {
+        std::error_code e2;
+        stdfs::remove_all(backup_root / u8_to_path(old_name), e2);
+        if (!e2) ++removed;
+    }
+    return removed;
+}
+
+inline stdfs::path find_newest_alvis_backup(const stdfs::path& backup_root) {
+    std::error_code ec;
+    if (!stdfs::is_directory(backup_root, ec)) return {};
+    std::string best;
+    for (const auto& ent : stdfs::directory_iterator(backup_root, ec)) {
+        std::error_code e2;
+        if (!ent.is_directory(e2)) continue;
+        const std::string name = path_to_u8(ent.path().filename());
+        if (is_alvis_backup_name(name) && name > best) best = name;
+    }
+    return best.empty() ? stdfs::path{} : (backup_root / u8_to_path(best));
 }
 
 inline bool paths_overlap(const stdfs::path& a_in, const stdfs::path& b_in) {
@@ -1274,6 +1328,53 @@ inline bool copy_filtered_save_tree(const stdfs::path& src_tree, const stdfs::pa
     return true;
 }
 
+inline bool save_tree_matches(const stdfs::path& a_root, const stdfs::path& b_root) {
+    auto collect = [](const stdfs::path& root, std::vector<std::pair<std::string, uintmax_t>>& out) -> bool {
+        out.clear();
+        std::error_code ec;
+        if (!stdfs::is_directory(root, ec)) return false;
+        for (stdfs::recursive_directory_iterator it(root, ec), end; !ec && it != end; it.increment(ec)) {
+            std::error_code e2;
+            std::string rel = path_to_u8(stdfs::relative(it->path(), root, e2));
+            if (e2) return false;
+            std::replace(rel.begin(), rel.end(), '\\', '/');
+            const bool is_dir = it->is_directory(e2);
+            const std::string name = path_to_u8(it->path().filename());
+            const bool app_dir = is_dir && it.depth() == 0 && is_app_prefix(name);
+            if (is_transient_name(name) || (!app_dir && !is_backed_up_rel(rel))) {
+                if (is_dir) it.disable_recursion_pending();
+                continue;
+            }
+            if (!is_dir && it->is_regular_file(e2)) {
+                const auto sz = it->file_size(e2);
+                if (e2) return false;
+                out.emplace_back(std::move(rel), sz);
+            }
+        }
+        if (ec || out.empty()) return false;
+        std::sort(out.begin(), out.end());
+        return true;
+    };
+    std::vector<std::pair<std::string, uintmax_t>> fa, fb;
+    if (!collect(a_root, fa) || !collect(b_root, fb) || fa != fb) return false;
+    std::vector<char> ba(65536), bb(65536);
+    for (const auto& [rel, sz] : fa) {
+        std::ifstream ia(a_root / u8_to_path(rel), std::ios::binary);
+        std::ifstream ib(b_root / u8_to_path(rel), std::ios::binary);
+        if (!ia || !ib) return false;
+        uintmax_t rem = sz;
+        while (rem > 0) {
+            const auto chunk = static_cast<std::streamsize>((std::min<uintmax_t>)(rem, ba.size()));
+            ia.read(ba.data(), chunk);
+            ib.read(bb.data(), chunk);
+            if (ia.gcount() != chunk || ib.gcount() != chunk) return false;
+            if (std::memcmp(ba.data(), bb.data(), static_cast<size_t>(chunk)) != 0) return false;
+            rem -= static_cast<uintmax_t>(chunk);
+        }
+    }
+    return true;
+}
+
 inline bool snapshot_save_tree_atomic(const stdfs::path& src_save_root, const stdfs::path& dst_final_dir,
                                       std::string* out_err = nullptr) {
     if (paths_overlap(src_save_root, dst_final_dir)) {
@@ -1493,6 +1594,8 @@ inline std::string format_stamp_pretty(const std::string& stamp) {
     pretty[16] = ':';
     if (stamp.find("_pre_restore") != std::string::npos) {
         pretty += " [载入前备份]";
+    } else if (stamp.find("_alvis") != std::string::npos) {
+        pretty += " [Alvis 备份]";
     } else if (stamp.find("_manual") != std::string::npos) {
         pretty += " [手动备份]";
     } else if (stamp.size() == 19) {

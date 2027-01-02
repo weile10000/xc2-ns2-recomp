@@ -565,6 +565,16 @@ struct WorldPanel {
     bool input(const Event &e, Rect r, float s);
     void draw(const Canvas &c, Rect r, float alpha) const;
 
+    enum class ExternalJumpKind : uint8_t { None, Monster, Material, Pouch, Talk, Quest, BladeAffinity };
+    struct ExternalJump {
+        ExternalJumpKind kind = ExternalJumpKind::None;
+        size_t index = 0;
+        uint32_t id = 0;
+        bool auto_travel = false;
+    } pending_jump;
+    void queue_external_jump(ExternalJump j);
+    void consume_external_jump();
+
     // Monster Codex, Drop Reverse Lookup & Navigation (xc2_guide_monsters.cpp)
     void rebuild_ordered_sites();
     const world::Site *active_site() const;

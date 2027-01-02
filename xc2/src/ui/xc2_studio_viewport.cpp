@@ -48,6 +48,8 @@ void StudioViewportController::acquire(Owner owner, bool default_anim_bar_expand
     const auto res = session_.claim(owner, default_anim_bar_expanded);
     dragging_ = false;
     panning_ = false;
+    // Always enforce subject_only ownership so AlvisShell transparency never leaks into FittingRoom or Codex.
+    studio::set_subject_only(owner == Owner::AlvisShell);
     if (res.owner_changed) {
         if (res.should_stop_voice) stop_voice();
         voice_cached_speaker_ = 0;
@@ -66,6 +68,7 @@ void StudioViewportController::release(Owner owner) {
     voice_cached_menu_ = {};
     cur_voices_ = {};
     voice_scroll_ = 0;
+    studio::set_subject_only(false);
     studio::set_active(false);
 }
 

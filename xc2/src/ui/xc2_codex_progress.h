@@ -36,6 +36,9 @@
 #undef max
 
 #include "xc2_world_codex.h"
+#include "../xc2_driver_arts.h"
+#include "../alvis/loadout.h"
+#include "../xc2_party_formation.h"
 
 namespace xc2::codex {
 
@@ -63,6 +66,11 @@ constexpr size_t   kBaseOffScenarioFlag = 0x104bc6u;  // u16 ScenarioFlag
 constexpr size_t   kBaseOffBookKills    = 0x1063c4u;  // 32-bit flag bank (0x2a5a10 type 0x20: shop PrivilegeFlag & kills)
 constexpr uint32_t kBookKillIndexBias   = 322u;
 constexpr size_t   kBaseOffNgPlus       = 0x10ae81u;  // u8 NG+ flag (!= 0)
+constexpr size_t   kIraDriverStride     = 0x000dacu;  // 9 Torna characters (CHR_Dr 17..25) inside ira_save_data
+constexpr size_t   kIraDriverCount      = 9u;
+constexpr size_t   kIraOffPartyRear1    = 0x010d04u;  // Torna Rear Guard 1 (3 active slots, stride 6)
+constexpr size_t   kIraOffPartyRear2    = 0x010d40u;  // Torna Rear Guard 2 (3 active slots, stride 6)
+constexpr size_t   kIraSaveExtent       = 0x010d80u;
 constexpr uint32_t kMaxBookId           = 1000u;
 
 inline std::string path_to_u8(const stdfs::path& p) {
@@ -140,23 +148,304 @@ inline AffinityChart read_affinity_chart(const uint8_t *blade, uint16_t id) {
 struct LiveCommonBlade {
     uint16_t id = 0;           // GfDataBlade blade_id (1197..1422)
     uint8_t wpn_type = 0;      // +0x821 BTL_WpnType
-    uint8_t element = 0;       // +0x822 attribute
+    uint8_t element = 0;       // +0x823 attribute
     uint16_t owner_driver = 0; // +0x004 owner driver_id
     std::string model;         // +0x70c e.g. "bl/bl200101"
     std::string motion;        // +0x734 e.g. "bl/bl200101"
-    std::string name;          // +0x858 live UTF-8 name
+    std::string name;          // +0x858 live UTF-8 name (often JP template name)
+    uint16_t name_id = 0;      // +0x834 bld_bladename localized name ID (1..325)
 
     bool operator==(const LiveCommonBlade& o) const {
         return id == o.id && wpn_type == o.wpn_type && element == o.element &&
-               owner_driver == o.owner_driver && model == o.model &&
-               motion == o.motion && name == o.name;
+               owner_driver == o.owner_driver && name_id == o.name_id &&
+               model == o.model && motion == o.motion && name == o.name;
     }
 };
 
+struct DriverPouchSlot {
+    uint16_t item_id = 0;      // ITM_FavoriteList ID (40001..40428) or 0 if empty
+    bool unlocked = false;
+    float remaining_sec = 0.f;
+    bool operator==(const DriverPouchSlot& o) const {
+        return item_id == o.item_id && unlocked == o.unlocked &&
+               static_cast<int>(remaining_sec) == static_cast<int>(o.remaining_sec);
+    }
+};
+
+// Native positions are meaningful even when earlier positions are empty.
+using PartyRoster = formation::Roster;
+
+// Requires the same mapped base span as parse_base_progress. Preserve malformed
+// slots as a read-only view and never turn them into writable empty positions.
+inline uint8_t party_slots(const uint8_t *base) {
+    // Retail 0x52bbd0 reads two bits from the one-bit flag bank.
+    auto flag = [&](unsigned id) { return base[kBaseOffBookSeenBits + id/8] & (1u << (id%8)); };
+    return flag(0x8a00) ? 3 : flag(0x89ff) ? 2 : 1;
+}
+
+inline std::array<uint16_t, 18> party_mercs(const uint8_t *base) {
+    std::array<uint16_t, 18> mercs{};
+    uint32_t teams = 0;
+    std::memcpy(&teams, base+0x109940, 4);
+    for (uint32_t i = 0; i < teams && i < 3; ++i)
+        std::memcpy(mercs.data()+6*i, base+0x1098c8+i*0x28, 12);
+    return mercs;
+}
+
+constexpr size_t kFormationExtent = 0x10ae84;
+inline PartyRoster read_party(const uint8_t *base, size_t size = kFormationExtent) {
+    PartyRoster out;
+    out.unlocked = party_slots(base);
+    const auto mercs = party_mercs(base);
+    out.mercs = mercs;
+    uint64_t team_count{};
+    std::memcpy(&team_count,base+0x109940,8);
+    if (team_count > 3) out.irregular = true;
+    for (unsigned i = 0; i < 3; ++i) {
+        out.teams[i] = UINT32_MAX-i;
+        if (i >= team_count) continue;
+        const auto *row = base+0x1098c8+i*0x28;
+        std::memcpy(&out.teams[i],row+16,4);
+        std::memcpy(&out.missions[i],row+20,4);
+    }
+    if (size >= kBaseOffItemBox + kItemBoxSlotsBytes)
+        for (size_t off = 0; off+kItemSlotStride <= kItemBoxSlotsBytes; off += kItemSlotStride) {
+            uint32_t w{};
+            std::memcpy(&w,base+kBaseOffItemBox+off,4);
+            if ((w & 0x7ffffu) == ((6u << 13) | 408u)) out.overdrives += (w >> 19) & 1023u;
+        }
+    out.aegis_form = base[0x10ae7d];
+    for (unsigned bit : {0xbdcd, 0xd880})
+        if (base[kBaseOffBookSeenBits + bit/8] & (1u << (bit%8)))
+            out.relaxation_flags |= bit == 0xbdcd ? 1 : 2;
+    auto word = [](const uint8_t *p) {
+        uint16_t v;
+        std::memcpy(&v, p, 2);
+        return v;
+    };
+    if (size >= kFormationExtent) out.linked_form = base[0x10ae83];
+    const auto *nia = base + kBaseOffDrivers + kDriverStride;
+    out.nia_driver_state = word(nia+12);
+    out.nia_driver_id = word(nia+14);
+    out.mirror_bond = word(base + 0x14c1e); // 1050 mirrors 1022's bond.
+    out.scenario = word(base + kBaseOffScenarioFlag);
+    const auto *party = base + kBaseOffPartyVanguard;
+    for (size_t i = 0; i < out.members.size(); ++i) {
+        const auto *row = party + i*kPartySlotStride;
+        const auto id = word(row);
+        if (i < 3) out.control[i] = word(row+2);
+        if (!id) continue;
+        if (id <= kDriverCount) out.members[i] = id;
+        if (id >= out.gear.size()) { out.irregular = true; continue; }
+        const auto *d = base + kBaseOffDrivers + (id-1)*kDriverStride;
+        if (word(d+12) != 1 || word(d+14) != id) out.irregular = true;
+        out.gear[id].slot = word(d+16);
+        std::memcpy(out.gear[id].blades.data(), d+kDriverOffBlades, id == 1 ? 10 : 6);
+    }
+    // Verify both sides of each engagement, including Rex's two extra slots.
+    // The bonded Driver (+2) need not be the equipped Driver (+4).
+    // An idle record can still be referenced by a temporarily absent Driver.
+    std::array<bool, kBladeSlotCount> absent{};
+    for (unsigned id = 1; id <= kDriverCount; ++id) {
+        if (std::find(out.members.begin(), out.members.end(), id) != out.members.end()) continue;
+        const auto *slots = base + kBaseOffDrivers + (id-1)*kDriverStride + kDriverOffBlades;
+        for (unsigned i = 0; i < (id == 1 ? 5u : 3u); ++i) {
+            auto blade = word(slots+2*i);
+            if (id == 2 && blade) out.nia_inactive_gear = true;
+            if (blade >= 1001 && blade <= 1422) absent[blade-1001] = true;
+        }
+    }
+    std::array<const uint8_t *, kBladeSlotCount> records{};
+    for (size_t i = 0; i < kBladeSlotCount; ++i) {
+        const auto *b = base + kBaseOffBladeTable + i*kBladeSlotStride;
+        const auto id = word(b+6);
+        if (i == 10 && !word(b))
+            out.dormant_nia = {id,0,word(b+2),word(b+4),10,b[0x89e],b[0x8a0],b[0x821]};
+        if (!word(b) || id < 1001 || id > 1422) continue;
+        if (records[id-1001]) out.irregular = true;
+        records[id-1001] = b;
+        out.records.push_back({id, word(b), word(b+2), word(b+4), uint16_t(i),
+                               b[0x89e], uint8_t(b[0x8a0] || absent[id-1001]), b[0x821]});
+    }
+    for (const auto &e : out.records) {
+        if (!e.owner || e.owner >= out.gear.size() ||
+            std::find(out.members.begin(), out.members.end(), e.owner) == out.members.end()) continue;
+        const auto &slots = out.gear[e.owner].blades;
+        if (!e.canonical() || std::find(slots.begin(), slots.end(), e.id) == slots.end())
+            out.restricted[e.owner] = true;
+    }
+    for (size_t id = 1; id < out.gear.size(); ++id) {
+        auto &g = out.gear[id];
+        for (size_t i = 0; i < g.blades.size(); ++i) {
+            const auto bid = g.blades[i];
+            if (!bid) continue;
+            const auto *b = bid >= 1001 && bid <= 1422 ? records[bid-1001] : nullptr;
+            if (!b || word(b) != 1 || word(b+4) != id) out.irregular = true;
+            else {
+                g.bonded[i] = word(b+2);
+                if (absent[bid-1001] || b[0x8a0] || std::find(mercs.begin(), mercs.end(), bid) != mercs.end())
+                    out.restricted[id] = true;
+            }
+        }
+    }
+    std::memcpy(&out.leader_kind, party+0x3c, 4);
+    std::memcpy(&out.leader_id, party+0x40, 4);
+    std::memcpy(&out.secondary_kind, party+0x44, 4);
+    std::memcpy(&out.secondary_id, party+0x48, 4);
+    return out;
+}
+
+struct DriverSkillBranch {
+    std::array<uint16_t, 3> skills{};
+    uint8_t unlocked = 0;  // 0..3 sequentially unlocked tiers along this branch
+    bool operator==(const DriverSkillBranch&) const = default;
+};
+
+struct DriverLiveStatus {
+    uint16_t level = 0;
+    std::array<uint16_t, 6> base_stats{}; // HP, Strength, Ether, Dexterity, Agility, Luck
+    uint16_t lead_blade = 0;
+    std::array<uint16_t, 3> blades{};                // +0x12 engaged blade IDs
+    std::array<DriverSkillBranch, 10> skill_branches{}; // +0x1c..+0x7f: [0..4] Standard Chart, [5..9] NG+ Hidden Chart
+    uint8_t acc_unlocked = 0;                        // +0x55f unlocked accessory slots (0..3)
+    std::array<DriverPouchSlot, 3> pouch{};          // +0x570..+0x587 (stride 8: f32 sec, u16 id, u8 unlocked, padding)
+    std::map<uint8_t, xc2::arts::Slots> arts;
+    std::map<uint8_t, uint32_t> wp;
+    std::array<uint8_t, 771> art_levels{};
+    bool operator==(const DriverLiveStatus&) const = default;
+};
+
+struct BladeLiveStatus {
+    struct FieldSkill {
+        uint16_t id{};
+        uint8_t level{};
+        bool operator==(const FieldSkill&) const = default;
+    };
+    std::array<FieldSkill, 3> field_skills{};
+    uint16_t state{}, bonded_driver{}, hana_role{}, hana_element{};
+    uint8_t element{};
+    bool mercenary{}, restricted{}, duplicate{};
+    uint16_t owner_driver = 0; // +0x004 owner driver_id
+    uint16_t wpn_id = 0;       // +0x82c ITM_PcWpn ID (verified retail 3.0.1 c_0036.cpp)
+    uint8_t weapon_type = 0;  // Retail chip selector, independent of weapon appearance.
+    guide::world::PouchPreferences preferences;
+    bool operator==(const BladeLiveStatus&) const = default;
+};
+
+// Both readers check the table extent before collecting equipment.
+inline uint8_t decode_acc_slot_count(uint8_t raw, bool default_two = false) {
+    // Retail f_710028d0e0 writes a bitmask at +0x55f (base) / +0x573 (Ira):
+    // bit 0 = slot 1 unlocked (2 slots), bit 1 = slot 2 unlocked (3 slots).
+    if (raw & 2u) return 3u;
+    if (raw & 1u) return 2u;
+    return default_two ? 2u : 1u;
+}
+
+inline void read_ira_equipment(const uint8_t *base, const uint8_t *ira, size_t ira_sz,
+                               std::vector<alvis::loadout::EquippedSlot> &slots_out,
+                               std::unordered_map<uint32_t, uint32_t> *owners = nullptr) {
+    if (!base || !ira || ira_sz < kIraSaveExtent) return;
+    auto get_b = [&](size_t off) { uint32_t v; std::memcpy(&v, base + off, 4); return v; };
+    auto get16_b = [&](size_t off) { uint16_t v; std::memcpy(&v, base + off, 2); return v; };
+    auto get_i = [&](size_t off) { uint32_t v; std::memcpy(&v, ira + off, 4); return v; };
+    auto get16_i = [&](size_t off) { uint16_t v; std::memcpy(&v, ira + off, 2); return v; };
+    // Retail 3.0.1 f_7100293ca0 / f_7100293e90 (ira_sd + (did-17)*0xdac):
+    // Slot 0: handle +0x574, item_id +0x578; Slot 1: handle +0x57c, item_id +0x580;
+    // Slot 2 (NG+): handle +0x2ec, item_id +0x2e8; unlock mask u8 at +0x573.
+    // Vanguard Weapon Attachment / Charm (f_71002939d0 / f_7100293a20): handle +0x5a0, item_id +0x5a4.
+    constexpr std::pair<size_t, size_t> kIraAccSlots[3] = {{0x574, 0x578}, {0x57c, 0x580}, {0x2ec, 0x2e8}};
+    for (unsigned i = 0; i < 3u; ++i) {
+        const size_t off = kIraDriverStride * i;
+        const uint16_t joined = get16_i(off + 0x20u);
+        const uint32_t did = get16_i(off + 0x22u);
+        if (!joined || did < 17u || did > 19u) continue;
+        const uint32_t unlocked = decode_acc_slot_count(ira[off + 0x573u], false);
+        for (uint8_t s = 0; s < 3u; ++s) {
+            const uint32_t handle = get_i(off + kIraAccSlots[s].first);
+            const uint32_t item_id = get16_i(off + kIraAccSlots[s].second);
+            if (handle && owners) (*owners)[handle] = did;
+            if (s < unlocked || handle || item_id) {
+                slots_out.push_back({did, alvis::loadout::SlotKind::Accessory, s,
+                                     (handle || item_id) ? item_id : 0u, handle ? (handle >> 6) : 0u});
+            }
+        }
+        const uint32_t ch_handle = get_i(off + 0x5a0u);
+        const uint32_t ch_id = get16_i(off + 0x5a4u);
+        if (ch_handle && owners) (*owners)[ch_handle] = did;
+        slots_out.push_back({did, alvis::loadout::SlotKind::Charm, 0u,
+                             (ch_handle || ch_id) ? ch_id : 0u, ch_handle ? (ch_handle >> 6) : 0u});
+    }
+    // Torna Blades (1127..1132) live in the same base GfDataBlade table (+0x5a2c).
+    for (unsigned i = 0; i < kBladeSlotCount; ++i) {
+        const size_t off = kBaseOffBladeTable + kBladeSlotStride * i;
+        if (!(get_b(off) & 65535u)) continue;
+        const uint32_t bid = get_b(off + 4u) >> 16;
+        if (bid < 1127u || bid > 1132u) continue;
+        const uint32_t unlocked = (std::min<uint32_t>)(3u, base[off + 0x822u]);
+        for (uint8_t s = 0; s < 3u; ++s) {
+            const uint32_t handle = get_b(off + 0x680u + s * 4u);
+            const uint32_t item_id = get16_b(off + 0x678u + s * 2u);
+            if (handle && owners) (*owners)[handle] = bid;
+            if (s < unlocked || handle || item_id) {
+                slots_out.push_back({bid, alvis::loadout::SlotKind::AuxCore, s,
+                                     (handle || item_id) ? item_id : 0u, handle ? (handle >> 6) : 0u});
+            }
+        }
+    }
+}
+
+inline void read_equipment(const uint8_t *bytes, std::vector<alvis::loadout::EquippedSlot> &slots_out,
+                           std::unordered_map<uint32_t, uint32_t> *owners = nullptr) {
+    auto get = [&](size_t off) { uint32_t v; std::memcpy(&v, bytes + off, 4); return v; };
+    auto get16 = [&](size_t off) { uint16_t v; std::memcpy(&v, bytes + off, 2); return v; };
+    // Verified retail 3.0.1 Driver accessory slots (c_0036.cpp):
+    // Slot 0: handle +0x560, item_id +0x564; Slot 1: handle +0x568, item_id +0x56c;
+    // Slot 2 (NG+): handle +0x2d8, item_id +0x2d4; unlocked count u8 at +0x55f.
+    constexpr std::pair<size_t, size_t> kDriverAccSlots[3] = {{0x560, 0x564}, {0x568, 0x56c}, {0x2d8, 0x2d4}};
+    for (unsigned i = 0; i < 16; i++) {
+        const auto off = kBaseOffDrivers + kDriverStride * i;
+        uint32_t did = get(off + 12) >> 16;
+        if (did && did <= 16 && (get(off + 12) & 65535)) {
+            const uint32_t unlocked = (std::min<uint32_t>)(3u, bytes[off + 0x55f]);
+            for (uint8_t s = 0; s < 3; ++s) {
+                const uint32_t handle = get(off + kDriverAccSlots[s].first);
+                const uint32_t item_id = get16(off + kDriverAccSlots[s].second);
+                if (handle && owners)
+                    (*owners)[handle] = did;
+                if (s < unlocked || handle) {
+                    slots_out.push_back({did, alvis::loadout::SlotKind::Accessory, s,
+                                         handle ? item_id : 0u, handle ? (handle >> 6) : 0u});
+                }
+            }
+        }
+    }
+    // Verified retail 3.0.1 Blade aux core slots (c_0036.cpp / c_0033.cpp):
+    // Handles u32 at +0x680 + s*4, item_ids u16 at +0x678 + s*2, unlocked count u8 at +0x822.
+    for (unsigned i = 0; i < kBladeSlotCount; i++) {
+        auto off = kBaseOffBladeTable + kBladeSlotStride * i;
+        if (get(off) & 65535) {
+            const uint32_t bid = get(off + 4) >> 16;
+            const uint32_t unlocked = (std::min<uint32_t>)(3u, bytes[off + 0x822]);
+            for (uint8_t s = 0; s < 3; ++s) {
+                const uint32_t handle = get(off + 0x680 + s * 4u);
+                const uint32_t item_id = get16(off + 0x678 + s * 2u);
+                if (handle && owners)
+                    (*owners)[handle] = bid;
+                if (bid && (s < unlocked || handle)) {
+                    slots_out.push_back({bid, alvis::loadout::SlotKind::AuxCore, s,
+                                         handle ? item_id : 0u, handle ? (handle >> 6) : 0u});
+                }
+            }
+        }
+    }
+}
+
 struct LiveProgressSnapshot {
+    std::vector<alvis::loadout::EquippedSlot> equipment;
     bool valid = false;
     bool in_game = false;
     bool is_torna = false;
+    bool ira_box_parsed = false;
     // Native type-2 flag bank, indexed by FLD_KizunaTalk row (including holes).
     std::array<uint32_t, 7> talk_flags{};
     std::array<uint32_t, 8> quest_words{};
@@ -205,9 +494,22 @@ struct LiveProgressSnapshot {
         return total;
     }
 
+    PartyRoster roster;
+    struct TornaTeam {
+        uint16_t vanguard = 0;   // active fighter CHR_Dr ID (17..25)
+        uint16_t rear1 = 0;      // rear guard 1 CHR_Dr ID (17..25)
+        uint16_t rear2 = 0;      // rear guard 2 CHR_Dr ID (17..25)
+        uint16_t driver = 0;     // team's human driver CHR_Dr ID (17=Lora, 18=Addam, 19=Hugo)
+        std::array<uint16_t, 2> blades{};  // team's two Torna Blade CHR_Bl IDs (1127..1132)
+        bool operator==(const TornaTeam&) const = default;
+    };
+    std::array<TornaTeam, 3> torna_teams{};
     std::vector<uint16_t> active_party_drivers;  // ordered active party drivers (Base 1..16, Torna 17..19)
     std::vector<uint16_t> active_party_blades;   // ordered engaged blades (Base CHR_Bl + Common 1197..1422, Torna 1127..1132)
     std::vector<LiveCommonBlade> live_common_blades;
+    std::unordered_map<uint16_t, DriverLiveStatus> driver_status;
+    std::unordered_map<uint16_t, BladeLiveStatus> blade_status;
+    uint8_t unlocked_slots = 1;
     // Keep exact slot assignments separate from gallery aliases (e.g. the Aegis).
     std::array<std::array<uint16_t, 3>, 20> party_slots{};
     bool paired(uint32_t driver, uint32_t blade) const {
@@ -228,6 +530,7 @@ struct LiveProgressSnapshot {
     std::unordered_set<uint32_t> owned_precious;
     std::unordered_map<uint32_t, uint16_t> owned_pouch;
     std::unordered_map<uint32_t, uint16_t> owned_chips;
+    std::map<uint32_t, unsigned> spare_gear; // Only unassigned physical copies.
 
     int town_dev_level(uint32_t town) const {
         if (!valid || is_torna || town < 1u || town > 7u) return -1;
@@ -247,16 +550,16 @@ struct LiveProgressSnapshot {
         return (mask >> bit) & 1;
     }
     int precious_owned(uint32_t item_id) const {
-        if (!valid || is_torna || item_id < 25001u || item_id > 25543u) return -1;
+        if (!valid || (is_torna && !ira_box_parsed) || item_id < 25001u || item_id > 25543u) return -1;
         return owned_precious.contains(item_id) ? 1 : 0;
     }
     int pouch_owned_count(uint32_t item_id) const {
-        if (!valid || is_torna || item_id < 40001u || item_id > 40500u) return -1;
+        if (!valid || (is_torna && !ira_box_parsed) || item_id < 40001u || item_id > 40500u) return -1;
         const auto it = owned_pouch.find(item_id);
         return it == owned_pouch.end() ? 0 : static_cast<int>(it->second);
     }
     int chip_owned_count(uint32_t item_id) const {
-        if (!valid || is_torna || item_id < 10001u || item_id > 10100u) return -1;
+        if (!valid || (is_torna && !ira_box_parsed) || item_id < 10001u || item_id > 10100u) return -1;
         const auto it = owned_chips.find(item_id);
         return it == owned_chips.end() ? 0 : static_cast<int>(it->second);
     }
@@ -364,15 +667,18 @@ struct LiveProgressSnapshot {
         return valid == o.valid &&
                in_game == o.in_game &&
                is_torna == o.is_torna &&
+               ira_box_parsed == o.ira_box_parsed &&
                scenario_flag == o.scenario_flag &&
                chapter == o.chapter &&
                ng_plus == o.ng_plus &&
                joined_drivers == o.joined_drivers &&
                owned_blades == o.owned_blades && charts == o.charts &&
                active_party_drivers == o.active_party_drivers &&
-               party_slots == o.party_slots &&
+               equipment == o.equipment && roster == o.roster && torna_teams == o.torna_teams && party_slots == o.party_slots &&
                active_party_blades == o.active_party_blades &&
                live_common_blades == o.live_common_blades &&
+               driver_status == o.driver_status &&
+               blade_status == o.blade_status && unlocked_slots == o.unlocked_slots &&
                native_book_kills == o.native_book_kills &&
                native_book_seen == o.native_book_seen &&
                landmark_flags == o.landmark_flags && talk_flags == o.talk_flags &&
@@ -380,7 +686,7 @@ struct LiveProgressSnapshot {
                dev_levels == o.dev_levels && merc_rank == o.merc_rank &&
                shop_purchase_masks == o.shop_purchase_masks &&
                owned_precious == o.owned_precious && owned_pouch == o.owned_pouch &&
-               owned_chips == o.owned_chips &&
+               owned_chips == o.owned_chips && spare_gear == o.spare_gear &&
                merc_flag_words == o.merc_flag_words && quest_flag_words == o.quest_flag_words &&
                hitonowa_words == o.hitonowa_words && npc_meet_words == o.npc_meet_words &&
                community_level == o.community_level;
@@ -397,6 +703,265 @@ inline uint16_t torna_hero_to_blade_id(uint16_t hero_id) {
     return (hero_id >= 20u && hero_id <= 25u) ? static_cast<uint16_t>(1127u + (hero_id - 20u)) : 0u;
 }
 
+inline uint16_t torna_blade_to_hero_id(uint16_t blade_id) {
+    return (blade_id >= 1127u && blade_id <= 1132u) ? static_cast<uint16_t>(20u + (blade_id - 1127u)) : 0u;
+}
+
+inline uint16_t torna_team_driver_for_blade(uint16_t blade_id) {
+    switch (blade_id) {
+        case 1127u: case 1128u: return 17u;  // Lora: Jin, Haze
+        case 1129u: case 1130u: return 18u;  // Addam: Mythra, Minoth
+        case 1131u: case 1132u: return 19u;  // Hugo: Brighid, Aegaeon
+        default: return 0u;
+    }
+}
+
+inline std::array<uint16_t, 2> torna_team_blades_for_driver(uint16_t driver_id) {
+    switch (driver_id) {
+        case 17u: return {1127u, 1128u};
+        case 18u: return {1129u, 1130u};
+        case 19u: return {1131u, 1132u};
+        default:  return {0u, 0u};
+    }
+}
+
+inline PartyRoster read_party_ira(const uint8_t* base, const uint8_t* ira, size_t ira_sz = kIraSaveExtent) {
+    PartyRoster out;
+    out.is_torna = true;
+    out.unlocked = 2u;
+    if (!base || !ira || ira_sz < kIraSaveExtent) {
+        out.irregular = true;
+        return out;
+    }
+    auto word = [](const uint8_t* p) {
+        uint16_t v = 0;
+        std::memcpy(&v, p, 2);
+        return v;
+    };
+    out.scenario = word(base + kBaseOffScenarioFlag);
+    const auto* party = base + kBaseOffPartyVanguard;
+    for (size_t s = 0; s < out.members.size(); ++s) {
+        const auto* row = party + s * kPartySlotStride;
+        const uint16_t v = word(row);
+        const uint16_t r1 = word(ira + kIraOffPartyRear1 + s * kPartySlotStride);
+        const uint16_t r2 = word(ira + kIraOffPartyRear2 + s * kPartySlotStride);
+        if (s < 3u) out.control[s] = word(row + 2u);
+        uint16_t drv = 0;
+        for (uint16_t h : {v, r1, r2}) {
+            if (h >= 17u && h <= 19u) {
+                drv = h;
+                break;
+            }
+        }
+        if (drv) {
+            out.members[s] = drv;
+            out.torna_vanguards[s] = v;
+        } else if (v || r1 || r2) {
+            out.irregular = true;
+        }
+    }
+    std::memcpy(&out.leader_kind, party + 0x3c, 4);
+    std::memcpy(&out.leader_id, party + 0x40, 4);
+    std::memcpy(&out.secondary_kind, party + 0x44, 4);
+    std::memcpy(&out.secondary_id, party + 0x48, 4);
+    return out;
+}
+
+inline void parse_ira_progress(const uint8_t* base, size_t base_sz, const uint8_t* ira, size_t ira_sz,
+                               LiveProgressSnapshot& out) {
+    if (!base || !ira || base_sz < kBaseOffItemBox + kItemBoxSlotsBytes || ira_sz < kIraSaveExtent) return;
+    out.is_torna = true;
+    out.ira_box_parsed = true;
+    out.unlocked_slots = 2u;
+
+    // 1. Shared ItemBox at base + 0xe98d8 (exact same layout as base game).
+    out.owned_precious.clear();
+    out.owned_pouch.clear();
+    out.owned_chips.clear();
+    out.spare_gear.clear();
+    for (size_t off = 0; off + kItemSlotStride <= kItemBoxSlotsBytes; off += kItemSlotStride) {
+        uint32_t w = 0;
+        std::memcpy(&w, base + kBaseOffItemBox + off, 4);
+        const uint32_t lid = w & 0x1FFFu;
+        const uint32_t cat = (w >> 13u) & 0x3Fu;
+        const uint32_t cnt = (w >> 19u) & 0x3FFu;
+        if (!lid || !cnt) continue;
+        if ((cat == 2u || cat == 3u) && !(w & (1u << 30))) {
+            ++out.spare_gear[(cat == 3u ? 17000u : 0u) + lid];
+        } else if (cat == 1u && lid <= 100u) {
+            const uint32_t id = 10000u + lid;
+            out.owned_chips[id] = static_cast<uint16_t>((std::min)(999u, out.owned_chips[id] + cnt));
+        } else if (cat == 6u && lid <= 600u) {
+            out.owned_precious.insert(25000u + lid);
+        } else if (cat == 10u && lid <= 500u) {
+            const uint32_t id = 40000u + lid;
+            out.owned_pouch[id] = static_cast<uint16_t>((std::min)(999u, out.owned_pouch[id] + cnt));
+        }
+    }
+
+    // 2. All 9 Torna characters (CHR_Dr 17..25) in ira_save_data (stride 0x0dac).
+    out.joined_drivers.clear();
+    out.driver_status.clear();
+    for (size_t ch = 0; ch < kIraDriverCount; ++ch) {
+        const size_t off = ch * kIraDriverStride;
+        uint16_t joined = 0, did = 0;
+        std::memcpy(&joined, ira + off + 0x20u, 2);
+        std::memcpy(&did, ira + off + 0x22u, 2);
+        if (!joined || did < 17u || did > 25u) continue;
+        out.joined_drivers.insert(did);
+
+        DriverLiveStatus ds{};
+        uint16_t lv = 0;
+        std::memcpy(&lv, ira + off + 0x94u, 2);
+        if (lv >= 1u && lv <= 99u) {
+            ds.level = lv;
+            std::memcpy(ds.base_stats.data(), ira + off + 0x96u, 12);
+        }
+        for (size_t br = 0; br < 10u; ++br) {
+            const size_t boff = off + 0x30u + br * 10u;
+            uint16_t raw_unl = 0;
+            std::memcpy(ds.skill_branches[br].skills.data(), ira + boff, 6);
+            std::memcpy(&raw_unl, ira + boff + 8u, 2);
+            ds.skill_branches[br].unlocked = static_cast<uint8_t>((std::min<uint16_t>)(3u, raw_unl));
+        }
+        ds.acc_unlocked = (did <= 19u) ? decode_acc_slot_count(ira[off + 0x573u], false) : 0u;
+        for (size_t s = 0; s < 3u; ++s) {
+            const size_t poff = off + 0x584u + s * 8u;
+            float rem = 0.f;
+            uint16_t pid = 0;
+            std::memcpy(&rem, ira + poff, 4);
+            std::memcpy(&pid, ira + poff + 4u, 2);
+            ds.pouch[s].unlocked = ira[poff + 6u] != 0;
+            if (pid >= 40001u && pid <= 40500u) {
+                ds.pouch[s].item_id = pid;
+                ds.pouch[s].remaining_sec = (std::isfinite(rem) && rem > 0.f && rem < 100000.f) ? rem : 0.f;
+            }
+        }
+        // Arts & WP (verified retail f_7100296480 / f_7100290db0).
+        for (uint8_t wt = 1; wt <= 37; ++wt) {
+            const size_t pos = arts::ira_table(did, wt);
+            if (!pos || pos + 20u > ira_sz) continue;
+            arts::Slots slots{};
+            std::memcpy(slots.data(), ira + pos, sizeof slots);
+            if (slots == arts::Slots{} || std::any_of(slots.begin(), slots.end(),
+                    [](auto id) { return id > 770u; })) continue;
+            ds.arts[wt] = slots;
+            std::memcpy(&ds.wp[wt], ira + pos + 12u, 4);
+        }
+        for (uint32_t aid = 1u; aid <= 770u; ++aid) {
+            const size_t lpos = arts::ira_level(did, aid);
+            if (lpos && lpos < ira_sz) ds.art_levels[aid] = ira[lpos];
+        }
+        if (did <= 19u) {
+            const auto tb = torna_team_blades_for_driver(did);
+            ds.blades = {tb[0], tb[1], 0u};
+            ds.lead_blade = tb[0];
+        }
+        out.driver_status[did] = std::move(ds);
+    }
+
+    // 3. Torna Blades (1127..1132) in base GfDataBlade table (+0x5a2c).
+    out.blade_status.clear();
+    for (size_t slot = 0; slot < kBladeSlotCount; ++slot) {
+        const size_t off = kBaseOffBladeTable + slot * kBladeSlotStride;
+        if (off + kBladeSlotStride > base_sz) break;
+        uint16_t acq = 0, bid = 0;
+        std::memcpy(&acq, base + off + 0u, 2);
+        std::memcpy(&bid, base + off + 6u, 2);
+        if (!acq || bid < 1127u || bid > 1132u) continue;
+        BladeLiveStatus bs{};
+        bs.state = acq;
+        bs.duplicate = out.blade_status.contains(bid);
+        bs.restricted = base[off + 0x8a0u] != 0;
+        bs.element = base[off + 0x823u];
+        for (size_t k = 0; k < bs.field_skills.size(); ++k) {
+            const auto* skill = base + off + 0xaeu + k * 6u;
+            std::memcpy(&bs.field_skills[k].id, skill, 2);
+            bs.field_skills[k].level = skill[3];
+        }
+        std::memcpy(&bs.bonded_driver, base + off + 2u, 2);
+        bs.owner_driver = torna_team_driver_for_blade(bid);
+        std::memcpy(&bs.wpn_id, base + off + 0x82cu, 2);
+        bs.weapon_type = base[off + 0x821u];
+        for (size_t i = 0; i < 2u; ++i) {
+            const auto* pair = base + off + 0x666u + i * 8u;
+            std::memcpy(&bs.preferences.categories[i], pair, 2);
+            std::memcpy(&bs.preferences.items[i], pair + 2u, 2);
+        }
+        out.blade_status[bid] = bs;
+    }
+
+    // 4. Equipment (Ira Accessories + Charms for 17..19, Aux Cores for 1127..1132).
+    out.equipment.clear();
+    if (base_sz >= kBaseOffBladeTable + kBladeSlotCount * kBladeSlotStride) {
+        read_ira_equipment(base, ira, ira_sz, out.equipment);
+    }
+    // Reconcile spare_gear when an equipped copy in a save-edited file lacks ItemBox bit 30.
+    std::unordered_map<uint32_t, unsigned> eq_counts;
+    for (const auto& es : out.equipment) {
+        if (es.item_id) ++eq_counts[es.item_id];
+    }
+    for (const auto& [iid, cnt] : eq_counts) {
+        // Count total copies in ItemBox to ensure spare_gear never exceeds (total - equipped).
+        unsigned total = 0;
+        for (size_t off = 0; off + kItemSlotStride <= kItemBoxSlotsBytes; off += kItemSlotStride) {
+            uint32_t w = 0;
+            std::memcpy(&w, base + kBaseOffItemBox + off, 4);
+            const uint32_t lid = w & 0x1FFFu, cat = (w >> 13u) & 0x3Fu, q = (w >> 19u) & 0x3FFu;
+            if (!lid || !q || (cat != 2u && cat != 3u)) continue;
+            const uint32_t id = (cat == 3u ? 17000u : 0u) + lid;
+            if (id == iid) ++total;
+        }
+        const unsigned max_spare = total > cnt ? (total - cnt) : 0u;
+        if (auto it = out.spare_gear.find(iid); it != out.spare_gear.end() && it->second > max_spare) {
+            it->second = max_spare;
+        }
+    }
+
+    // 5. Torna 10-slot squad formation (active 0..2 + reserve 3..9: Vanguard @ base+0xe9884, Rear1 @ ira+0x10d04, Rear2 @ ira+0x10d40).
+    out.active_party_drivers.clear();
+    out.active_party_blades.clear();
+    out.party_slots = {};
+    out.torna_teams = {};
+    out.roster = read_party_ira(base, ira, ira_sz);
+    for (size_t s = 0; s < out.roster.members.size(); ++s) {
+        uint16_t v = 0, r1 = 0, r2 = 0;
+        std::memcpy(&v, base + kBaseOffPartyVanguard + s * kPartySlotStride, 2);
+        std::memcpy(&r1, ira + kIraOffPartyRear1 + s * kPartySlotStride, 2);
+        std::memcpy(&r2, ira + kIraOffPartyRear2 + s * kPartySlotStride, 2);
+        uint16_t drv = 0;
+        std::array<uint16_t, 2> squad_blades{};
+        size_t bi = 0;
+        for (uint16_t h : {v, r1, r2}) {
+            if (h >= 17u && h <= 19u) {
+                drv = h;
+            } else if (const uint16_t bid = torna_hero_to_blade_id(h); bid != 0u) {
+                if (bi < 2u) squad_blades[bi++] = bid;
+                if (s < 3u) push_unique_u16(out.active_party_blades, bid);
+            }
+        }
+        if (s < 3u) {
+            auto& team = out.torna_teams[s];
+            team.vanguard = v;
+            team.rear1 = r1;
+            team.rear2 = r2;
+            team.driver = drv;
+            team.blades = squad_blades;
+            if (drv >= 17u && drv <= 19u) {
+                push_unique_u16(out.active_party_drivers, drv);
+            }
+        }
+        if (drv >= 17u && drv <= 19u) {
+            out.party_slots[drv] = {squad_blades[0], squad_blades[1], 0u};
+            if (auto dit = out.driver_status.find(drv); dit != out.driver_status.end()) {
+                dit->second.blades = {squad_blades[0], squad_blades[1], 0u};
+                const uint16_t v_bid = torna_hero_to_blade_id(v);
+                dit->second.lead_blade = v_bid ? v_bid : squad_blades[0];
+            }
+        }
+    }
+}
+
 // Shared layout of mapped GfData and the payload after the disk header.
 inline bool parse_base_progress(const uint8_t* base, size_t base_sz, LiveProgressSnapshot& out,
                                 ProgressSource source, bool torna = false) {
@@ -408,6 +973,8 @@ inline bool parse_base_progress(const uint8_t* base, size_t base_sz, LiveProgres
     out.chapter = chapter_from_scenario(sc);
     out.ng_plus = (base[kBaseOffNgPlus] != 0u);
     out.is_torna = torna;
+    const auto mercs = torna ? std::array<uint16_t, 18>{} : party_mercs(base);
+    if (!torna) out.unlocked_slots = party_slots(base);
     auto flag4 = [&](uint32_t id) -> uint8_t {
         const size_t off = kBaseOffFlags4Bit + static_cast<size_t>(id >> 3u) * 4u;
         if (off + 4u > base_sz) return 0u;
@@ -459,7 +1026,9 @@ inline bool parse_base_progress(const uint8_t* base, size_t base_sz, LiveProgres
                 const uint32_t cat = (w >> 13u) & 0x3Fu;
                 const uint32_t cnt = (w >> 19u) & 0x3FFu;
                 if (!lid || !cnt) continue;
-                if (cat == 1u && lid <= 100u) {
+                if ((cat == 2 || cat == 3) && !(w & (1u << 30))) {
+                    ++out.spare_gear[(cat == 3 ? 17000 : 0) + lid];
+                } else if (cat == 1u && lid <= 100u) {
                     const uint32_t id = 10000u + lid;
                     out.owned_chips[id] = static_cast<uint16_t>((std::min)(999u, out.owned_chips[id] + cnt));
                 } else if (cat == 6u && lid <= 600u) {
@@ -481,6 +1050,59 @@ inline bool parse_base_progress(const uint8_t* base, size_t base_sz, LiveProgres
         std::memcpy(&did, base + off + 0x0Eu, 2);
         if (joined != 0u && did >= 1u && did <= 32u) {
             out.joined_drivers.insert(did);
+            if (!torna && off + kDriverStride <= base_sz) {
+                DriverLiveStatus ds{};
+                for (size_t b = 0; b < 3u; ++b) {
+                    std::memcpy(&ds.blades[b], base + off + kDriverOffBlades + b * 2u, 2);
+                }
+                for (size_t br = 0; br < 10u; ++br) {
+                    const size_t boff = off + 0x1Cu + br * 10u;
+                    uint16_t raw_unl = 0;
+                    std::memcpy(ds.skill_branches[br].skills.data(), base + boff, 6);
+                    std::memcpy(&raw_unl, base + boff + 8u, 2);
+                    ds.skill_branches[br].unlocked = static_cast<uint8_t>((std::min<uint16_t>)(3u, raw_unl));
+                }
+                ds.acc_unlocked = static_cast<uint8_t>((std::min<uint8_t>)(3u, base[off + 0x55Fu]));
+                for (size_t s = 0; s < 3u; ++s) {
+                    const size_t poff = off + 0x570u + s * 8u;
+                    float rem = 0.f;
+                    uint16_t pid = 0;
+                    std::memcpy(&rem, base + poff, 4);
+                    std::memcpy(&pid, base + poff + 4u, 2);
+                    ds.pouch[s].unlocked = base[poff + 6u] != 0;
+                    if (pid >= 40001u && pid <= 40500u) {
+                        ds.pouch[s].item_id = pid;
+                        ds.pouch[s].remaining_sec = (std::isfinite(rem) && rem > 0.f && rem < 100000.f) ? rem : 0.f;
+                    }
+                }
+                if (did == d + 1) {
+                    // CHR_Dr growth values, before equipment and combat modifiers.
+                    uint16_t level = 0, slot = 0;
+                    std::memcpy(&level, base + off + 0x80, 2);
+                    if (level && level <= 99) {
+                        ds.level = level;
+                        std::memcpy(ds.base_stats.data(), base + off + 0x82, 12);
+                    }
+                    std::memcpy(&slot, base + off + 0x10, 2);
+                    if (slot < (did == 1 ? 5 : 3))
+                        std::memcpy(&ds.lead_blade, base + off + kDriverOffBlades + 2 * slot, 2);
+                    for (uint8_t wt = 1; wt <= 37; ++wt) {
+                        const auto pos = arts::table(did, wt);
+                        if (!pos || pos + 20 > base_sz) continue;
+                        arts::Slots slots{};
+                        std::memcpy(slots.data(), base + pos, sizeof slots);
+                        if (slots == arts::Slots{} || std::any_of(slots.begin(), slots.end(),
+                                [](auto id) { return id > 770; })) continue;
+                        ds.arts[wt] = slots;
+                        std::memcpy(&ds.wp[wt], base + pos + 12, 4);
+                    }
+                    std::memcpy(ds.art_levels.data() + 1, base + arts::level(did, 1), 639);
+                    const auto extra = arts::level(did, 640);
+                    if (extra + 131 <= base_sz)
+                        std::memcpy(ds.art_levels.data() + 640, base + extra, 131);
+                }
+                out.driver_status[did] = std::move(ds);
+            }
         }
     }
 
@@ -492,6 +1114,35 @@ inline bool parse_base_progress(const uint8_t* base, size_t base_sz, LiveProgres
         std::memcpy(&bid, base + off + 6u, 2);
         if (acq != 0u && bid != 0u) {
             out.owned_blades.insert(bid);
+            if (!torna && off + kBladeSlotStride <= base_sz) {
+                BladeLiveStatus bs{};
+                bs.state = acq;
+                bs.duplicate = out.blade_status.contains(bid);
+                bs.mercenary = std::find(mercs.begin(), mercs.end(), bid) != mercs.end();
+                bs.restricted = base[off+0x8a0] != 0;
+                bs.element = base[off+0x823];
+                for (size_t k = 0; k < bs.field_skills.size(); ++k) {
+                    const auto *skill = base + off + 0xae + k * 6;
+                    std::memcpy(&bs.field_skills[k].id, skill, 2);
+                    bs.field_skills[k].level = skill[3];
+                }
+                std::memcpy(&bs.bonded_driver, base+off+2, 2);
+                if (bid >= 1005 && bid <= 1007) {
+                    std::memcpy(&bs.hana_role, base+off+0x68c, 2);
+                    std::memcpy(&bs.hana_element, base+off+0x68e, 2);
+                }
+                std::memcpy(&bs.owner_driver, base + off + 4u, 2);
+                std::memcpy(&bs.wpn_id, base + off + 0x82cu, 2);
+                bs.weapon_type = base[off + 0x821u];
+                // The native discovery routine compares these two pairs, including instance-specific tastes.
+                // The following two words in each record are discovery flags, not more IDs.
+                for (size_t i = 0; i < 2; ++i) {
+                    const auto *pair = base + off + 0x666u + i * 8u;
+                    std::memcpy(&bs.preferences.categories[i], pair, 2);
+                    std::memcpy(&bs.preferences.items[i], pair + 2, 2);
+                }
+                out.blade_status[bid] = bs;
+            }
             // Common Blade instances live in GfDataBlade slots 196..421 (bid 1197..1422).
             if (!torna && bid >= 1197u && bid <= 1422u && off + kBladeSlotStride <= base_sz) {
                 auto read_cstr = [](const uint8_t* p, size_t max_len) -> std::string {
@@ -504,8 +1155,9 @@ inline bool parse_base_progress(const uint8_t* base, size_t base_sz, LiveProgres
                     LiveCommonBlade lcb{};
                     lcb.id = bid;
                     std::memcpy(&lcb.owner_driver, base + off + 4u, 2);
+                    std::memcpy(&lcb.name_id, base + off + 0x834u, 2);
                     lcb.wpn_type = base[off + 0x821u];
-                    lcb.element = base[off + 0x822u];
+                    lcb.element = base[off + 0x823u];
                     lcb.model = std::move(m);
                     lcb.motion = read_cstr(base + off + 0x734u, 32u);
                     lcb.name = read_cstr(base + off + 0x858u, 64u);
@@ -523,6 +1175,10 @@ inline bool parse_base_progress(const uint8_t* base, size_t base_sz, LiveProgres
             }
         }
     }
+
+    if (!torna && base_sz >= kBaseOffBladeTable + kBladeSlotCount * kBladeSlotStride)
+        read_equipment(base, out.equipment);
+    if (!torna) out.roster = read_party(base,base_sz);
 
     if (!torna && kBaseOffPartyVanguard + 3u * kPartySlotStride <= base_sz) {
         for (size_t s = 0; s < 3u; ++s) {
@@ -953,19 +1609,18 @@ inline bool load_sidecar_file(const stdfs::path& path, SidecarProgress& out) {
     return parse_sidecar_json(ss.str(), out);
 }
 
-inline bool save_sidecar_atomic(const stdfs::path& path, const SidecarProgress& p) {
+inline bool write_json_atomic(const stdfs::path& path, const std::string& body) {
     std::error_code ec;
     if (path.has_parent_path()) {
         stdfs::create_directories(path.parent_path(), ec);
         if (ec) return false;
     }
     const stdfs::path tmp = u8_to_path(path_to_u8(path) + ".tmp");
-    const std::string body = serialize_sidecar_json(p);
     {
         std::ofstream out(tmp, std::ios::binary | std::ios::trunc);
         if (!out) return false;
         out.write(body.data(), static_cast<std::streamsize>(body.size()));
-        out.flush();
+        out.close();
         if (!out) return false;
     }
 #ifdef _WIN32
@@ -982,6 +1637,10 @@ inline bool save_sidecar_atomic(const stdfs::path& path, const SidecarProgress& 
     }
     return true;
 #endif
+}
+
+inline bool save_sidecar_atomic(const stdfs::path& path, const SidecarProgress& p) {
+    return write_json_atomic(path, serialize_sidecar_json(p));
 }
 
 // ---- Spoiler-Protection Evaluation Rules (§1182) ----

@@ -601,6 +601,7 @@ inline void load_shops(Index &index, const Bytes &common, const Bytes &gmk, cons
         if (c >= 12u && c <= 23u) {
             p.cat_idx = static_cast<uint8_t>(c - 11u);
             p.category = msg_text(ms_favcat, p.cat_idx);
+            cat.pouch_categories.try_emplace(c, p.category);
         }
         p.price = fav_tbl.number(i, "Price");
         p.duration_min = fav_tbl.number(i, "Time");

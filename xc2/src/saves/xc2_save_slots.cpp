@@ -2,6 +2,8 @@
 #include "ui/xc2_hub_language.h"
 #include "saves/xc2_save_slots.h"
 #include "saves/xc2_travel_sequence.h"
+#include "alvis/xc2_panel.h"
+#include "alvis/xc2_inventory.h"
 
 #include <algorithm>
 #include <array>
@@ -33,6 +35,7 @@
 #include "ui/xc2_atlas_cache.h"
 #include "ui/xc2_quick_hub.h"
 #include "ui/xc2_sdf_widgets.h"
+#include "ui/xc2_ui_sfx.h"
 #include "xc2_game_state.h"
 #include "xc2_party_logic.h"
 
@@ -321,7 +324,9 @@ bool capture_codex_progress_guest(uint64_t mb, bool cur_ira, xc2::codex::LivePro
     if (!nxrt::mem::is_mapped(base_sd, 0x10B000u)) return false;
 
     // The complete base range was checked above. No Guest pointer escapes this tick.
-    if (!xc2::codex::parse_base_progress(reinterpret_cast<const uint8_t*>(base_sd), 0x10B000u,
+    const size_t progress_size = !cur_ira && nxrt::mem::is_mapped(base_sd, xc2::arts::Extent)
+                               ? xc2::arts::Extent : 0x10B000u;
+    if (!xc2::codex::parse_base_progress(reinterpret_cast<const uint8_t*>(base_sd), progress_size,
                                          out, xc2::codex::ProgressSource::Live, cur_ira)) return false;
     constexpr size_t discovery = 0xfbbc4u + 4u * (0xc7d9u / 32u);
     static_assert(discovery + sizeof(out.landmark_flags) <= 0x10B000u);
@@ -329,29 +334,9 @@ bool capture_codex_progress_guest(uint64_t mb, bool cur_ira, xc2::codex::LivePro
                 sizeof(out.landmark_flags));
     if (cur_ira) {
         const uint64_t ira_sd = gf + kGfDataOffIraSave;
-        if (nxrt::mem::is_mapped(ira_sd, 0x10D80u)) {
-            auto push_torna_hero = [&](uint16_t h) {
-                if (h >= 17u && h <= 19u) {
-                    xc2::codex::push_unique_u16(out.active_party_drivers, h);
-                } else if (const uint16_t bid = xc2::codex::torna_hero_to_blade_id(h); bid != 0u) {
-                    xc2::codex::push_unique_u16(out.active_party_blades, bid);
-                }
-            };
-            for (size_t s = 0; s < 3u; ++s) {
-                uint16_t v = 0, r1 = 0, r2 = 0;
-                xc2::game::read_guest(base_sd + kBaseOffPartyVanguard + s * 6ull, v);
-                xc2::game::read_guest(ira_sd + kIraOffPartyRear1 + s * 6ull, r1);
-                xc2::game::read_guest(ira_sd + kIraOffPartyRear2 + s * 6ull, r2);
-                push_torna_hero(v);
-                push_torna_hero(r1);
-                push_torna_hero(r2);
-                for (uint16_t driver : {v, r1, r2}) {
-                    if (driver < 17 || driver > 19) continue;
-                    out.party_slots[driver] = {xc2::codex::torna_hero_to_blade_id(v),
-                                              xc2::codex::torna_hero_to_blade_id(r1),
-                                              xc2::codex::torna_hero_to_blade_id(r2)};
-                }
-            }
+        if (nxrt::mem::is_mapped(ira_sd, xc2::codex::kIraSaveExtent)) {
+            xc2::codex::parse_ira_progress(reinterpret_cast<const uint8_t*>(base_sd), progress_size,
+                                           reinterpret_cast<const uint8_t*>(ira_sd), xc2::codex::kIraSaveExtent, out);
         }
     }
     return true;
@@ -421,6 +406,8 @@ bool query_task_id_active_guest(::Ctx* c, uint64_t mb, uint32_t task_id) {
 constexpr auto read_sequence = [](uint64_t addr, auto& value) {
     return game::read_guest(addr, value);
 };
+
+std::optional<bool> alvis_io_idle();
 
 void wrap_game_applet_update(::Ctx* c) {
     auto& g = bridge();
@@ -584,6 +571,35 @@ void wrap_game_applet_update(::Ctx* c) {
             }
         }
 
+        if (logos::panel.active.load() || inventory::active()) {
+            const bool live = !raw_on_title && map_id && load_ph == int(HotLoadPhase::Idle);
+            const auto gf = live ? game::deref_ptr(mb + kRvaGfDataSingleton) : 0;
+            const bool safe = live && !busy && save_ph == int(NativeSavePhase::Idle) &&
+                fs.block == game::FieldBlock::None && !in_battle && !in_event &&
+                !g.jump_task && !g.travel_wait && !g.has_armed_travel && !g.active_map.active &&
+                !g.travel_open_grace && ui::quick_hub_open();
+            // A manual backup can hold the save mutex across several frames.
+            // Defer on contention, never block the guest or treat it as permission.
+            const auto idle = alvis_io_idle();
+            if (idle || !safe) {
+                const auto visit = live ? g.codex_visit.load() : 0;
+                const auto base = gf ? gf + kGfDataOffBaseSave : 0;
+                const auto ira = (gf && cur_ira) ? gf + kGfDataOffIraSave : 0;
+                bool writable = safe && idle.value_or(false);
+                {
+                    std::lock_guard guard(g.travel_mu);
+                    writable = writable && !g.pending_travel_ready;
+                }
+                if (logos::panel.active.load()) {
+                    std::lock_guard guard(g.codex_prog_mu);
+                    logos::panel.sample(mb, visit, base, writable, g.codex_prog);
+                }
+                if (inventory::active())
+                    inventory::sample(c, mb, visit, base, writable, logos::panel.supported.load(),
+                                      logos::panel.inventory_edits.load(), ira);
+            }
+        }
+
         // 1. Native async save state machine (matches System Menu Save: f_710052f8b0 + f_710063cbc0(0x16) + f_7100641640(id)).
         if (save_ph == static_cast<int>(NativeSavePhase::Requested)) {
             if (!on_title && map_id != 0u && fs.block == xc2::game::FieldBlock::None &&
@@ -680,6 +696,11 @@ void wrap_game_applet_update(::Ctx* c) {
                         on_title ? 1 : 0, static_cast<unsigned long long>(guard), busy ? 1 : 0);
             }
         }
+    }
+
+    // Flush queued official XC2 Menu SE cues cleanly on the guest thread (works on Title Screen & In-Game).
+    if (mb && c) {
+        xc2::ui::sfx::flush_guest(c, mb);
     }
 
     if (g.orig_applet_update) g.orig_applet_update(c);
@@ -1451,6 +1472,14 @@ SaveSlotsState& mod() {
     return s;
 }
 
+std::optional<bool> alvis_io_idle() {
+    auto& s = mod();
+    std::unique_lock lock(s.mu, std::try_to_lock);
+    if (!lock) return std::nullopt;
+    return !s.pending_save.active && !s.io_in_flight &&
+           !s.env.has_commit_or_journal && !s.env.has_dirty_work_files;
+}
+
 std::string resolve_area_name_locked(const SaveSlotsState& s, uint32_t mapjump_id, bool slot_is_torna,
                                      const std::string& cached) {
     const bool cur_ira = bridge().field.load().torna;
@@ -1704,6 +1733,10 @@ void refresh_slots_locked(SaveSlotsState& s) {
         if (pruned > 0) {
             NXLOG_I(kTag, "pruned %d old automatic backup(s) (limit=%d, native_reserve=%d)",
                     pruned, logic::kMaxAutoBackups, logic::kMinNativeBackupReserve);
+        }
+        const int pruned_alvis = logic::prune_alvis_backups(s.backups_root, logic::kMaxAlvisBackups);
+        if (pruned_alvis > 0) {
+            NXLOG_I(kTag, "pruned %d old Alvis backup(s) (limit=%d)", pruned_alvis, logic::kMaxAlvisBackups);
         }
         std::error_code ec;
         if (stdfs::is_directory(s.backups_root, ec)) {
@@ -2188,11 +2221,11 @@ void execute_hot_load_locked(SaveSlotsState& s, const std::string& id, const std
             id.c_str(), on_title ? 1 : 0, cur_ira ? 1 : 0, want_torna ? 1 : 0, safety_name.c_str());
 }
 
-void create_manual_backup_locked(SaveSlotsState& s) {
+bool create_manual_backup_locked(SaveSlotsState& s) {
     refresh_env_locked(s);
     if (s.env.save_task_busy || s.env.has_commit_or_journal || s.env.has_dirty_work_files) {
         xc2::ui::push_toast("当前无法备份", "检测到存档正在写入，请稍候再试", 0xF5B942FFu, 3.0f);
-        return;
+        return false;
     }
     const std::string base_name = now_folder_stamp() + "_manual";
     std::string folder_name = base_name;
@@ -2206,13 +2239,47 @@ void create_manual_backup_locked(SaveSlotsState& s) {
     std::string err;
     if (!logic::snapshot_save_tree_atomic(s.save_root, dst, &err)) {
         xc2::ui::push_toast("手动备份失败", err, 0xFF6B6BFFu, 3.8f);
-        return;
+        return false;
     }
     const logic::SlotEntry meta = build_live_backup_meta_locked(s, "手动备份");
     logic::write_backup_meta_file(dst, meta);
     refresh_slots_locked(s);
     xc2::ui::push_toast("已创建手动备份", logic::format_stamp_pretty(folder_name), 0x34D399FFu, 3.0f);
     NXLOG_I(kTag, "created manual backup '%s'", folder_name.c_str());
+    return true;
+}
+
+bool create_alvis_backup_locked(SaveSlotsState& s) {
+    refresh_env_locked(s);
+    if (s.env.save_task_busy || s.env.has_commit_or_journal || s.env.has_dirty_work_files) {
+        xc2::ui::push_toast("当前无法备份", "检测到存档正在写入，请稍候再试", 0xF5B942FFu, 3.0f);
+        return false;
+    }
+    const stdfs::path newest = logic::find_newest_alvis_backup(s.backups_root);
+    if (!newest.empty() && logic::save_tree_matches(s.save_root, newest)) {
+        NXLOG_I(kTag, "reused identical Alvis backup '%s'", logic::path_to_u8(newest.filename()).c_str());
+        return true;
+    }
+    const std::string base_name = now_folder_stamp() + "_alvis";
+    std::string folder_name = base_name;
+    stdfs::path dst = s.backups_root / logic::u8_to_path(folder_name);
+    std::error_code ec;
+    int suffix = 1;
+    while (stdfs::exists(dst, ec) && suffix < 100) {
+        folder_name = base_name + "_" + std::to_string(suffix++);
+        dst = s.backups_root / logic::u8_to_path(folder_name);
+    }
+    std::string err;
+    if (!logic::snapshot_save_tree_atomic(s.save_root, dst, &err)) {
+        xc2::ui::push_toast("Alvis 备份失败", err, 0xFF6B6BFFu, 3.8f);
+        return false;
+    }
+    const logic::SlotEntry meta = build_live_backup_meta_locked(s, "Alvis 备份");
+    logic::write_backup_meta_file(dst, meta);
+    logic::prune_alvis_backups(s.backups_root, logic::kMaxAlvisBackups);
+    refresh_slots_locked(s);
+    NXLOG_I(kTag, "created Alvis rolling backup '%s'", folder_name.c_str());
+    return true;
 }
 
 void delete_backup_locked(SaveSlotsState& s, const std::string& backup_id) {
@@ -2626,6 +2693,7 @@ bool on_input_module(const xc2::ui::HubInputEvent& ev, const nxrt::gfx::RectF& b
                 }
             }
             if (ev.cancel) {
+                xc2::ui::sfx::play(xc2::ui::sfx::Cue::Cancel);
                 s.confirm = ConfirmKind::None;
                 s.hovered_dialog_btn = -1;
                 return true;
@@ -2634,6 +2702,7 @@ bool on_input_module(const xc2::ui::HubInputEvent& ev, const nxrt::gfx::RectF& b
             if (ev.confirm) chosen = s.dialog_focus_idx;
             if (ev.mouse_click && ev.mouse_in_safe) {
                 if (!nxrt::gfx::point_in_rect(ev.mouse_x, ev.mouse_y, L.dialog3_box)) {
+                    xc2::ui::sfx::play(xc2::ui::sfx::Cue::Cancel);
                     s.confirm = ConfirmKind::None;
                     s.hovered_dialog_btn = -1;
                     return true;
@@ -2645,16 +2714,19 @@ bool on_input_module(const xc2::ui::HubInputEvent& ev, const nxrt::gfx::RectF& b
                 }
             }
             if (chosen == 2) {
+                xc2::ui::sfx::play(xc2::ui::sfx::Cue::Cancel);
                 s.confirm = ConfirmKind::None;
                 s.hovered_dialog_btn = -1;
                 return true;
             } else if (chosen == 0) {
                 if (!can_autosave) {
+                    xc2::ui::sfx::play(xc2::ui::sfx::Cue::Error);
                     xc2::ui::push_toast("无法保存至自动槽",
                                         !s.save_gate.allowed ? s.save_gate.reason : "5 个自动槽位均已锁定",
                                         0xF5B942FFu, 3.2f);
                     return true;
                 }
+                xc2::ui::sfx::play(xc2::ui::sfx::Cue::Confirm);
                 const std::string slot_id = pick_next_autosave_slot_locked(s);
                 std::string label = "自动保存";
                 for (const auto& e : s.auto_slots) {
@@ -2681,6 +2753,7 @@ bool on_input_module(const xc2::ui::HubInputEvent& ev, const nxrt::gfx::RectF& b
             }
         }
         if (ev.cancel) {
+            xc2::ui::sfx::play(xc2::ui::sfx::Cue::Cancel);
             s.confirm = ConfirmKind::None;
             s.hovered_dialog_btn = -1;
             return true;
@@ -2691,12 +2764,14 @@ bool on_input_module(const xc2::ui::HubInputEvent& ev, const nxrt::gfx::RectF& b
                 do_confirm = true;
             } else if (nxrt::gfx::point_in_rect(ev.mouse_x, ev.mouse_y, L.dialog_cancel_btn) ||
                        !nxrt::gfx::point_in_rect(ev.mouse_x, ev.mouse_y, L.dialog_box)) {
+                xc2::ui::sfx::play(xc2::ui::sfx::Cue::Cancel);
                 s.confirm = ConfirmKind::None;
                 s.hovered_dialog_btn = -1;
                 return true;
             }
         }
         if (do_confirm) {
+            xc2::ui::sfx::play(xc2::ui::sfx::Cue::Confirm);
             const ConfirmKind kind = s.confirm;
             const std::string tid = s.confirm_target_id;
             const std::string tlbl = s.confirm_target_label;
@@ -2729,12 +2804,14 @@ bool on_input_module(const xc2::ui::HubInputEvent& ev, const nxrt::gfx::RectF& b
         s.dragging_scrollbar = false;
         s.dbl_click.reset();
         ensure_visible_thumbs_loaded_locked(s);
+        xc2::ui::sfx::play(xc2::ui::sfx::Cue::Tab);
     } else if (ev.right) {
         s.pane = static_cast<SubPane>((static_cast<int>(s.pane) + 1) % 3);
         s.wheel_accum = 0.f;
         s.dragging_scrollbar = false;
         s.dbl_click.reset();
         ensure_visible_thumbs_loaded_locked(s);
+        xc2::ui::sfx::play(xc2::ui::sfx::Cue::Tab);
     }
 
     const int pi = static_cast<int>(s.pane);
@@ -2744,10 +2821,12 @@ bool on_input_module(const xc2::ui::HubInputEvent& ev, const nxrt::gfx::RectF& b
         s.selected_idx[pi] = (s.selected_idx[pi] + n - 1) % n;
         clamp_selection_locked(s, pi);
         ensure_visible_thumbs_loaded_locked(s);
+        xc2::ui::sfx::play(xc2::ui::sfx::Cue::Cursor);
     } else if (ev.down && n > 0) {
         s.selected_idx[pi] = (s.selected_idx[pi] + 1) % n;
         clamp_selection_locked(s, pi);
         ensure_visible_thumbs_loaded_locked(s);
+        xc2::ui::sfx::play(xc2::ui::sfx::Cue::Cursor);
     }
 
     // 2b. Mouse wheel scrolling linked directly to list viewport & scrollbar thumb.
@@ -2815,6 +2894,7 @@ bool on_input_module(const xc2::ui::HubInputEvent& ev, const nxrt::gfx::RectF& b
                     s.dragging_scrollbar = false;
                     s.dbl_click.reset();
                     ensure_visible_thumbs_loaded_locked(s);
+                    xc2::ui::sfx::play(xc2::ui::sfx::Cue::Tab);
                 }
             }
         }
@@ -2827,13 +2907,16 @@ bool on_input_module(const xc2::ui::HubInputEvent& ev, const nxrt::gfx::RectF& b
                 if (ev.mouse_click) {
                     s.selected_idx[pi] = idx;
                     clamp_selection_locked(s, pi);
+                    xc2::ui::sfx::play(xc2::ui::sfx::Cue::Cursor);
                     if (s.dbl_click.register_click(idx, ev.now_sec)) {
                         const auto& slot = vec[static_cast<size_t>(idx)];
                         if (slot.occupied) {
+                            xc2::ui::sfx::play(xc2::ui::sfx::Cue::Confirm);
                             s.confirm = ConfirmKind::LoadSlot;
                             s.confirm_target_id = slot.id;
                             s.confirm_target_label = slot.label;
                         } else if (s.pane == SubPane::Manual && !s.env.on_title_screen) {
+                            xc2::ui::sfx::play(xc2::ui::sfx::Cue::Confirm);
                             // Double-click empty manual slot -> direct new save (in-game only).
                             start_save_to_slot_locked(s, slot.id, slot.label, false, "");
                         }
@@ -2846,6 +2929,7 @@ bool on_input_module(const xc2::ui::HubInputEvent& ev, const nxrt::gfx::RectF& b
             if (nxrt::gfx::point_in_rect(ev.mouse_x, ev.mouse_y, L.action_btn[i])) {
                 s.hovered_action = i;
                 if (ev.mouse_click) {
+                    xc2::ui::sfx::play(xc2::ui::sfx::Cue::Confirm);
                     trigger_action_for_selected_locked(s, i);
                 }
             }
@@ -2858,14 +2942,17 @@ bool on_input_module(const xc2::ui::HubInputEvent& ev, const nxrt::gfx::RectF& b
         if (has_sel) {
             const auto& slot = vec[static_cast<size_t>(s.selected_idx[pi])];
             if (slot.occupied) {
+                xc2::ui::sfx::play(xc2::ui::sfx::Cue::Confirm);
                 s.confirm = ConfirmKind::LoadSlot;
                 s.confirm_target_id = slot.id;
                 s.confirm_target_label = slot.label;
             } else if (s.pane == SubPane::Manual && !s.env.on_title_screen) {
+                xc2::ui::sfx::play(xc2::ui::sfx::Cue::Confirm);
                 start_save_to_slot_locked(s, slot.id, slot.label, false, "");
             }
         }
     } else if (ev.action_x) {
+        xc2::ui::sfx::play(xc2::ui::sfx::Cue::Confirm);
         if (s.pane == SubPane::Manual) {
             trigger_action_for_selected_locked(s, 0);
         } else if (s.pane == SubPane::AutoSave) {
@@ -3167,6 +3254,75 @@ void on_draw_module(const nxrt::gfx::CanvasBuildCtx& ctx, const nxrt::gfx::RectF
                 tp.mode = nxrt::gfx::SdfMode::ChamferTex;
                 tp.u0 = 0.f; tp.v0 = 0.f; tp.u1 = 1.f; tp.v1 = 1.f;
                 ctx.emit_sdf(tp, thumb_tex);
+            } else if (slot.occupied && slot.is_backup) {
+                const bool is_alvis = logic::is_alvis_backup_name(slot.id);
+                const bool is_manual = logic::is_manual_backup_name(slot.id);
+                const bool is_pre = logic::is_pre_restore_backup_name(slot.id);
+                const uint32_t accent = is_alvis    ? 0xF5D27AFFu
+                                        : is_manual ? 0x7CE8B5FFu
+                                        : is_pre    ? 0xF5A855FFu
+                                                    : 0x70DEEDFFu;
+                const char* tag_txt = is_alvis    ? xc2::ui::tr("Alvis 备份", "Alvis")
+                                      : is_manual ? xc2::ui::tr("手动备份", "Manual")
+                                      : is_pre    ? xc2::ui::tr("载入前备份", "Pre-load")
+                                                  : xc2::ui::tr("原生备份", "Native");
+
+                nxrt::gfx::SdfDrawParams ph{};
+                ph.x = th_x;
+                ph.y = th_y;
+                ph.w = th_w;
+                ph.h = th_h;
+                ph.bevel_px = 6.f * sc;
+                ph.border_px = selected ? 1.5f * sc : 1.0f * sc;
+                ph.alpha = alpha;
+                ph.fill_rgba0 = 0x0D1E32DDu;
+                ph.fill_rgba1 = 0x060E1ADDu;
+                ph.border_rgba = (accent & 0xFFFFFF00u) | (selected ? 0xFFu : 0x99u);
+                ctx.emit_sdf(ph);
+
+                std::vector<xc2::ui::AtlasCellUV> puvs;
+                for (size_t k = 0; k < 3u; ++k) {
+                    uint16_t cid = slot.preview.party_groups[k].driver_id;
+                    if (!cid) cid = slot.preview.party_drivers[k];
+                    xc2::ui::AtlasCellUV uv{};
+                    if (cid && resolve_portrait_uv(cid, uv)) puvs.push_back(uv);
+                }
+                if (!puvs.empty()) {
+                    const float gap = 4.f * sc;
+                    const float psize = (std::min)(th_h * 0.56f, (th_w - gap * 4.f) / 3.f);
+                    const float row_w = psize * static_cast<float>(puvs.size()) +
+                                        gap * static_cast<float>(puvs.size() - 1u);
+                    const float px0 = th_x + (th_w - row_w) * 0.5f;
+                    const float py0 = th_y + 6.f * sc;
+                    for (size_t k = 0; k < puvs.size(); ++k) {
+                        nxrt::gfx::SdfDrawParams pp{};
+                        pp.mode = nxrt::gfx::SdfMode::ChamferTex;
+                        pp.x = px0 + static_cast<float>(k) * (psize + gap);
+                        pp.y = py0;
+                        pp.w = psize;
+                        pp.h = psize;
+                        pp.bevel_px = 4.f * sc;
+                        pp.border_px = 1.0f * sc;
+                        pp.fill_rgba0 = 0xFFFFFFFFu;
+                        pp.fill_rgba1 = 0xFFFFFFFFu;
+                        pp.border_rgba = (accent & 0xFFFFFF00u) | 0xBBu;
+                        pp.alpha = alpha;
+                        pp.u0 = puvs[k].u0;
+                        pp.v0 = puvs[k].v0;
+                        pp.u1 = puvs[k].u1;
+                        pp.v1 = puvs[k].v1;
+                        ctx.emit_sdf(pp, puvs[k].tex_handle);
+                    }
+                    float tw = 0.f, thh = 0.f;
+                    const float tfsz = 12.5f * sc;
+                    ctx.measure_text(tfsz, tag_txt, &tw, &thh);
+                    ctx.text(th_x + (th_w - tw) * 0.5f, th_y + th_h - thh - 5.f * sc, tfsz, accent, tag_txt);
+                } else {
+                    float pw = 0.f, phh = 0.f;
+                    const float pfsz = 14.f * sc;
+                    ctx.measure_text(pfsz, tag_txt, &pw, &phh);
+                    ctx.text(th_x + (th_w - pw) * 0.5f, th_y + (th_h - phh) * 0.5f, pfsz, accent, tag_txt);
+                }
             } else {
                 nxrt::gfx::SdfDrawParams ph{};
                 ph.x = th_x;
@@ -3182,7 +3338,7 @@ void on_draw_module(const nxrt::gfx::CanvasBuildCtx& ctx, const nxrt::gfx::RectF
                 ctx.emit_sdf(ph);
 
                 const char* ph_txt = !slot.occupied ? xc2::ui::tr("+ 空槽位", "+ Empty")
-                                                    : (slot.is_backup ? xc2::ui::tr("自动备份", "Backup") : xc2::ui::tr("无缩略图", "No preview"));
+                                                    : xc2::ui::tr("无缩略图", "No preview");
                 float pw = 0.f, phh = 0.f;
                 const float pfsz = 14.f * sc;
                 ctx.measure_text(pfsz, ph_txt, &pw, &phh);
@@ -3622,6 +3778,48 @@ void init(SaveInitDeps deps) {
     desc.on_tick = on_tick_module;
     desc.on_draw = on_draw_module;
     xc2::ui::register_hub_module(std::move(desc));
+    ui::HubModuleDesc alvis_tab{};
+    alvis_tab.id = "alvis";
+    alvis_tab.title = "Alvis";
+    alvis_tab.title_en = "Alvis";
+    alvis_tab.subtitle = "游戏状态与开发工具";
+    alvis_tab.subtitle_en = "Game state and developer tools";
+    alvis_tab.footer_hint = "[←→] 选位   [↑↓] 加减   [A/Enter] 预览与确认   [N/X] 撤销   [B/Esc] 取消";
+    alvis_tab.footer_en = "[Left/Right] Digit   [Up/Down] Adjust   [A/Enter] Preview / Confirm   [N/X] Undo   [B/Esc] Cancel";
+    alvis_tab.order = 90;
+    alvis_tab.hidden = true;  // P5-7: legacy Logos tab integrated into full-bleed Alvis workspace.
+    alvis_tab.on_open = [] {
+        auto& state = mod();
+        std::lock_guard lock(state.mu);
+        refresh_paths_locked(state);
+        refresh_env_locked(state);
+        logos::panel.open(logic::inspect_save_tree(state.save_root));
+    };
+    alvis_tab.on_close = [] { logos::panel.close(); };
+    auto backup = [] {
+        auto& state = mod();
+        std::lock_guard lock(state.mu);
+        if (!logic::inspect_save_tree(state.save_root).base_header_valid) return false;
+        return create_alvis_backup_locked(state);
+    };
+    alvis_tab.on_input = [backup](const ui::HubInputEvent& e, const nxrt::gfx::RectF& r, float) {
+        return logos::panel.input(e, r, backup);
+    };
+    alvis_tab.on_draw = [](const nxrt::gfx::CanvasBuildCtx& c, const nxrt::gfx::RectF& r, float a) {
+        logos::panel.draw(c, r, a);
+    };
+    ui::register_hub_module(std::move(alvis_tab));
+    inventory::init(
+        backup,
+        [] {
+            auto& state = mod();
+            std::lock_guard lock(state.mu);
+            refresh_paths_locked(state);
+            auto path = state.save_root;
+            path += "_codex";
+            return path / "alvis_favorites.txt";
+        },
+        [] { return logos::panel.inventory_edits.load(); });
     NXLOG_I(kTag, "modern multi-slot save manager registered (32 manual + 5 autosave)");
 }
 
@@ -3718,12 +3916,13 @@ uint64_t codex_progress_rev() {
     return bridge().codex_prog_rev.load(std::memory_order_acquire);
 }
 
-void arm_301(uint64_t main_base) {
+void arm_301(uint64_t main_base, const std::string& main_file) {
     if (!main_base || !xc2::ui::quick_hub_enabled()) return;
     auto& g = bridge();
     if (g.armed.exchange(true, std::memory_order_acq_rel)) return;
     g.main_base.store(main_base, std::memory_order_release);
 
+    logos::panel.supported = logos::supported_main(main_file);
     const uint64_t addr_applet = main_base + kRvaGameAppletUpdate;
     g.orig_applet_update = nxrt::fn_lookup(addr_applet);
     nxrt::fn_register(addr_applet, wrap_game_applet_update);

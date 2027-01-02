@@ -26,7 +26,9 @@ struct HubInputEvent {
     bool cancel = false;    // Gamepad B / Esc
     bool action_x = false;  // Gamepad X / N
     bool action_y = false;  // Gamepad Y / Delete
-    bool action_l = false;  // L / Lock / Toggle helper (keyboard L / Pad StickR)
+    bool action_l = false;  // L / Lock / Toggle helper (keyboard L / Pad Minus)
+    bool tab_prev = false;  // Gamepad L/LB/L1 / Keyboard Q (forwarded to locked module for flat sub-tabs)
+    bool tab_next = false;  // Gamepad R/RB/R1 / Keyboard E/Tab (forwarded to locked module for flat sub-tabs)
     bool mouse_in_safe = false;
     float mouse_x = -1.f;   // canvas pixels inside safe_rect (valid iff mouse_in_safe)
     float mouse_y = -1.f;
@@ -60,9 +62,15 @@ struct HubModuleDesc {
     const char* subtitle_en = nullptr;
     const char* footer_en = nullptr;
     int order = 100;                 // ascending tab sort order
+    bool full_bleed = false;         // when true, draws across full 16:9 safe_rect with no outer F2 chrome
+    bool hidden = false;             // when true, keeps background on_tick active without showing a top-bar tab
 
     std::function<void()> on_open;
     std::function<void()> on_close;
+    // Optional focus-lock hooks: called when the user locks into the module from the F2 top bar
+    // (by_mouse = true when triggered by clicking directly into the module body) or unlocks back to the top bar.
+    std::function<void(bool by_mouse)> on_lock;
+    std::function<void()> on_unlock;
     // Returns true if the module handled `cancel` internally (e.g. dismissed a confirmation dialog).
     std::function<bool(const HubInputEvent&, const nxrt::gfx::RectF& body_rect, float scale)> on_input;
     // Called every frame on the present thread (even while closed, so background tasks like Auto-Save can tick!).
@@ -118,10 +126,18 @@ bool quick_hub_enabled();
 bool legacy_appearance_ui();
 void set_fitting_unavailable(bool unavailable);
 bool quick_hub_open();
+bool quick_hub_locked();
 void close_quick_hub();
 
 // Registers a module tab in Quick Hub (safe to call before or after init_quick_hub).
 void register_hub_module(HubModuleDesc desc);
+
+// Requests switching the active Quick Hub tab to the module with matching `id` (applied on next tick).
+bool switch_hub_module(const char* id);
+
+// Returns from a full-bleed module (such as Alvis) back to the last non-full-bleed F2 Hub tab
+// (defaulting to "save_slots").
+bool return_to_hub_shell();
 
 // Enqueues a transient XC2-styled toast notification on the Toast canvas (no-op when ui_conduit is off).
 void push_toast(std::string title, std::string subtitle, uint32_t accent_rgba = 0x62E2F5FFu,

@@ -23,7 +23,10 @@
 #include "nxrt/overlay_canvas.h"
 #include "nxrt/play.h"
 #include "ui/xc2_atlas_cache.h"
+#include "ui/xc2_pad_labels.h"
 #include "ui/xc2_quick_hub_logic.h"
+#include "ui/xc2_ui_sfx.h"
+#include "xc2_prompts.h"
 
 namespace xc2::ui {
 namespace {
@@ -94,8 +97,11 @@ struct HubState {
     std::atomic<bool> enabled{false};
     std::atomic<bool> fitting_unavailable{false};
     std::atomic<bool> hub_open{false};
+    std::atomic<bool> hub_locked{false};
     std::atomic<bool> hub_expanded{false};
     bool hub_expanded_loaded = false;
+    std::atomic<float> hub_text_scale{1.0f};
+    bool hub_text_scale_loaded = false;
     std::atomic<bool> pending_open_after_cap{false};
     std::atomic<float> anim_time{0.f};
     std::atomic<float> hub_open_t{0.f};
@@ -120,7 +126,10 @@ struct HubState {
 
     std::mutex mu;
     std::vector<HubModuleDesc> modules;
+    std::vector<HubModuleDesc> bg_modules;
     int active_tab = 0;
+    std::string pending_module_id;
+    std::string last_shell_tab_id = "save_slots";
     bool open_notified = false;
     logic::ToastQueue toasts;
     std::vector<logic::ToastItem> draw_toasts;
@@ -193,6 +202,8 @@ void set_hub_open(bool want) {
             s.cap_requested = true;
             s.pending_open_after_cap.store(true, std::memory_order_release);
             // Still claim ModalOverlay immediately so input is locked from frame 0.
+            // Always start in F2 top-bar browse state (remembering the last active tab).
+            s.hub_locked.store(false, std::memory_order_release);
             s.hub_open.store(true, std::memory_order_release);
             nxrt::input::global_arbiter().set_layer_active(
                 nxrt::input::InputLayerId::ModalOverlay, true, nxrt::input::LayerPolicy::modal_all());
@@ -201,10 +212,12 @@ void set_hub_open(bool want) {
         }
     } else {
         s.pending_open_after_cap.store(false, std::memory_order_release);
+        s.hub_locked.store(false, std::memory_order_release);
     }
 
     const bool prev = s.hub_open.exchange(want, std::memory_order_acq_rel);
     if (prev == want) return;
+    if (want) s.hub_locked.store(false, std::memory_order_release);
     nxrt::input::global_arbiter().set_layer_active(
         nxrt::input::InputLayerId::ModalOverlay, want, nxrt::input::LayerPolicy::modal_all());
     NXLOG_I(kTag, "ConduitRT QuickHub %s", want ? "opened" : "closed");
@@ -301,19 +314,67 @@ void draw_quick_hub(const nxrt::gfx::CanvasBuildCtx& c) {
     const float open_t = s.hub_open_t.load(std::memory_order_relaxed);
     if (open_t <= 0.005f) return;
 
-    const float sc = c.scale;
+    const float text_scale = logic::clamp_hub_text_scale(s.hub_text_scale.load(std::memory_order_relaxed));
+    nxrt::gfx::CanvasBuildCtx scaled_c = c;
+    scaled_c.scale = c.scale * text_scale;
+    const float sc = scaled_c.scale;
     const bool expanded = s.hub_expanded.load(std::memory_order_relaxed);
     const logic::HubLayout L = logic::compute_hub_layout(to_logic_rect(c.safe_rect), sc, open_t, expanded);
 
-    // Subtle full-screen dark scrim (covers full output_rect on ultrawide, with no 16:9 border box).
+    const bool locked_early = s.hub_locked.load(std::memory_order_acquire);
+    bool will_be_exclusive = false;
+    {
+        std::lock_guard<std::mutex> lk(s.mu);
+        if (!s.modules.empty()) {
+            const int idx = std::clamp(s.active_tab, 0, static_cast<int>(s.modules.size()) - 1);
+            will_be_exclusive = s.modules[static_cast<size_t>(idx)].full_bleed && locked_early;
+        }
+    }
+
+    // Full-screen backdrop scrim (opaque deep navy in exclusive full-bleed Alvis to prevent ultrawide edge bleed).
     {
         nxrt::gfx::SdfDrawParams scrim{};
         scrim.x = c.output_rect.x; scrim.y = c.output_rect.y; scrim.w = c.output_rect.w; scrim.h = c.output_rect.h;
         scrim.bevel_px = 0.f; scrim.border_px = 0.f; scrim.glow_softness_px = 0.f;
-        scrim.alpha = open_t * 0.48f;
-        scrim.fill_rgba0 = 0x020710D8u; scrim.fill_rgba1 = 0x020710D8u;
+        scrim.alpha = will_be_exclusive ? (open_t * 0.98f) : (open_t * 0.48f);
+        scrim.fill_rgba0 = will_be_exclusive ? 0x040B16FFu : 0x020710D8u;
+        scrim.fill_rgba1 = will_be_exclusive ? 0x030812FFu : 0x020710D8u;
         scrim.mode = nxrt::gfx::SdfMode::RoundBox;
         c.emit_sdf(scrim);
+    }
+
+    struct TabHeader {
+        const char* title;
+        const char* subtitle;
+        const char* footer_hint;
+    };
+    std::vector<TabHeader> tabs;
+    int active = 0;
+    bool active_full_bleed = false;
+    std::function<void(const nxrt::gfx::CanvasBuildCtx&, const nxrt::gfx::RectF&, float)> active_draw;
+    {
+        std::lock_guard<std::mutex> lk(s.mu);
+        active = s.modules.empty() ? 0 : std::clamp(s.active_tab, 0, static_cast<int>(s.modules.size()) - 1);
+        tabs.reserve(s.modules.size());
+        for (const auto& m : s.modules) {
+            const bool english = hub_english();
+            tabs.push_back({english && m.title_en ? m.title_en : (m.title ? m.title : "Module"),
+                            english && m.subtitle_en ? m.subtitle_en : (m.subtitle ? m.subtitle : ""),
+                            english && m.footer_en ? m.footer_en : m.footer_hint});
+        }
+        if (!s.modules.empty()) {
+            const auto& cur = s.modules[static_cast<size_t>(active)];
+            active_full_bleed = cur.full_bleed;
+            active_draw = cur.on_draw;
+        }
+    }
+
+    const bool locked = s.hub_locked.load(std::memory_order_acquire);
+    if (active_full_bleed && locked) {
+        if (active_draw) {
+            active_draw(scaled_c, c.safe_rect, open_t);
+        }
+        return;
     }
 
     // Main chamfered panel.
@@ -329,27 +390,6 @@ void draw_quick_hub(const nxrt::gfx::CanvasBuildCtx& c) {
         c.emit_sdf(panel);
     }
 
-    struct TabHeader {
-        const char* title;
-        const char* subtitle;
-        const char* footer_hint;
-    };
-    std::vector<TabHeader> tabs;
-    int active = 0;
-    std::function<void(const nxrt::gfx::CanvasBuildCtx&, const nxrt::gfx::RectF&, float)> active_draw;
-    {
-        std::lock_guard<std::mutex> lk(s.mu);
-        active = s.modules.empty() ? 0 : std::clamp(s.active_tab, 0, static_cast<int>(s.modules.size()) - 1);
-        tabs.reserve(s.modules.size());
-        for (const auto& m : s.modules) {
-            const bool english = hub_english();
-            tabs.push_back({english && m.title_en ? m.title_en : (m.title ? m.title : "Module"),
-                            english && m.subtitle_en ? m.subtitle_en : (m.subtitle ? m.subtitle : ""),
-                            english && m.footer_en ? m.footer_en : m.footer_hint});
-        }
-        if (!s.modules.empty()) active_draw = s.modules[static_cast<size_t>(active)].on_draw;
-    }
-
     const uint32_t a_byte = static_cast<uint32_t>(std::clamp(open_t * 255.f, 0.f, 255.f));
     const uint32_t out_col = 0x03091200u | static_cast<uint32_t>(std::clamp(open_t * 232.f, 0.f, 232.f));
 
@@ -360,7 +400,26 @@ void draw_quick_hub(const nxrt::gfx::CanvasBuildCtx& c) {
                0x9BD4E800u | static_cast<uint32_t>(std::clamp(open_t * 230.f, 0.f, 230.f)),
                tabs[static_cast<size_t>(active)].subtitle);
     }
-    const char* top_hint = xc2::ui::tr("[LB/RB · Q/E] 切换页签   [F2 / Esc / B] 关闭", "[LB/RB · Q/E] Tabs   [F2 / Esc / B] Close");
+    const auto& pl = pad_labels(pad_label_style_from_int(xc2::prompts::active_prompt_style()));
+    char top_hint_buf[160];
+    if (!locked) {
+        if (hub_english()) {
+            std::snprintf(top_hint_buf, sizeof(top_hint_buf), "[%s / Left-Right] Switch   [%s] Enter   [%s / F2] Close",
+                          pl.lr, pl.confirm, pl.cancel);
+        } else {
+            std::snprintf(top_hint_buf, sizeof(top_hint_buf), "[%s · ←/→] 切换大项   [%s] 锁定进入   [%s / F2] 关闭",
+                          pl.lr, pl.confirm, pl.cancel);
+        }
+    } else {
+        if (hub_english()) {
+            std::snprintf(top_hint_buf, sizeof(top_hint_buf), "[%s] Sub-tabs   [%s] Back to Top Bar   [F2] Close",
+                          pl.lr, pl.cancel);
+        } else {
+            std::snprintf(top_hint_buf, sizeof(top_hint_buf), "[%s] 子项页签   [%s] 返回顶栏   [F2] 关闭",
+                          pl.lr, pl.cancel);
+        }
+    }
+    const char* top_hint = top_hint_buf;
     float hw = 0.f, hh = 0.f;
     c.measure_text(13.5f * sc, top_hint, &hw, &hh);
     c.text(L.header.x + L.header.w - hw, L.header.y + 9.f * sc, 13.5f * sc,
@@ -381,6 +440,26 @@ void draw_quick_hub(const nxrt::gfx::CanvasBuildCtx& c) {
         c.measure_text(14.5f * sc, ename, &ew, &eh);
         c.text(er.x + (er.w - ew) * 0.5f, er.y + (er.h - eh) * 0.5f, 14.5f * sc,
                (expanded ? 0x8CF2FFFFu : 0xA8C8DA00u) | a_byte, ename);
+    }
+
+    {
+        const auto fr = logic::font_scale_button(L.tab_bar, sc);
+        const int pct = logic::hub_text_scale_percent(text_scale);
+        const bool boosted = pct > 100;
+        nxrt::gfx::SdfDrawParams fb{};
+        fb.x = fr.x; fb.y = fr.y; fb.w = fr.w; fb.h = fr.h;
+        fb.mode = nxrt::gfx::SdfMode::ChamferBox;
+        fb.bevel_px = 7.f * sc; fb.border_px = 1.3f * sc; fb.alpha = open_t;
+        fb.fill_rgba0 = boosted ? 0x174462FFu : 0x0A1B2EE0u;
+        fb.fill_rgba1 = boosted ? 0x102F4AFFu : 0x071526E0u;
+        fb.border_rgba = boosted ? 0x6BE7F8FFu : 0x4A85A388u;
+        c.emit_sdf(fb);
+        char fname[24];
+        std::snprintf(fname, sizeof(fname), "%s %d%%", hub_english() ? "A" : "字", pct);
+        float fw = 0, fh = 0;
+        c.measure_text(14.5f * sc, fname, &fw, &fh);
+        c.text(fr.x + (fr.w - fw) * 0.5f, fr.y + (fr.h - fh) * 0.5f, 14.5f * sc,
+               (boosted ? 0x8CF2FFFFu : 0xA8C8DA00u) | a_byte, fname);
     }
 
     const auto left = logic::language_button(L.tab_bar, false, sc);
@@ -406,22 +485,26 @@ void draw_quick_hub(const nxrt::gfx::CanvasBuildCtx& c) {
     for (int i = 0; i < ntabs; ++i) {
         const logic::Rect2D tr = logic::compute_tab_rect(L.tab_bar, i, ntabs, sc);
         const bool sel = (i == active);
+        const bool bar_focus = sel && !locked;
         nxrt::gfx::SdfDrawParams tab{};
         tab.x = tr.x; tab.y = tr.y; tab.w = tr.w; tab.h = tr.h;
-        tab.bevel_px = 8.f * sc; tab.border_px = sel ? 1.6f * sc : 1.0f * sc;
-        tab.glow_softness_px = sel ? 6.f * sc : 0.f; tab.focus_t = sel ? 0.55f : 0.f;
+        tab.bevel_px = 8.f * sc; tab.border_px = bar_focus ? 2.1f * sc : sel ? 1.5f * sc : 1.0f * sc;
+        tab.glow_softness_px = bar_focus ? 9.f * sc : sel ? 4.f * sc : 0.f;
+        tab.focus_t = bar_focus ? 0.88f : sel ? 0.35f : 0.f;
         tab.alpha = open_t;
-        tab.fill_rgba0 = sel ? 0x163354E8u : 0x0B192CCCu;
-        tab.fill_rgba1 = sel ? 0x0F2540E8u : 0x071220CCu;
-        tab.border_rgba = sel ? 0xF5D27AFFu : 0x4A85A388u;
-        tab.glow_rgba = 0xF5D27A48u;
+        tab.fill_rgba0 = bar_focus ? 0x263B58F2u : sel ? 0x13304DE8u : 0x0B192CCCu;
+        tab.fill_rgba1 = bar_focus ? 0x182840F2u : sel ? 0x0D223AE8u : 0x071220CCu;
+        tab.border_rgba = bar_focus ? 0xF5D27AFFu : sel ? 0x6BE7F8FFu : 0x4A85A388u;
+        tab.glow_rgba = bar_focus ? 0xF5D27A78u : 0x5CE1E644u;
         tab.mode = nxrt::gfx::SdfMode::ChamferBox;
         c.emit_sdf(tab);
 
         float tw = 0.f, th = 0.f;
         c.measure_text(15.f * sc, tabs[static_cast<size_t>(i)].title, &tw, &th);
         c.text(tr.x + (tr.w - tw) * 0.5f, tr.y + (tr.h - th) * 0.5f, 15.f * sc,
-               sel ? (0xFFF6DC00u | a_byte) : (0xA8C8DA00u | static_cast<uint32_t>(std::clamp(open_t * 224.f, 0.f, 224.f))),
+               bar_focus ? (0xFFF6DC00u | a_byte)
+                         : sel ? (0xB8F4FF00u | a_byte)
+                               : (0xA8C8DA00u | static_cast<uint32_t>(std::clamp(open_t * 224.f, 0.f, 224.f))),
                tabs[static_cast<size_t>(i)].title);
     }
 
@@ -435,7 +518,7 @@ void draw_quick_hub(const nxrt::gfx::CanvasBuildCtx& c) {
     }
 
     if (active_draw) {
-        active_draw(c, to_gfx_rect(L.body), open_t);
+        active_draw(scaled_c, to_gfx_rect(L.body), open_t);
     } else {
         c.text(L.body.x + 16.f * sc, L.body.y + 18.f * sc, 16.f * sc,
                0xA8C8DA00u | a_byte, xc2::ui::tr("暂无已注册模块", "No modules available"));
@@ -465,15 +548,47 @@ void register_hub_module(HubModuleDesc desc) {
     if (!desc.id || !desc.title) return;
     auto& s = st();
     std::lock_guard<std::mutex> lk(s.mu);
-    for (auto& m : s.modules) {
+    auto& dst = desc.hidden ? s.bg_modules : s.modules;
+    auto& other = desc.hidden ? s.modules : s.bg_modules;
+    other.erase(std::remove_if(other.begin(), other.end(),
+                               [&](const HubModuleDesc& m) { return m.id && std::string(m.id) == desc.id; }),
+                other.end());
+    for (auto& m : dst) {
         if (m.id && std::string(m.id) == desc.id) {
             m = std::move(desc);
             return;
         }
     }
-    s.modules.push_back(std::move(desc));
-    std::stable_sort(s.modules.begin(), s.modules.end(),
+    dst.push_back(std::move(desc));
+    std::stable_sort(dst.begin(), dst.end(),
                      [](const HubModuleDesc& a, const HubModuleDesc& b) { return a.order < b.order; });
+}
+
+bool switch_hub_module(const char* id) {
+    if (!id || !*id) return false;
+    auto& s = st();
+    std::lock_guard<std::mutex> lk(s.mu);
+    for (const auto& m : s.modules) {
+        if (m.id && std::string(m.id) == id) {
+            s.pending_module_id = id;
+            return true;
+        }
+    }
+    return false;
+}
+
+bool return_to_hub_shell() {
+    auto& s = st();
+    std::function<void()> unlock_cb;
+    {
+        std::lock_guard<std::mutex> lk(s.mu);
+        if (s.hub_locked.exchange(false, std::memory_order_acq_rel) && !s.modules.empty()) {
+            const int active = std::clamp(s.active_tab, 0, static_cast<int>(s.modules.size()) - 1);
+            unlock_cb = s.modules[static_cast<size_t>(active)].on_unlock;
+        }
+    }
+    if (unlock_cb) unlock_cb();
+    return true;
 }
 
 void push_toast(std::string title, std::string subtitle, uint32_t accent_rgba,
@@ -531,7 +646,7 @@ void init_quick_hub(nxrt::gfx::Renderer* renderer) {
     }
     s.enabled.store(true, std::memory_order_release);
     push_toast(tr("ConduitRT Quick Hub 就绪", "ConduitRT Quick Hub ready"),
-               tr("按 [F2] 打开存档管理、世界图鉴和试衣间", "Press [F2] for saves, World Codex and Fitting Room"), 0x62E2F5FFu, 4.0f, 8);
+               tr("按 [F2] 打开存档管理、世界图鉴和 Alvis 界面", "Press [F2] for saves, World Codex and Alvis UI"), 0x62E2F5FFu, 4.0f, 8);
     NXLOG_I(kTag, "ConduitRT QuickHub armed ([xc2] ui_conduit = true, press F2 to toggle)");
 }
 
@@ -576,6 +691,7 @@ void set_fitting_unavailable(bool unavailable) {
 
 bool quick_hub_enabled() { return st().enabled.load(std::memory_order_relaxed); }
 bool quick_hub_open() { return st().hub_open.load(std::memory_order_acquire); }
+bool quick_hub_locked() { return st().hub_locked.load(std::memory_order_acquire); }
 void close_quick_hub() { set_hub_open(false); }
 
 void poll_quick_hub_input(const RawHubPoll& raw) {
@@ -799,12 +915,16 @@ void tick_quick_hub(float dt_sec) {
         std::lock_guard<std::mutex> lk(s.mu);
         if (visually_open && !s.open_notified) {
             s.open_notified = true;
+            sfx::play(sfx::Cue::Open);
             if (!s.modules.empty()) {
                 s.active_tab = std::clamp(s.active_tab, 0, static_cast<int>(s.modules.size()) - 1);
-                lifecycle_cb = s.modules[static_cast<size_t>(s.active_tab)].on_open;
+                const auto& cur = s.modules[static_cast<size_t>(s.active_tab)];
+                if (!cur.full_bleed && cur.id) s.last_shell_tab_id = cur.id;
+                lifecycle_cb = cur.on_open;
             }
         } else if (!open && s.open_notified) {
             s.open_notified = false;
+            sfx::play(sfx::Cue::Close);
             if (!s.modules.empty()) {
                 s.active_tab = std::clamp(s.active_tab, 0, static_cast<int>(s.modules.size()) - 1);
                 lifecycle_cb = s.modules[static_cast<size_t>(s.active_tab)].on_close;
@@ -820,9 +940,16 @@ void tick_quick_hub(float dt_sec) {
         s.hub_expanded_loaded = true;
         s.hub_expanded.store(nxrt::config_get_bool("xc2", "hub_expanded", false), std::memory_order_relaxed);
     }
+    if (!s.hub_text_scale_loaded) {
+        s.hub_text_scale_loaded = true;
+        const float loaded_sc = logic::clamp_hub_text_scale(
+            static_cast<float>(nxrt::config_get_double("xc2", "hub_text_scale", 1.0)));
+        s.hub_text_scale.store(loaded_sc, std::memory_order_relaxed);
+    }
     const bool expanded = s.hub_expanded.load(std::memory_order_relaxed);
     const logic::Rect2D safe_rect = to_logic_rect(safe_gfx);
-    const float sc = (safe_rect.h > 0.f) ? (safe_rect.h / 1080.0f) : 1.0f;
+    const float base_sc = (safe_rect.h > 0.f) ? (safe_rect.h / 1080.0f) : 1.0f;
+    const float sc = base_sc * logic::clamp_hub_text_scale(s.hub_text_scale.load(std::memory_order_relaxed));
     const logic::HubLayout L = logic::compute_hub_layout(safe_rect, sc, next, expanded);
 
     if (visually_open && !areas.load()) {
@@ -843,54 +970,111 @@ void tick_quick_hub(float dt_sec) {
                 if (s.modules.empty()) return;
                 const int clamped = logic::wrap_index(new_idx, static_cast<int>(s.modules.size()));
                 if (clamped == s.active_tab) return;
-                close_cb = s.modules[static_cast<size_t>(s.active_tab)].on_close;
+                const auto& prev_mod = s.modules[static_cast<size_t>(s.active_tab)];
+                if (!prev_mod.full_bleed && prev_mod.id) s.last_shell_tab_id = prev_mod.id;
+                close_cb = prev_mod.on_close;
                 s.active_tab = clamped;
-                open_cb = s.modules[static_cast<size_t>(s.active_tab)].on_open;
+                const auto& next_mod = s.modules[static_cast<size_t>(s.active_tab)];
+                if (!next_mod.full_bleed && next_mod.id) s.last_shell_tab_id = next_mod.id;
+                open_cb = next_mod.on_open;
             }
+            sfx::play(sfx::Cue::Tab);
             if (close_cb) close_cb();
             if (open_cb) open_cb();
         };
+        {
+            int target_idx = -1;
+            {
+                std::lock_guard<std::mutex> lk(s.mu);
+                if (!s.pending_module_id.empty()) {
+                    for (size_t i = 0; i < s.modules.size(); ++i) {
+                        if (s.modules[i].id && s.pending_module_id == s.modules[i].id) {
+                            target_idx = static_cast<int>(i);
+                            break;
+                        }
+                    }
+                    s.pending_module_id.clear();
+                }
+            }
+            if (target_idx >= 0) switch_tab(target_idx);
+        }
 
-        const bool has_analog = (std::fabs(stick_rx) > 0.001f) || (std::fabs(stick_ry) > 0.001f) ||
-                                (std::fabs(stick_lx) > 0.001f) || (std::fabs(stick_ly) > 0.001f) ||
-                                zoom_in || zoom_out;
+        const bool locked_now = s.hub_locked.load(std::memory_order_acquire);
+        const bool has_analog = locked_now &&
+                                ((std::fabs(stick_rx) > 0.001f) || (std::fabs(stick_ry) > 0.001f) ||
+                                 (std::fabs(stick_lx) > 0.001f) || (std::fabs(stick_ly) > 0.001f) ||
+                                 zoom_in || zoom_out);
         if (actions.empty() && (hover_valid || has_analog || !hover_down || !hover_pan_down)) {
             float mx = -1.f, my = -1.f;
             const bool in_safe = hover_valid &&
                 logic::map_mouse_in_safe_rect(hover_nx, hover_ny, static_cast<float>(vp_w),
                                               static_cast<float>(vp_h), safe_rect, &mx, &my);
             if (in_safe || !hover_down || !hover_pan_down || has_analog) {
+                bool active_full_bleed = false;
                 std::function<bool(const HubInputEvent&, const nxrt::gfx::RectF&, float)> input_cb;
                 {
                     std::lock_guard<std::mutex> lk(s.mu);
-                    if (!s.modules.empty()) input_cb = s.modules[static_cast<size_t>(s.active_tab)].on_input;
+                    if (!s.modules.empty()) {
+                        const auto& cur = s.modules[static_cast<size_t>(s.active_tab)];
+                        active_full_bleed = cur.full_bleed;
+                        input_cb = cur.on_input;
+                    }
                 }
                 if (input_cb) {
+                    const bool exclusive = active_full_bleed && locked_now;
                     HubInputEvent ev{};
                     ev.mouse_in_safe = in_safe;
                     ev.mouse_x = mx;
                     ev.mouse_y = my;
-                    ev.mouse_down = in_safe && hover_down;
-                    ev.mouse_pan_down = in_safe && hover_pan_down;
-                    ev.stick_lx = stick_lx;
-                    ev.stick_ly = stick_ly;
-                    ev.stick_rx = stick_rx;
-                    ev.stick_ry = stick_ry;
-                    ev.pad_ls_held = pad_ls_held;
-                    ev.zoom_in = zoom_in;
-                    ev.zoom_out = zoom_out;
+                    ev.mouse_down = in_safe && hover_down && locked_now;
+                    ev.mouse_pan_down = in_safe && hover_pan_down && locked_now;
+                    if (locked_now) {
+                        ev.stick_lx = stick_lx;
+                        ev.stick_ly = stick_ly;
+                        ev.stick_rx = stick_rx;
+                        ev.stick_ry = stick_ry;
+                        ev.pad_ls_held = pad_ls_held;
+                        ev.zoom_in = zoom_in;
+                        ev.zoom_out = zoom_out;
+                    }
                     ev.dt_sec = dt;
                     ev.now_sec = now_t;
-                    input_cb(ev, to_gfx_rect(L.body), sc);
+                    input_cb(ev, to_gfx_rect(exclusive ? safe_rect : L.body), sc);
                 }
             }
         }
+
+        auto lock_active = [&](bool by_mouse) {
+            std::function<void(bool)> lock_cb;
+            {
+                std::lock_guard<std::mutex> lk(s.mu);
+                s.hub_locked.store(true, std::memory_order_release);
+                if (!s.modules.empty()) {
+                    const int idx = std::clamp(s.active_tab, 0, static_cast<int>(s.modules.size()) - 1);
+                    lock_cb = s.modules[static_cast<size_t>(idx)].on_lock;
+                }
+            }
+            if (lock_cb) lock_cb(by_mouse);
+        };
+        auto unlock_active = [&]() {
+            std::function<void()> unlock_cb;
+            {
+                std::lock_guard<std::mutex> lk(s.mu);
+                s.hub_locked.store(false, std::memory_order_release);
+                if (!s.modules.empty()) {
+                    const int idx = std::clamp(s.active_tab, 0, static_cast<int>(s.modules.size()) - 1);
+                    unlock_cb = s.modules[static_cast<size_t>(idx)].on_unlock;
+                }
+            }
+            if (unlock_cb) unlock_cb();
+        };
 
         for (const auto& qa : actions) {
             if (!s.hub_open.load(std::memory_order_acquire)) break;
 
             int ntabs = 0, cur_tab = 0;
             bool is_codex_tab = false;
+            bool active_full_bleed = false;
             std::function<bool(const HubInputEvent&, const nxrt::gfx::RectF&, float)> input_cb;
             {
                 std::lock_guard<std::mutex> lk(s.mu);
@@ -899,28 +1083,29 @@ void tick_quick_hub(float dt_sec) {
                 if (ntabs > 0) {
                     const auto& mod = s.modules[static_cast<size_t>(cur_tab)];
                     input_cb = mod.on_input;
-                    is_codex_tab = (mod.id && (std::string(mod.id) == "world_codex" || std::string(mod.id) == "wardrobe"));
+                    active_full_bleed = mod.full_bleed;
+                    is_codex_tab = (mod.id && (std::string(mod.id) == "world_codex" ||
+                                               std::string(mod.id) == "wardrobe" ||
+                                               std::string(mod.id) == "alvis_shell"));
                 }
             }
 
             if (qa.language || (qa.pad_rs_click && !is_codex_tab)) {
                 hub_language.store(hub_english() ? HubLanguage::Chinese : HubLanguage::English);
+                sfx::play(sfx::Cue::Tab);
                 continue;
             }
-            if (qa.tab_prev && ntabs > 1) {
-                switch_tab(cur_tab - 1);
-                continue;
-            }
-            if (qa.tab_next && ntabs > 1) {
-                switch_tab(cur_tab + 1);
-                continue;
-            }
+
+            const bool locked = s.hub_locked.load(std::memory_order_acquire);
+            const bool exclusive = active_full_bleed && locked;
 
             float mx = -1.f, my = -1.f;
             const bool in_safe = qa.mouse_valid &&
                                  logic::map_mouse_in_safe_rect(qa.mouse_nx, qa.mouse_ny, static_cast<float>(vp_w),
                                                                static_cast<float>(vp_h), safe_rect, &mx, &my);
-            if (qa.mouse_click) {
+
+            // Top-bar chrome buttons remain clickable whenever the F2 top bar is visible (!exclusive).
+            if (qa.mouse_click && !exclusive) {
                 if (!in_safe) continue;
                 if (logic::point_in_rect(mx, my, logic::expand_button(L.tab_bar, sc))) {
                     const bool next_exp = !s.hub_expanded.load(std::memory_order_relaxed);
@@ -930,26 +1115,88 @@ void tick_quick_hub(float dt_sec) {
                     if (!nxrt::config_write_keys("xc2", {{"hub_expanded", val}}, &werr)) {
                         nxrt::config_set("xc2", "hub_expanded", val.c_str());
                     }
+                    sfx::play(sfx::Cue::Tab);
+                    continue;
+                }
+                if (logic::point_in_rect(mx, my, logic::font_scale_button(L.tab_bar, sc))) {
+                    const float next_sc = logic::next_hub_text_scale(s.hub_text_scale.load(std::memory_order_relaxed));
+                    s.hub_text_scale.store(next_sc, std::memory_order_relaxed);
+                    char sbuf[16];
+                    std::snprintf(sbuf, sizeof(sbuf), "%.2f", next_sc);
+                    std::string werr;
+                    if (!nxrt::config_write_keys("xc2", {{"hub_text_scale", sbuf}}, &werr)) {
+                        nxrt::config_set("xc2", "hub_text_scale", sbuf);
+                    }
+                    sfx::play(sfx::Cue::Tab);
                     continue;
                 }
                 if (logic::point_in_rect(mx, my, logic::language_button(L.tab_bar, false, sc))) {
                     hub_language.store(HubLanguage::Chinese);
+                    sfx::play(sfx::Cue::Tab);
                     continue;
                 }
                 if (logic::point_in_rect(mx, my, logic::language_button(L.tab_bar, true, sc))) {
                     hub_language.store(HubLanguage::English);
+                    sfx::play(sfx::Cue::Tab);
                     continue;
                 }
                 bool hit_tab = false;
                 for (int i = 0; i < ntabs; ++i) {
                     if (logic::point_in_rect(mx, my, logic::compute_tab_rect(L.tab_bar, i, ntabs, sc))) {
-                        switch_tab(i);
+                        if (i == cur_tab && !locked) {
+                            // Clicking the already-selected top-bar tab enters/locks it (e.g. expands Alvis).
+                            sfx::play(sfx::Cue::Confirm);
+                            lock_active(false);
+                        } else if (i != cur_tab) {
+                            if (locked) unlock_active();
+                            switch_tab(i);
+                        }
                         hit_tab = true;
                         break;
                     }
                 }
                 if (hit_tab) continue;
             }
+
+            // Unlocked F2 Top-Bar Browse state:
+            //   - Left/Right or L/R switches F2 top-level tabs
+            //   - Confirm (A / Enter) locks into the active module (auto-exclusive for Alvis)
+            //   - Cancel (B / Esc) closes Quick Hub
+            //   - Direct mouse click or wheel inside L.body auto-locks & forwards the event immediately (zero extra click)
+            if (!locked) {
+                const bool wheel_in_body =
+                    std::fabs(qa.mouse_wheel_y) > 0.001f && in_safe && logic::point_in_rect(mx, my, L.body);
+                const bool click_in_body =
+                    (qa.mouse_click || qa.mouse_pan_click) && in_safe && logic::point_in_rect(mx, my, L.body);
+                if (!click_in_body && !wheel_in_body) {
+                    if ((qa.tab_prev || qa.left) && ntabs > 1) {
+                        switch_tab(cur_tab - 1);
+                        continue;
+                    }
+                    if ((qa.tab_next || qa.right) && ntabs > 1) {
+                        switch_tab(cur_tab + 1);
+                        continue;
+                    }
+                    if (qa.confirm) {
+                        sfx::play(sfx::Cue::Confirm);
+                        lock_active(false);
+                        continue;
+                    }
+                    if (qa.cancel) {
+                        set_hub_open(false);
+                        continue;
+                    }
+                    continue;
+                }
+                if (click_in_body) {
+                    // Auto-lock and immediately hit-test against L.body (the exact geometry the user clicked on!).
+                    lock_active(true);
+                }
+            }
+
+            // Use the exact rect that was rendered on screen when the event occurred (L.body for unlocked click/wheel,
+            // safe_rect for locked exclusive Alvis, L.body for locked framed modules).
+            const logic::Rect2D dispatch_rect = exclusive ? safe_rect : L.body;
 
             HubInputEvent ev{};
             ev.up = qa.up;
@@ -961,6 +1208,8 @@ void tick_quick_hub(float dt_sec) {
             ev.action_x = qa.action_x;
             ev.action_y = qa.action_y;
             ev.action_l = qa.action_l;
+            ev.tab_prev = qa.tab_prev;
+            ev.tab_next = qa.tab_next;
             ev.reset_view = qa.reset_view || (qa.pad_rs_click && is_codex_tab);
             ev.toggle_pure_view = qa.toggle_pure_view;
             ev.toggle_hud_hide = qa.toggle_hud_hide;
@@ -984,18 +1233,22 @@ void tick_quick_hub(float dt_sec) {
             ev.dt_sec = dt;
             ev.now_sec = now_t;
 
-            const bool consumed_cancel = input_cb ? input_cb(ev, to_gfx_rect(L.body), sc) : false;
+            const bool consumed_cancel = input_cb ? input_cb(ev, to_gfx_rect(dispatch_rect), sc) : false;
             if (ev.cancel && !consumed_cancel) {
-                set_hub_open(false);
+                // Step back to F2 top-bar browse state instead of closing the whole hub on the first B.
+                unlock_active();
             }
         }
     }
 
-    // Tick ALL registered modules (so background features like Auto-Save run while closed) + toast queue.
+    // Tick ALL registered modules (including hidden modules integrated into Alvis) + toast queue.
     std::vector<std::function<void(float, bool)>> tick_cbs;
     {
         std::lock_guard<std::mutex> lk(s.mu);
         for (const auto& m : s.modules) {
+            if (m.on_tick) tick_cbs.push_back(m.on_tick);
+        }
+        for (const auto& m : s.bg_modules) {
             if (m.on_tick) tick_cbs.push_back(m.on_tick);
         }
         s.toasts.tick(dt);

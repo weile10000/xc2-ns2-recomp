@@ -3,6 +3,7 @@
 // 3+3 grouped tab routing, and shared CodexStore synchronization.
 #include "ui/xc2_guide.h"
 #include "ui/xc2_guide_internal.h"
+#include "ui/xc2_ui_sfx.h"
 #include "xc2_nav_overlay.h"
 #include "nxrt/log.h"
 
@@ -258,6 +259,54 @@ void WorldPanel::opened(bool value) {
     if (mode == 1 && loaded) filter_drops();
     if (loaded && !history.empty()) restore_page();
     else sync_studio_selection();
+    consume_external_jump();
+}
+
+void WorldPanel::queue_external_jump(ExternalJump j) {
+    std::lock_guard guard(mu);
+    pending_jump = j;
+}
+
+void WorldPanel::consume_external_jump() {
+    if (pending_jump.kind == ExternalJumpKind::None || !loaded) return;
+    const auto j = pending_jump;
+    pending_jump = {};
+    if (j.kind == ExternalJumpKind::Monster) {
+        if (j.index < index.entries.size()) {
+            jump_to_monster_entry(j.index);
+            if (j.auto_travel && count() && selected_entry_unlocked()) {
+                update_hint(0.f);
+                start_travel();
+            }
+        }
+    } else if (j.kind == ExternalJumpKind::Material && j.id) {
+        open_material(j.id);
+        if (j.index != size_t(-1) && mode == 2 && material_page.id == j.id && index.materials.contains(j.id)) {
+            const auto &sites = index.materials.at(j.id).sites;
+            if (j.index < sites.size() && site_visible(sites[j.index])) material_page.site = j.index;
+        }
+    } else if (j.kind == ExternalJumpKind::Pouch && j.id) {
+        open_pouch(j.id);
+    } else if (j.kind == ExternalJumpKind::Talk && j.id) {
+        open_talk(j.id);
+    } else if (j.kind == ExternalJumpKind::Quest && j.id) {
+        open_quest(j.id);
+    } else if (j.kind == ExternalJumpKind::BladeAffinity && j.id) {
+        reset_pages();
+        mode = 4;
+        blade_role_filter = 0;
+        blade_group_filter = -1;
+        filter_blades();
+        for (size_t i = 0; i < visible_blades.size(); ++i) {
+            if (index.showcase.blades[visible_blades[i]].id == j.id) {
+                blade_selected = static_cast<int>(i);
+                affinity_cursor = 0;
+                build_links();
+                sync_studio_selection();
+                break;
+            }
+        }
+    }
 }
 
 void WorldPanel::tick(float dt_sec) {
@@ -269,6 +318,7 @@ void WorldPanel::tick(float dt_sec) {
 
     ui::shared_studio_viewport().tick(ui::studio_logic::ViewportOwner::WorldCodex, dt_sec, current_voice_meta());
     refresh_from_store(false);
+    if (pending_jump.kind != ExternalJumpKind::None && loaded) consume_external_jump();
 
     if (field.token != live.token) {
         reset_pages();
@@ -367,24 +417,39 @@ bool WorldPanel::input(const Event &e, Rect r, float s) {
     }
 
     if (!vp.pure_view()) {
-        if (e.action_l) {
+        if (e.tab_prev) {
+            ui::sfx::play(ui::sfx::Cue::Tab);
+            switch_mode(ui::studio_logic::next_codex_mode(mode, -1));
+            return false;
+        }
+        if (e.tab_next || e.action_l) {
+            ui::sfx::play(ui::sfx::Cue::Tab);
             switch_mode(ui::studio_logic::next_codex_mode(mode, 1));
             return false;
         }
         if (mode != 6 && clicked(w.free_view_btn)) {
+            ui::sfx::play(ui::sfx::Cue::Confirm);
             set_free_view(!free_view);
             return false;
         }
-        if (clicked(w.blades))    { switch_mode(4); return false; }
-        if (clicked(w.drivers))   { switch_mode(3); return false; }
-        if (clicked(w.weapons))   { switch_mode(5); return false; }
-        if (clicked(w.monsters))  { switch_mode(0); return false; }
-        if (clicked(w.drops))     { switch_mode(1); return false; }
-        if (clicked(w.gathering)) { switch_mode(2); return false; }
-        if (clicked(w.shops))     { switch_mode(8); return false; }
-        if (clicked(w.quests))    { switch_mode(9); return false; }
-        if (clicked(w.talks))     { switch_mode(7); return false; }
-        if (clicked(w.lessons))   { switch_mode(6); return false; }
+        if (clicked(w.blades))    { ui::sfx::play(ui::sfx::Cue::Tab); switch_mode(4); return false; }
+        if (clicked(w.drivers))   { ui::sfx::play(ui::sfx::Cue::Tab); switch_mode(3); return false; }
+        if (clicked(w.weapons))   { ui::sfx::play(ui::sfx::Cue::Tab); switch_mode(5); return false; }
+        if (clicked(w.monsters))  { ui::sfx::play(ui::sfx::Cue::Tab); switch_mode(0); return false; }
+        if (clicked(w.drops))     { ui::sfx::play(ui::sfx::Cue::Tab); switch_mode(1); return false; }
+        if (clicked(w.gathering)) { ui::sfx::play(ui::sfx::Cue::Tab); switch_mode(2); return false; }
+        if (clicked(w.shops))     { ui::sfx::play(ui::sfx::Cue::Tab); switch_mode(8); return false; }
+        if (clicked(w.quests))    { ui::sfx::play(ui::sfx::Cue::Tab); switch_mode(9); return false; }
+        if (clicked(w.talks))     { ui::sfx::play(ui::sfx::Cue::Tab); switch_mode(7); return false; }
+        if (clicked(w.lessons))   { ui::sfx::play(ui::sfx::Cue::Tab); switch_mode(6); return false; }
+    }
+
+    if (e.up || e.down || e.left || e.right || std::fabs(e.mouse_wheel_y) > 0.001f) {
+        ui::sfx::play(ui::sfx::Cue::Cursor);
+    } else if (e.confirm || e.mouse_click) {
+        ui::sfx::play(ui::sfx::Cue::Confirm);
+    } else if (e.cancel) {
+        ui::sfx::play(ui::sfx::Cue::Cancel);
     }
 
     if (mode == 9) {
@@ -541,6 +606,7 @@ void WorldPanel::draw(const Canvas &c, Rect r, float alpha) const {
 }
 
 namespace {
+std::weak_ptr<detail::WorldPanel> g_world_panel;
 template <class P> void bind_panel(ui::HubModuleDesc d, std::shared_ptr<P> p) {
     d.on_open = [p] { p->opened(true); };
     d.on_close = [p] { p->opened(false); };
@@ -558,6 +624,54 @@ template <class P> void bind_panel(ui::HubModuleDesc d, std::shared_ptr<P> p) {
 
 namespace xc2::guide {
 
+namespace {
+bool dispatch_jump(detail::WorldPanel::ExternalJump j) {
+    auto p = detail::g_world_panel.lock();
+    if (!p) return false;
+    p->queue_external_jump(j);
+    return ui::switch_hub_module("world_codex");
+}
+} // namespace
+
+std::vector<FieldLink> visible_field_links(uint32_t skill) {
+    std::vector<FieldLink> links;
+    const auto p = detail::g_world_panel.lock();
+    if (!skill || !p || !p->loaded) return links;
+    for (const auto &[uid, q] : p->index.quests.quests) {
+        if (!q.torna && std::find(q.field_skill_ids.begin(), q.field_skill_ids.end(), skill) != q.field_skill_ids.end()
+            && p->quest_visible(q)) links.push_back({FieldLinkKind::Quest, uid});
+    }
+    for (const auto &[id, item] : p->index.materials) {
+        if (item.key && !p->free_view) continue;
+        for (size_t i = 0; i < item.sites.size(); ++i) {
+            const auto &site = item.sites[i];
+            if (site.skill_id != skill || site.torna || !p->site_visible(site)) continue;
+            links.push_back({FieldLinkKind::Material, id, i});
+            break;
+        }
+    }
+    return links;
+}
+
+bool jump_to_monster(size_t entry_idx, bool auto_travel) {
+    return dispatch_jump({detail::WorldPanel::ExternalJumpKind::Monster, entry_idx, 0u, auto_travel});
+}
+bool jump_to_material(uint32_t item_id, size_t site) {
+    return dispatch_jump({detail::WorldPanel::ExternalJumpKind::Material, site, item_id, false});
+}
+bool jump_to_pouch(uint32_t item_id) {
+    return dispatch_jump({detail::WorldPanel::ExternalJumpKind::Pouch, 0u, item_id, false});
+}
+bool jump_to_talk(uint32_t talk_id) {
+    return dispatch_jump({detail::WorldPanel::ExternalJumpKind::Talk, 0u, talk_id, false});
+}
+bool jump_to_quest(uint32_t quest_id) {
+    return dispatch_jump({detail::WorldPanel::ExternalJumpKind::Quest, 0u, quest_id, false});
+}
+bool jump_to_blade_affinity(uint32_t blade_id) {
+    return dispatch_jump({detail::WorldPanel::ExternalJumpKind::BladeAffinity, 0u, blade_id, false});
+}
+
 void init() {
     // F2 Top Bar order: Save Manager (10) -> World Codex (20, includes Battle Lessons) -> Fitting Room (30)
     {
@@ -571,7 +685,9 @@ void init() {
         d.footer_en =
             "[-/L] Mode  [ZL+A/U] Links  [B] Back  [LMB/R-Stick] Orbit  [RMB/L3+L-Stick] Pan  [Wheel/ZL·ZR] Zoom  [R/RS] Reset  [V] Voice  [H] Pure  [P] Clean PNG";
         d.order = 20;
-        detail::bind_panel(d, std::make_shared<detail::WorldPanel>());
+        auto panel = std::make_shared<detail::WorldPanel>();
+        detail::g_world_panel = panel;
+        detail::bind_panel(d, std::move(panel));
     }
 
     // Peer Standalone Fitting Room (order = 30) sharing CodexStore, StudioViewportController, and FittingSession

@@ -97,6 +97,8 @@ add_library(xc2_rt SHARED
     "${XC2_ROOT}/xc2/src/xc2_prompts.cpp"
     "${XC2_ROOT}/xc2/src/xc2_toon_grad.cpp"
     "${XC2_ROOT}/xc2/src/saves/xc2_save_slots.cpp"
+    "${XC2_ROOT}/xc2/src/alvis/xc2_alvis_shell.cpp"
+    "${XC2_ROOT}/xc2/src/alvis/xc2_inventory.cpp"
     "${XC2_ROOT}/xc2/src/studio/xc2_model_studio.cpp"
     "${XC2_ROOT}/xc2/src/ui/xc2_codex_shared.cpp"
     "${XC2_ROOT}/xc2/src/ui/xc2_codex_tracker.cpp"
@@ -135,6 +137,10 @@ target_include_directories(xc2_rt PRIVATE
     "${GFX}/_deps/vma-src/include"
     "${GFX}/_deps/sdl3-src/include")
 target_compile_definitions(xc2_rt PRIVATE XC2_RT_DLL=1 XC2_MODULES_7=1 XC2_BUILD_STAMP="${XC2_BUILD_STAMP}")
+option(XC2_ALVIS_PREVIEW "Enable the headless Alvis rendering sample" OFF)
+if(XC2_ALVIS_PREVIEW)
+    set_property(SOURCE "${XC2_ROOT}/xc2/src/xc2_boot.cpp" APPEND PROPERTY COMPILE_DEFINITIONS XC2_ALVIS_PREVIEW=1)
+endif()
 if(NXRT_FFMPEG_DIR AND EXISTS "${NXRT_FFMPEG_DIR}/include/libavcodec/avcodec.h")
     target_include_directories(xc2_rt PRIVATE "${NXRT_FFMPEG_DIR}/include")
     target_compile_definitions(xc2_rt PRIVATE XC2_HAVE_FFMPEG=1)

@@ -117,7 +117,8 @@ struct FittingSession {
     bool perform_action(CodexStore &store, int id, int dir);
 
     // Builds the 3D studio ModelRequest reflecting the current try-on outfit, weapon skin, and stance.
-    studio::ModelRequest build_request(const CodexStore &store) const;
+    studio::ModelRequest build_request(const CodexStore &store,
+                                       const world::WeaponEntry *chip_preview = nullptr) const;
 
     // Compact Quick Fitting overlay drawer (used by World Codex).
     // Returns true if `cancel` or close button requested closing the drawer.
@@ -130,5 +131,29 @@ struct FittingSession {
 
 // Registers the peer Standalone Fitting Room Quick Hub module ("wardrobe", order 30).
 void register_fitting_room_module();
+
+// Lightweight handoff & read-only summary for Alvis P5 Character / Fitting Room / Presets coordination.
+struct FittingRoomSummary {
+    bool loaded = false;
+    bool draft_dirty = false;
+    int pending_draft_count = 0;
+    int active_transmog_count = 0;
+    uint16_t focused_char_id = 0;
+    bool focused_is_driver = true;
+};
+
+void focus_fitting_room_target(uint16_t char_id, bool is_driver);
+FittingRoomSummary fitting_room_summary();
+
+// Direct zero-hop embedding inside Alvis full-bleed workspace (hides duplicate legacy Status/Gear
+// drawer buttons, preserves TeamDraft across section switches, and hands off StudioViewport cleanly).
+void open_embedded_fitting_room(bool open, uint16_t focus_char_id = 0, bool is_driver = true,
+                                bool discard_draft_on_close = false);
+void tick_embedded_fitting_room(float dt_sec);
+bool input_embedded_fitting_room(const ui::HubInputEvent &e, nxrt::gfx::RectF rect, float scale,
+                                 bool *out_consumed_cancel = nullptr);
+void draw_embedded_fitting_room(const nxrt::gfx::CanvasBuildCtx &c, nxrt::gfx::RectF rect, float alpha);
+bool embedded_fitting_room_pure_view();
+bool take_embedded_character_jump(uint16_t &out_char_id, bool &out_is_driver);
 
 }  // namespace xc2::guide

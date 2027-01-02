@@ -1,6 +1,9 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Synthetic host tests, no game archive required.
 #include "../src/ui/xc2_codex_progress.h"
+#include "../src/ui/xc2_party_comparison.h"
+#include "../src/ui/xc2_party_restore_scope.h"
+#include <chrono>
 #include "../src/saves/xc2_travel_sequence.h"
 #include "../src/ui/xc2_fitting.h"
 #include "../src/ui/xc2_world_codex.h"
@@ -572,6 +575,659 @@ static void test_world() {
     assert(weapon_matches_owner(katana_chip, theory_owner));
 }
 
+static void test_field_skills() {
+    world::Index db;
+    db.field_checks.push_back({1, {{{7,4},{8,3}}}});
+    db.field_checks.push_back({2, {{{7,4},{0,0}}}});
+    db.field_checks.push_back({3, {{{33,5},{0,0}}}});
+    db.field_individual = {{7,4},{33,4}};
+    xc2::codex::LiveProgressSnapshot live;
+    live.valid = live.in_game = true;
+    live.roster.members = {1,0,0,4};
+    live.joined_drivers = {1,4};
+    live.driver_status[1].blades[0] = 1001;
+    live.roster.gear[1].blades[3] = 1002;
+    live.driver_status[4].blades[0] = 1005;
+    auto add = [&](uint16_t id, uint16_t skill, uint8_t level) -> auto& {
+        auto &b = live.blade_status[id];
+        b.state = 1;
+        b.bonded_driver = 1;
+        b.field_skills[0] = {skill,level};
+        return b;
+    };
+    add(1001,7,2).field_skills[1] = {7,9}; // first occurrence only
+    add(1005,7,2).state = 2; // direct slot, not supplemental
+    add(1002,8,1);
+    add(1111,8,1).bonded_driver = 0;
+    add(1050,33,1);
+    add(1012,7,9);
+    add(1030,7,5).restricted = true;
+    add(1031,7,5).state = 2;
+    add(1032,7,5).owner_driver = 3;
+    add(1033,7,5).duplicate = true;
+    add(1034,7,5).bonded_driver = 0;
+    const auto r = field::analyze(db, live);
+    assert(r.uncertain && r.blades[0] == 2 && r.blades[1] == 1 && r.blades[2] == 2);
+    assert(r.passed == 2 && !r.meets(db.field_checks[0]));
+    const auto &skill = r.skills.at(7);
+    assert(skill.sources.size() == 7 && skill.total == 4 && skill.best == 2 && skill.next_single == 4);
+    assert(r.skills.at(33).total == 5 && r.skills.at(33).best == 1);
+    assert(r.skills.at(8).next == 3 && r.skills.at(8).total == 2);
+    live.blade_status[1111].field_skills[0].level = 2;
+    assert(field::analyze(db, live).passed == 3);
+    live.is_torna = true;
+    assert(field::analyze(db, live).skills.empty());
+}
+
+static void test_party_synergy() {
+    world::Index db;
+    db.weapon_roles[1] = 2;
+    db.hana_roles[10] = 1;
+    db.hana_elements[11] = 6;
+    db.arts_by_weapon[{1,1}] = {1,2,3,4};
+    db.art_details[1].combo_mask = 1;
+    db.art_details[2].combo_mask = 2;
+    db.art_details[3].combo_mask = 0;
+    db.art_details[4].combo_mask = 8;
+    db.blade_routes = {{1,1,7}, {6,6,6}, {2,2,1}, {2,3,1}};
+    xc2::codex::LiveProgressSnapshot live;
+    live.valid = live.in_game = true;
+    live.roster.members = {1,4,0,2};
+    auto &rex = live.driver_status[1];
+    rex.blades[0] = 1001;
+    rex.arts[1] = {1,2,3};
+    rex.art_levels[4] = 1;
+    live.roster.gear[1].blades = {1001,0,0,1002,1003};
+    live.driver_status[4].blades[0] = 1005;
+    live.driver_status[2].blades[0] = 1004;
+    auto add = [&](uint16_t id, uint16_t driver, uint8_t element) {
+        auto &b = live.blade_status[id];
+        b.owner_driver = driver;
+        b.state = 1;
+        b.weapon_type = 1;
+        b.element = element;
+    };
+    add(1001,1,1);
+    add(1002,1,7);
+    add(1003,1,8);
+    add(1004,2,2);
+    add(1005,4,3);
+    live.blade_status[1005].hana_role = 10;
+    live.blade_status[1005].hana_element = 11;
+    add(1197,0,5);
+    live.blade_status[1197].bonded_driver = 1;
+    live.blade_status[1197].weapon_type = 2;
+    db.arts_by_weapon[{1,2}] = {5};
+    db.art_details[5].combo_mask = 4;
+    rex.arts[2] = {5,0,0};
+    const auto r = synergy::analyze(db, live);
+    assert(r.chain_depth == 2 && r.reserves[2].size() == 1 && r.reserves[2][0].blade == 1197);
+    assert(!r.elements[5] && r.equipped[2].empty());
+    assert(!r.incomplete && r.unknown_arts && r.slots.size() == 3);
+    assert(r.roles[1] == 1 && r.roles[2] == 1 && r.elements[6] && r.elements[7]);
+    assert(!r.elements[2] && !r.elements[3] && !r.elements[8]);
+    assert(r.routes.size() == 2 && r.extra_routes[2] == 1 && !r.extra_routes[3]);
+    assert(r.equipped[0].size() == 1 && r.equipped[1].size() == 1);
+    assert(r.equipped[3].empty() && r.alternatives[3].size() == 1);
+    rex.arts[1][0] = 4;
+    live.blade_status[1002].duplicate = true;
+    const auto changed = synergy::analyze(db, live);
+    assert(changed.chain_depth == 0);
+    assert(changed.incomplete && changed.routes.size() == 1 && changed.equipped[0].empty());
+    assert(changed.equipped[3].size() == 1 && changed.alternatives[3].empty());
+    live.is_torna = true;
+    assert(synergy::analyze(db, live).slots.empty());
+}
+
+static void test_blade_roster() {
+    using namespace blades;
+    world::Index idx;
+    idx.weapon_roles[1] = 2;
+    idx.weapon_roles[16] = 3;
+    idx.hana_roles[56031] = 1;
+    idx.hana_elements[57006] = 6;
+    idx.driver_classes[{0,2,3}] = {"", "Hybrid"};
+    LiveProgressSnapshot live;
+    live.valid = true;
+    live.joined_drivers = {1,2,4};
+    live.scenario_flag = 7060;
+    auto &rex = live.driver_status[1];
+    rex.blades = {1001,0,1197};
+    live.driver_status[2] = {};
+    live.driver_status[4].blades = {1005,0,0};
+    auto add = [&](uint16_t id, uint16_t bond, uint16_t owner, uint8_t wt) -> BladeLiveStatus& {
+        auto &b = live.blade_status[id];
+        b.state = 1;
+        b.bonded_driver = bond;
+        b.owner_driver = owner;
+        b.weapon_type = wt;
+        return b;
+    };
+    add(1001,1,1,1);
+    add(1002,1,1,1);
+    add(1197,2,1,16);
+    auto &poppi = add(1005,4,4,4);
+    poppi.hana_role = 56031;
+    poppi.hana_element = 57006;
+    auto &b = add(1198,2,0,16);
+    assert(driver_class(idx,live,rex)->en == "Hybrid");
+    std::swap(rex.blades[0],rex.blades[2]);
+    assert(driver_class(idx,live,rex)->en == "Hybrid");
+    assert(classify(live,1,1198,b) == State::Cross);
+    assert(classify(live,2,1198,b) == State::Candidate);
+    assert(classify(live,4,1198,b) == State::Poppi);
+    assert(classify(live,1,1002,live.blade_status.at(1002)) == State::Linked);
+    assert(classify(live,2,1197,live.blade_status.at(1197)) == State::Busy);
+    live.roster.members = {1,2,4};
+    add(1012,1,0,17);
+    auto rows = collect(idx,live,4);
+    assert(rows.size() == 5);
+    live.driver_status[2].blades[0] = 1012;
+    assert(collect(idx,live,4).size() == 6);
+    assert(rows.front().id == 1005 && rows.front().element == 6 && rows.front().role == 1);
+    Filter filter{2,1,6,4};
+    assert(filter.accepts(rows.front()));
+    filter.scope = 1;
+    assert(!filter.accepts(rows.front()));
+    live.scenario_flag = 7059;
+    assert(classify(live,1,1198,b) == State::RexStory);
+    b.mercenary = true;
+    assert(classify(live,2,1198,b) == State::Merc);
+    b.mercenary = false;
+    b.state = 2;
+    assert(classify(live,2,1198,b) == State::Merc);
+    BladeLiveStatus free{};
+    free.state = 1;
+    for (auto id : {1105,1106,1107,1111}) {
+        assert(classify(live,2,id,free) == State::Candidate);
+        assert(classify(live,4,id,free) == State::Poppi);
+        free.bonded_driver = 1;
+        assert(classify(live,2,id,free) == State::Candidate);
+        free.owner_driver = 1;
+        assert(classify(live,2,id,free) == State::Busy);
+        free.owner_driver = free.bonded_driver = 0;
+    }
+    assert(classify(live,2,1104,free) == State::Unbound);
+    live.blade_status.erase(1197);
+    assert(!driver_class(idx,live,rex));
+    live.is_torna = true;
+    assert(collect(idx,live,1).empty());
+}
+
+static void test_party_forms() {
+    using namespace xc2::formation;
+    Roster r{};
+    r.members = {1,2,3};
+    r.leader_kind = r.secondary_kind = 3;
+    r.leader_id = r.control[0] = 1;
+    r.scenario = 7042;
+    r.unlocked = 3;
+    r.gear[1] = {2,{1039,0,1001,1002,1003},{1,0,1,1,1}};
+    r.gear[2] = {0,{1004,1106},{2,2}};
+    r.gear[3] = {0,{1010},{3}};
+    r.records = {{1001,1,1,1,0},{1002,1,1,1,1},{1003,1,1,1,2},
+                 {1004,1,2,2,3},{1106,1,2,2,112},{1010,1,3,3,9},{1039,1,1,1,45}};
+    r.nia_driver_id = 2;
+    r.nia_driver_state = 1;
+    r.dormant_nia = {1011,0,1,0,10};
+    {
+        auto idle = r;
+        idle.records.push_back({1015,1,2,0,21});
+        idle.overdrives = 2;
+        Plan transfer{1,idle,0,0,Change::Overdrive,3,1015};
+        auto moved = idle;
+        moved.records.back().bond = 3;
+        assert(!transfer.matches(moved));
+        --moved.overdrives;
+        assert(transfer.matches(moved));
+        transfer.driver = 2;
+        assert(!transfer.valid());
+        transfer.driver = 1;
+        transfer.before.scenario = 7060;
+        assert(transfer.check() == Block::MasterDriver);
+        transfer.driver = 3;
+        transfer.before.overdrives = 0;
+        assert(transfer.check() == Block::NoProtocol);
+        transfer.before.records.back().owner = 2;
+        assert(transfer.check() == Block::Equipped);
+        auto linked = idle;
+        linked.linked_form = 0;
+        linked.records.push_back({1113,1,2,0,119});
+        linked.records.push_back({1114,1,2,0,120});
+        Plan dual{1,linked,0,0,Change::Overdrive,3,1113};
+        --linked.overdrives;
+        linked.records.back().bond = 3;
+        assert(!dual.matches(linked));
+        linked.records[linked.records.size()-2].bond = 3;
+        assert(dual.matches(linked));
+        idle.records.push_back({1016,1,3,0,22});
+        idle.teams = {1,2,3};
+        Plan recall{1,idle,0,0,Change::Recall,1,1015};
+        auto &sent = recall.before;
+        sent.missions[1] = 17;
+        sent.mercs[6] = 1016;
+        sent.mercs[11] = 1015;
+        for (auto &e : sent.records) if (sent.dispatched(e.id)) e.state = 2;
+        assert(recall.matches(idle) && !recall.matches(sent));
+        auto partial = idle;
+        partial.records.back().state = 2;
+        assert(!recall.matches(partial));
+        sent.mercs[1] = 1016;
+        assert(!recall.valid());
+        sent.mercs[1] = 0;
+        sent.missions[1] = 0;
+        assert(!recall.valid());
+    }
+    Plan form{1,r,2,2,Change::Aegis,1};
+    auto mythra = r;
+    mythra.aegis_form = 1;
+    mythra.gear[1].slot = 3;
+    assert(form.matches(mythra) && !form.matches(r));
+    form.before.scenario = 5000;
+    assert(form.check() == Block::Story);
+    form.native_relaxed = true;
+    assert(form.valid());
+    form.before = mythra;
+    assert(form.matches(r));
+    form.before.mercs[3] = 1002;
+    assert(!form.valid());
+    Plan lead{1,mythra,2,0,Change::LeadBlade,1};
+    assert(lead.valid() && lead.blade_target().slot == 0);
+    lead.before.gear[1].slot = 0;
+    lead.from = 0;
+    lead.to = 2;
+    assert(lead.matches(mythra));
+    Plan blade{1,r,0,0,Change::NiaBlade,2};
+    assert(blade.valid());
+    auto alt = r;
+    alt.members = {1,3};
+    alt.gear[2] = {};
+    alt.nia_driver_state = 0;
+    alt.dormant_nia = {};
+    alt.records[3].owner = alt.records[4].owner = alt.records[4].bond = 0;
+    alt.records.push_back({1011,1,1,0,10});
+    assert(blade.matches(alt));
+    blade.before.records.push_back(alt.records.back());
+    assert(blade.check() == Block::DualNia);
+    blade.before = r;
+    blade.before.mercs[0] = 1004;
+    assert(!blade.valid());
+    Plan equip{1,alt,3,1,Change::Engage,1,1011};
+    assert(equip.valid());
+    alt.gear[1] = equip.blade_target();
+    alt.records.back().owner = 1;
+    assert(equip.matches(alt));
+    Plan driver{1,alt,1,1,Change::NiaDriver,1};
+    auto restored = r;
+    restored.members = {1,3,2};
+    restored.gear[2] = {0,{1004},{2}};
+    restored.records[4].owner = restored.records[4].bond = 0;
+    assert(driver.matches(restored));
+    restored.records[3].owner = 0;
+    assert(!driver.matches(restored));
+    driver.before.gear[1].slot = 1;
+    assert(!driver.valid());
+    r.linked_form = 0;
+    r.gear[1].blades[1] = 1113;
+    r.gear[1].bonded[1] = 3;
+    r.records.push_back({1113,1,3,1,119,1});
+    r.records.push_back({1114,1,3,0,120});
+    Plan pair{1,r,1,1,Change::Linked,1};
+    auto changed = r;
+    changed.gear[1].blades[1] = 1114;
+    changed.linked_form = 1;
+    changed.records[7].owner = changed.records[7].restore = 0;
+    changed.records[8].owner = changed.records[8].restore = 1;
+    assert(pair.matches(changed));
+    pair.before = changed;
+    assert(pair.matches(r));
+    pair.before.records[7].bond = 2;
+    assert(!pair.valid());
+}
+
+static void test_formation() {
+    using namespace xc2::formation;
+    Roster r{};
+    r.members = {1,2,3,6,4};
+    r.leader_kind = r.secondary_kind = 3;
+    r.leader_id = r.control[0] = 1;
+    r.scenario = 4000;
+    r.gear[1] = {3, {1001,0,1011,1002,1003}};
+    r.gear[2] = {0, {1004}};
+    r.gear[3] = {2, {1105,0,1010}};
+    r.gear[6] = {2, {1014,0,1009}};
+    r.gear[4] = {2, {1006,1005,1007}};
+    assert(r.editable());
+    std::array<uint8_t, 0x240> req{};
+    for (unsigned i = 0; i < 5; ++i) {
+        auto *row = req.data()+20*i;
+        auto id = r.members[i];
+        row[0] = uint8_t(id);
+        row[4] = uint8_t(r.gear[id].slot);
+        std::memcpy(row+8, r.gear[id].blades.data(), 10);
+        row[18] = uint8_t(id);
+    }
+    req[0x134] = 1;
+    for (unsigned i = 0; i < 11; ++i) for (unsigned j = 0; j < 11; ++j) {
+        Plan p{7,r,i,j};
+        const bool swap_eligible = i < 5 && j < 5 && i != j;
+        const bool reserve_drop = i < 3 && j == 5;
+        const bool eligible = swap_eligible || reserve_drop;
+        auto copy = req;
+        assert(p.valid() == eligible && prepare(copy.data(), p) == eligible);
+        if (!eligible) { assert(copy == req); continue; }
+        if (reserve_drop) {
+            auto after = r;
+            after.members = p.target();
+            after.leader_id = after.members[0];
+            assert(p.matches(after) && !p.matches(r));
+            assert(copy[0x108] == after.leader_id && copy[0x134] == 1);
+            continue;
+        }
+        auto after = r;
+        std::swap(after.members[i], after.members[j]);
+        after.leader_id = after.members[0];
+        assert(p.matches(after) && !p.matches(r));
+        assert(copy[0x108] == after.leader_id && copy[0x134] == 1);
+        assert(!std::memcmp(copy.data()+i*20, req.data()+j*20, 20));
+        assert(!std::memcmp(copy.data()+j*20, req.data()+i*20, 20));
+        after.gear[1].bonded[4] = 2;
+        assert(!p.matches(after));
+        after.gear = r.gear;
+        after.gear[1].blades[4] = 0;
+        assert(!p.matches(after));
+    }
+    auto blades = r;
+    blades.unlocked = 3;
+    blades.gear[3].bonded = {1,0,3};
+    Plan swap{7,blades,0,2,Change::SwapBlades,3};
+    auto copy = req;
+    assert(prepare(copy.data(),swap));
+    auto expected = blades;
+    expected.gear[3] = {0,{1010,0,1105},{3,0,3}};
+    assert(swap.matches(expected) && !swap.matches(blades));
+    auto bytes = req;
+    bytes[44] = 0;
+    bytes[58] = 1;
+    std::memcpy(bytes.data()+48,expected.gear[3].blades.data(),6);
+    assert(copy == bytes);
+    expected.gear[3].bonded = {1,0,3};
+    assert(!swap.matches(expected));
+    Plan lead{7,blades,2,0,Change::LeadBlade,4};
+    expected = blades;
+    expected.gear[4].slot = 0;
+    assert(lead.matches(expected));
+    copy = req;
+    assert(prepare(copy.data(),lead));
+    bytes = req;
+    bytes[84] = 0;
+    bytes[98] = 1;
+    assert(copy == bytes);
+    for (unsigned i = 0; i <= 5; ++i) for (unsigned j = 0; j <= 5; ++j) {
+        Plan p{7,blades,i,j,Change::SwapBlades,4};
+        assert(p.valid() == (i < 3 && j < 3 && i != j));
+        if (p.valid()) {
+            auto g = p.blade_target();
+            assert(g.blades[g.slot] == 1007);
+        }
+        p.change = Change::LeadBlade;
+        assert(p.valid() == (i == 2 && j < 2));
+    }
+    for (auto driver : {0u,1u,5u,7u,99u}) {
+        auto bad = swap;
+        bad.driver = driver;
+        assert(!bad.valid());
+    }
+    auto bad = swap;
+    bad.to = 1;
+    assert(!bad.valid());
+    bad = swap;
+    bad.before.unlocked = 2;
+    assert(!bad.valid());
+    bad = swap;
+    bad.before.restricted[3] = true;
+    assert(!bad.valid());
+    bad = swap;
+    bad.before.gear[1].slot = 0;
+    bad.driver = 1;
+    assert(!bad.valid());
+    // A lead change never detaches a free Blade or moves a hidden slot.
+    blades.gear[1] = {0,{1001,1011,1039,1002,1003},{1,1,1,1,1}};
+    blades.records = {{1039,1,1,1,45,1},{1015,1,1,0,21},{1111,1,0,0,117},
+                      {1105,1,1,3,111},{1010,1,3,3,9},{1004,1,2,2,3},{1197,1,2,0,196}};
+    Plan kos{7,blades,0,2,Change::LeadBlade,1};
+    assert(kos.valid() && kos.blade_target().blades == blades.gear[1].blades);
+    kos.before.aegis_form = 1;
+    assert(!kos.valid());
+    Plan red{7,blades,3,2,Change::EngageLead,1,1015};
+    auto target = red.blade_target();
+    copy = req;
+    copy[4] = 0;
+    std::memcpy(copy.data()+8, blades.gear[1].blades.data(), 10);
+    assert(prepare(copy.data(), red) && copy[4] == 2 && copy[18] == 1);
+    assert(!std::memcmp(copy.data()+8, target.blades.data(), 10));
+    assert(!std::memcmp(copy.data()+20, req.data()+20, req.size()-20));
+    assert(target.slot == 2 && target.blades[2] == 1015 && target.blades[3] == 1002 && target.blades[4] == 1003);
+    expected = blades;
+    expected.gear[1] = target;
+    expected.records[0].owner = expected.records[0].restore = 0;
+    expected.records[1].owner = 1;
+    assert(red.matches(expected));
+    expected.records[0].restore = 1;
+    assert(!red.matches(expected));
+    red.change = Change::Engage;
+    assert(red.blade_target().slot == 0);
+    for (auto i : {0,1,3,4}) { red.to = i; assert(!red.valid()); }
+    red.to = 2;
+    red.before.mercs[2] = 1015;
+    assert(!red.valid());
+    red.before.mercs = {};
+    red.before.records[1].index++;
+    assert(!red.valid());
+    Plan fill{7,blades,3,1,Change::Engage,3,1111};
+    assert(fill.valid() && fill.blade_target().slot == 2 && fill.blade_target().bonded[1] == 3);
+    fill.before.records[2].owner = 2;
+    assert(!fill.valid());
+    fill.before = blades;
+    fill.incoming = 1197;
+    assert(fill.check() == Block::Bond);
+    Plan remove{7,blades,2,2,Change::Remove,3};
+    assert(remove.check() == Block::Story);
+    remove.native_relaxed = true;
+    assert(remove.valid() && remove.blade_target().slot == 0);
+    remove.to = 0;
+    expected = blades;
+    expected.gear[3] = remove.blade_target();
+    expected.records[3].owner = expected.records[3].bond = 0;
+    assert(remove.matches(expected));
+    expected.records[3].bond = 1;
+    assert(!remove.matches(expected));
+    Plan last{7,blades,0,0,Change::Remove,2};
+    last.before.gear[2].bonded[0] = 2;
+    last.before.relaxation_flags = 1;
+    assert(last.check() == Block::Last);
+    last.change = Change::Engage;
+    last.incoming = 1197;
+    assert(last.valid() && last.blade_target().slot == 0);
+    last.incoming = 1111;
+    assert(last.valid());
+    last.before.relaxation_flags = 0;
+    assert(last.check() == Block::Story);
+    last.before.unlocked = 1;
+    last.to = 1;
+    assert(last.check() == Block::LockedSlot);
+    // Transfer a free Blade, with both rows validated before changing either.
+    Plan move{7,blades,3,1,Change::Engage,2,1105};
+    assert(move.valid() && move.source() == 3 && move.source_slot() == 0);
+    assert(move.source_target().blades[0] == 0 && move.source_target().slot == 2);
+    assert(move.blade_target().bonded[1] == 2 && !move.borrowing());
+    {
+        xc2::codex::LiveProgressSnapshot live, preview;
+        live.valid = live.in_game = true;
+        live.roster = move.before;
+        for (auto did : live.roster.members) {
+            if (!did) continue;
+            const auto &gear = live.roster.gear[did];
+            auto &ds = live.driver_status[did];
+            std::copy_n(gear.blades.begin(), 3, ds.blades.begin());
+            ds.lead_blade = gear.blades[gear.slot];
+            live.joined_drivers.insert(did);
+            for (auto id : gear.blades) if (id) {
+                auto &b = live.blade_status[id];
+                b.state = 1;
+                b.owner_driver = b.bonded_driver = did;
+                b.element = uint8_t(did);
+            }
+        }
+        live.blade_status[1105].field_skills[0] = {7,3};
+        const auto untouched = live;
+        assert(comparison::project(live, move, preview) && untouched == live);
+        assert(preview.driver_status.at(2).blades[1] == 1105 && !preview.driver_status.at(3).blades[0]);
+        assert(preview.blade_status.at(1105).owner_driver == 2 && preview.blade_status.at(1105).bonded_driver == 2);
+        world::Index db;
+        assert(field::analyze(db, preview).skills.at(7).total == 3);
+        Plan swap_driver{7,live.roster,2,3};
+        assert(comparison::project(live,swap_driver,preview) && preview.roster.members[2] == 6);
+        assert(!synergy::analyze(db,preview).elements[3] && synergy::analyze(db,preview).elements[6]);
+        assert(field::analyze(db,preview).skills.at(7).sources.front().origin == field::Origin::Reserve);
+        assert(!comparison::project(live,move,live));
+        for (auto kind : {Change::NiaBlade,Change::NiaDriver,Change::Overdrive,Change::Recall}) {
+            auto unsupported = move;
+            unsupported.change = kind;
+            assert(!comparison::supported(unsupported));
+        }
+        ++live.roster.scenario;
+        assert(!comparison::project(live,move,preview));
+    }
+    copy = req;
+    copy[4] = 0;
+    std::memcpy(copy.data()+8, blades.gear[1].blades.data(), 10);
+    bytes = copy;
+    copy[44] = 1;
+    const auto stale = copy;
+    assert(!prepare(copy.data(),move) && copy == stale);
+    copy = bytes;
+    assert(prepare(copy.data(),move));
+    assert(copy[38] == 1 && copy[58] == 1 && copy[44] == 2);
+    assert(!std::memcmp(copy.data()+28,move.blade_target().blades.data(),6));
+    assert(!std::memcmp(copy.data()+48,move.source_target().blades.data(),6));
+    expected = blades;
+    expected.gear[2] = move.blade_target();
+    expected.gear[3] = move.source_target();
+    expected.records[3].bond = expected.records[3].owner = 2;
+    assert(move.matches(expected));
+    expected.gear[3] = blades.gear[3];
+    assert(!move.matches(expected));
+    move.before.gear[3].slot = 0;
+    assert(move.check() == Block::SourceLead);
+    move.before.gear[3].blades[2] = 0;
+    assert(move.check() == Block::SourceLast);
+    move.before = blades;
+    move.before.restricted[3] = true;
+    assert(!move.valid());
+
+    // Borrow from a reserve Driver, preserve the bond, then reclaim into the vacant slot.
+    blades.gear[6].bonded = {6,0,6};
+    blades.records.push_back({1014,1,6,6,20});
+    Plan loan{7,blades,3,2,Change::Engage,1,1014};
+    loan.before.scenario = 7059;
+    assert(loan.check() == Block::Awakening);
+    loan.before.scenario = 7060;
+    assert(loan.valid() && loan.borrowing() && loan.blade_target().bonded[2] == 6);
+    expected = loan.before;
+    expected.gear[1] = loan.blade_target();
+    expected.gear[6] = loan.source_target();
+    expected.records[0].owner = expected.records[0].restore = 0;
+    expected.records.back().owner = 1;
+    assert(!loan.matches(expected) && loan.matches(expected,true));
+    expected.records.back().restore = 1;
+    assert(loan.matches(expected));
+    Plan reclaim{7,expected,3,0,Change::Engage,6,1014};
+    assert(reclaim.valid() && reclaim.source() == 1);
+    auto returned = expected;
+    returned.gear[6] = reclaim.blade_target();
+    returned.gear[1] = reclaim.source_target();
+    returned.records.back().owner = 6;
+    returned.records.back().restore = 0;
+    assert(reclaim.matches(returned));
+    reclaim.before.gear[1].slot = 2;
+    assert(reclaim.check() == Block::SourceLead);
+    Plan release{7,expected,2,2,Change::Remove,1};
+    assert(release.valid() && release.returning(2));
+    returned.gear[6] = expected.gear[6];
+    returned.records.back().owner = 0;
+    assert(release.matches(returned));
+    loan.before = returned;
+    assert(loan.valid() && !loan.source() && loan.borrowing());
+    loan.before.scenario = 10049;
+    assert(!loan.valid());
+    Plan p{7,r,0,2};
+    req[16] ^= 1;
+    assert(!prepare(req.data(), p));
+    for (auto scenario : {1000,1001,1031,1032}) {
+        p.before.scenario = uint16_t(scenario);
+        assert(p.valid() == (scenario == 1000 || scenario == 1032));
+    }
+    p.before.members[3] = 1;
+    assert(!p.valid());
+    p.before = r;
+    p.before.leader_kind = 4;
+    assert(!p.valid());
+    p.before = r;
+    p.before.members[1] = 0;
+    assert(!p.valid());
+    p.before = r;
+    p.before.control[0] = 3;
+    assert(!p.valid());
+}
+
+static void test_party_roster() {
+    using namespace xc2::codex;
+    Bytes base(kBaseOffNgPlus + 64, 0);
+    auto put = [&](size_t off, uint16_t v) { std::memcpy(base.data() + off, &v, 2); };
+    const auto p = kBaseOffPartyVanguard;
+    put(p, 1);
+    put(p + 2*kPartySlotStride, 2);
+    put(p + 9*kPartySlotStride, 6);
+    put(p + 0x3c, 4);
+    put(p + 0x40, 1002);
+    put(p + 0x44, 3);
+    put(p + 0x48, 2);
+    const auto d = kBaseOffDrivers;
+    put(d + 12, 1);
+    put(d + 14, 1);
+    put(d + 16, 3);
+    put(d + 18, 1001);
+    put(d + 22, 1004);
+    put(d + 24, 1002);
+    put(d + 0x80, 42);
+    for (int i = 0; i < 6; ++i) put(d + 0x82 + 2*i, 200+i);
+    LiveProgressSnapshot live;
+    assert(parse_base_progress(base.data(), base.size(), live, ProgressSource::Live));
+    assert(live.roster.members[1] == 0 && live.roster.members[2] == 2 && live.roster.members[9] == 6);
+    assert(live.active_party_drivers == std::vector<uint16_t>({1, 2}));
+    assert(live.roster.leader_kind == 4 && live.roster.leader_id == 1002);
+    const auto &ds = live.driver_status.at(1);
+    assert(ds.level == 42 && ds.lead_blade == 1002 && ds.blades[1] == 0 && ds.blades[2] == 1004);
+    for (int i = 0; i < 6; ++i) assert(ds.base_stats[i] == 200+i);
+    auto other = live;
+    other.roster.members[9] = 4;
+    assert(other != live);
+    other = live;
+    other.roster.leader_id = 1001;
+    assert(other != live);
+    put(p + 0x3c, 3);
+    put(p + 0x40, 2);
+    put(p + 9*kPartySlotStride, 17);
+    put(d + 16, 0xffff);
+    put(d + 0x80, 100);
+    assert(parse_base_progress(base.data(), base.size(), other, ProgressSource::TitleSave));
+    assert(other.roster.leader_id == 2 && other.roster.members[9] == 0);
+    assert(!other.driver_status.at(1).level && !other.driver_status.at(1).lead_blade);
+    assert(parse_base_progress(base.data(), base.size(), other, ProgressSource::Live, true));
+    assert(other.roster == PartyRoster{} && other.driver_status.empty());
+}
+
 static void test_codex_progress() {
     using namespace xc2::codex;
     using BG = xc2::guide::world::BladeGroup;
@@ -952,6 +1608,11 @@ static void test_p3_team_draft_and_active_party() {
         std::memcpy(cb + 6u, &bid, 2);
         cb[0x821u] = 16u;  // Knuckle Claws
         cb[0x822u] = 3u;
+        cb[0x823u] = 7u;
+        cb[2] = 1;
+        base[0x109940] = 1;
+        std::memcpy(base+0x1098c8, &bid, 2);
+        base[kBaseOffBookSeenBits+0x89ff/8] |= 0x80;
         std::memcpy(cb + 0x70cu, "bl/bl200101", 12);
         std::memcpy(cb + 0x734u, "bl/bl200101", 12);
         std::memcpy(cb + 0x858u, "TestCommon", 11);
@@ -961,6 +1622,9 @@ static void test_p3_team_draft_and_active_party() {
     assert(parse_bf2_save_codex_progress(sav.data(), sav.size(), snap));
     assert(snap.in_active_party_blade(1206u));
     assert(snap.live_common_blades.size() == 1u);
+    assert(snap.live_common_blades[0].element == 7 && snap.unlocked_slots == 2);
+    const auto &common = snap.blade_status.at(1206);
+    assert(common.element == 7 && common.owner_driver == 6 && common.bonded_driver == 1 && common.mercenary);
     assert(snap.live_common_blades[0].id == 1206u && snap.live_common_blades[0].wpn_type == 16u &&
            snap.live_common_blades[0].model == "bl/bl200101" && snap.live_common_blades[0].name == "TestCommon");
     static_assert(1206u - xc2::weapon_transmog::kBladeIdMin < xc2::weapon_transmog::kBladeSlotCount);
@@ -1298,7 +1962,425 @@ static void test_quests_and_community_progress() {
     assert(world::quest_uid(2001u, false) != world::quest_uid(2001u, true));
 }
 
+static void test_fitting_status() {
+    using namespace world;
+    PouchPreferences pref{{40010, 40020}, {12, 23}};
+    PouchItemEntry p{};
+    using Match = PouchPreferences::Match;
+    assert(pref.match(p) == Match::None);
+    p.cat_idx = 1;
+    assert(pref.match(p) == Match::Category);
+    p.cat_idx = 12;
+    assert(pref.match(p) == Match::Category);
+    p.id = 40020;
+    assert(pref.match(p) == Match::Item);
+    p.cat_idx = 0;
+    p.id = 40010;
+    assert(pref.match(p) == Match::Item);
+    p.id = 40030;
+    assert(pref.match(p) == Match::None);
+    assert(enhance_text("Plus [ML:Enhance kind=Param1 ]%\nfor [ML:Enhance kind=Param2 ]s", 12.5f, 3.f)
+           == "Plus 12.5% for 3s");
+    ShowcaseIndex sc;
+    WeaponStatInfo w{};
+    assert(!w.preview(sc));
+    w.rsc_r = 1;
+    w.rsc_l = 2;
+    w.wpn_type = 7;
+    WeaponEntry we{};
+    we.rsc_r = 1;
+    we.rsc_l = 2;
+    we.model_r = "right";
+    we.model_l = "left";
+    sc.weapons.push_back(we);
+    assert(!w.preview(sc)); // different type
+    sc.weapons[0].wpn_type = 7;
+    assert(w.preview(sc) == &sc.weapons[0]);
+    sc.weapons[0].model_l.clear();
+    assert(!w.preview(sc)); // no partial dual-wield preview
+    w.rsc_l = 0;
+    assert(!w.preview(sc));
+    sc.weapons[0].rsc_l = 0;
+    assert(w.preview(sc) == &sc.weapons[0]);
+}
+
+static void test_party_restore() {
+    using namespace xc2::party_presets;
+    using namespace xc2::formation;
+    xc2::codex::LiveProgressSnapshot live;
+    live.valid=live.in_game=true;
+    auto &r=live.roster;
+    r.members={1,2,3,4,6};
+    r.leader_kind=3;
+    r.leader_id=r.control[0]=1;
+    r.scenario=8000;
+    r.unlocked=3;
+    r.gear[1]={0,{1001,0,0,1002,1003},{1,0,0,1,1}};
+    r.gear[2]={0,{1004,1015},{2,2}};
+    r.gear[3]={0,{1010},{3}};
+    r.gear[4]={0,{1005,1006,1007},{4,4,4}};
+    r.gear[6]={0,{1009},{6}};
+    for (auto id:r.members) if (id) {
+        live.driver_status[id]={};
+        for (auto b:r.gear[id].blades) if (b) {
+            live.blade_status[b].bonded_driver=id;
+            r.records.push_back({b,1,id,id,uint16_t(b-(b>=1014 ? 994 : 1001))});
+        }
+    }
+    const auto original=capture(live,{},"fixture").value();
+    world::Index db;
+    auto plan=[&](const Preset &p){ return plan_restore(p,live,db,7,true); };
+    assert(!plan(original).ready() && plan(original).issue==Issue::None);
+    auto p=original;
+    {
+        using K=alvis::loadout::SlotKind;
+        auto snapshot=live;
+        snapshot.equipment={{1,K::Accessory,0,31,1},{2,K::Accessory,0,32,2},
+                            {3,K::Accessory,0,33,3},{1001,K::AuxCore,0,17001,4}};
+        auto preset=original;
+        preset.equipment={{1,K::Accessory,0,32,2},{2,K::Accessory,0,31,1},
+                          {1001,K::AuxCore,0,17002,7}};
+        auto run=[&] { return scoped_restore(preset,snapshot,db,7,true,{}); };
+        const auto owner=preset.drivers.front().id;
+        preset.drivers.front().id=1001;
+        assert(run().issue==Issue::Data && consumables(preset,snapshot,db,7,true,false).issue==Issue::Data);
+        preset.drivers.front().id=owner;
+        auto gear=run();
+        assert(gear.gear.size()==2 && gear.skipped.size()==1 && gear.matches(snapshot,0));
+        assert(gear.loadout().unequip_steps.size()==2 && gear.loadout().equip_steps.size()==2);
+        snapshot.spare_gear[17002]=1;
+        gear=run();
+        assert(gear.gear.size()==3 && gear.skipped.empty());
+        snapshot.spare_gear.clear();
+        assert(!gear.matches(snapshot,0));
+        // A missing replacement keeps its existing copy, which also blocks the dependent slot.
+        preset.equipment[1].item_id=33;
+        gear=run();
+        assert(gear.gear.empty() && gear.skipped.size()==3);
+        snapshot.spare_gear[33]=1;
+        gear=run();
+        assert(gear.gear.size()==2 && gear.matches(snapshot,0));
+        snapshot.equipment[1].serial++;
+        assert(!gear.matches(snapshot,0));
+        preset.equipment.push_back(preset.equipment.front());
+        assert(run().gear.size()==1);
+        preset=original;
+        preset.aegis=1;
+        preset.drivers[0].lead=3;
+        auto forms=scoped_restore(preset,snapshot,db,7,true,{true,false,false,true});
+        assert(forms.ready() && forms.edits.front().change==Change::Aegis && forms.target.gear[1].slot==3);
+        assert(!run().skipped.empty());
+        preset=original;
+        preset.drivers[0].sets={{1,{4,2,3}}};
+        preset.drivers[1].blades[1]=1201;
+        preset.drivers[3].lead=2;
+        std::swap(preset.members[1],preset.members[2]);
+        auto partial=run();
+        assert(partial.ready() && partial.skipped.size()>=2 && partial.target.members==preset.members);
+        assert(partial.target.gear[4].slot==2 && partial.target.gear[2]==snapshot.roster.gear[2]);
+        preset=original;
+        snapshot.driver_status[1].pouch[0].unlocked=true;
+        snapshot.driver_status[2].pouch[0].unlocked=true;
+        snapshot.owned_pouch[40001]=1;
+        preset.drivers[0].pouch[0]=preset.drivers[1].pouch[0]=40001;
+        db.shops.pouch_items[40001]={};
+        auto food=consumables(preset,snapshot,db,7,true,false);
+        assert(food.uses.size()==1 && food.skipped.size()==1 && food.matches(snapshot,0));
+        snapshot.owned_pouch[40001]=2;
+        assert(!food.matches(snapshot,0));
+        food=consumables(preset,snapshot,db,7,true,false);
+        assert(food.uses.size()==2 && food.uses[1].count==1);
+        snapshot.driver_status[1].pouch[0].item_id=40001;
+        snapshot.owned_pouch[40001]=1;
+        assert(food.matches(snapshot,1));
+        snapshot.blade_status[1001].wpn_id=41;
+        snapshot.blade_status[1001].weapon_type=1;
+        preset.blades[0].weapon=42;
+        db.weapon_stats[41]={}; db.weapon_stats[42]={};
+        db.chip_weapons[10001][0]=42;
+        db.shops.chips[10001]={};
+        snapshot.owned_chips[10001]=1;
+        auto chip=consumables(preset,snapshot,db,7,false,true);
+        assert(chip.uses.size()==1 && chip.uses.front().item==10001 && chip.matches(snapshot,0));
+        snapshot.owned_chips[10002]=1;
+        db.chip_weapons[10002][0]=42;
+        db.shops.chips[10002]={};
+        assert(!consumables(preset,snapshot,db,7,false,true).ready());
+    }
+    unsigned permutations=0;
+    do {
+        p.leader_id=p.members[0];
+        auto check=plan(p);
+        assert(check.issue==Issue::None && check.target.members==p.members);
+        auto projected=r;
+        for (auto &step:check.edits) {
+            assert(step.before==projected && step.valid() && step.change==Change::Members);
+            projected=step.projected();
+            assert(step.matches(projected));
+        }
+        ++permutations;
+    } while (std::next_permutation(p.members.begin(),p.members.begin()+5));
+    assert(permutations==120);
+    p=original;
+    auto &tora=p.drivers[3];
+    do {
+        for (uint16_t i=0;i<3;++i) {
+            tora.lead=i;
+            auto check=plan(p);
+            assert(check.issue==Issue::None && check.target.gear[4].slot==i &&
+                   check.target.gear[4].blades==tora.blades);
+        }
+    } while (std::next_permutation(tora.blades.begin(),tora.blades.begin()+3));
+    p=original;
+    p.drivers[0].blades[1]=1015;
+    p.drivers[0].lead=1;
+    p.drivers[1].blades[1]=0;
+    auto loan=plan(p);
+    assert(loan.ready() && loan.edits.size()==1 && loan.edits[0].borrowing());
+    assert(loan.target.record(1015)->restore && loan.target.gear[1].slot==1);
+    auto before=r;
+    r=loan.target;
+    auto back=plan(original);
+    assert(back.ready() && back.target==before);
+    r=before;
+    r.mercs[0]=1015;
+    assert(plan(p).issue==Issue::Blade && !plan(p).size());
+    r=before;
+    p=original;
+    p.drivers[1].blades[2]=1015;
+    assert(plan(p).issue==Issue::Blade);
+    p.drivers[1].blades[1]=0;
+    auto move=plan(p);
+    assert(move.ready() && move.edits.size()==2 && move.target.gear[2].blades[2]==1015);
+    p=original;
+    p.nia_state=1;
+    assert(plan(p).issue==Issue::Identity);
+    p=original;
+    p.aegis=1;
+    assert(plan(p).issue==Issue::Form);
+    p=original;
+    p.members[3]=1;
+    assert(plan(p).issue==Issue::Members);
+    p=original;
+    p.drivers[0].id=65535;
+    assert(plan(p).issue==Issue::Members);
+    p=original;
+    p.drivers[0].lead=65535;
+    assert(plan(p).issue==Issue::Form);
+    p=original;
+    auto &ds=live.driver_status[1];
+    ds.arts[1]={1,2,3};
+    ds.wp[1]=100;
+    db.arts_by_weapon[{1,1}]={1,2,3,4};
+    p.drivers[0].sets={{1,{4,2,3}}};
+    assert(plan(p).issue==Issue::Arts);
+    ds.art_levels.fill(1);
+    auto a=plan(p);
+    assert(a.assignments.size()==1 && !a.assignments.front().upgrade() && !a.assignments.front().cost);
+    assert(a.matches(live,0));
+    ds.wp[1]++;
+    assert(!a.matches(live,0));
+    ds.wp[1]--;
+    ds.art_levels[4]=2;
+    assert(!a.matches(live,0));
+    ds.art_levels[4]=1;
+    ds.arts[1]={3,2,1};
+    assert(!a.matches(live,0));
+    p.drivers[0].sets={{1,{4,4,3}}};
+    assert(plan(p).issue==Issue::Arts);
+    p.drivers[0].sets={{1,{5,2,3}}};
+    assert(plan(p).issue==Issue::Arts);
+}
+
+static void test_party_presets() {
+    using namespace xc2::party_presets;
+    namespace fs = std::filesystem;
+    xc2::codex::LiveProgressSnapshot live;
+    live.valid = true;
+    live.roster.members = {1,0,0,2};
+    live.roster.gear[1].blades = {1200,0,0,1002};
+    live.roster.gear[1].slot = 3;
+    live.roster.aegis_form = 1;
+    live.driver_status[1].arts[3] = {7,9,8};
+    live.driver_status[2].pouch[0] = {40001,true,60};
+    live.blade_status[1200].wpn_id = 501;
+    live.live_common_blades.push_back({1200,3,4,1,"model","motion","common"});
+    using K = alvis::loadout::SlotKind;
+    live.equipment = {{1,K::Accessory,0,123,4},{1200,K::AuxCore,1,234,5},{3,K::Accessory,0,456,6}};
+    assert(!capture(live, {}, "disk"));
+    live.in_game = true;
+    const auto p = capture(live, {{"name","old"},{"outfit","a\"b\\c"}}, "test");
+    assert(p && p->equipment.size()==2 && p->look.size()==1 && p->drivers[1].pouch[0]==40001);
+    assert(p->drivers[0].lead==3 && p->drivers[0].sets[0].slots[1]==9 && p->blades[0].weapon==501);
+    assert(identifiable(live,p->blades[0]) && !identifiable(live,p->blades[1]));
+    live.live_common_blades[0].model = "other";
+    assert(!identifiable(live,p->blades[0]));
+    live.driver_status[1].level = 98;
+    live.driver_status[1].wp[3] = 999;
+    live.live_common_blades[0].model = "model";
+    assert(capture(live,p->look,p->name)==p);
+    live.is_torna = true;
+    assert(!capture(live,{},"torna"));
+    auto root = fs::temp_directory_path() / ("xc2-party-" +
+        std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+    auto file = xc2::codex::codex_root_for(root) / "alvis_party_presets.json";
+    Library a, b;
+    a.open(file);
+    assert(a.ready && a.book.empty() && a.save(xc2::party_presets::Book(12,*p)));
+    b.open(file);
+    assert(b.ready && b.book == a.book && b.book.size()==12);
+    auto next = a.book;
+    next.erase(next.begin());
+    next.front().name = "renamed";
+    assert(a.save(next) && !b.save({}));
+    b.open(file);
+    assert(b.book == next && !decode(b.original+"?",next));
+    assert(!decode(b.original.substr(0,b.original.size()/2),next));
+    assert(xc2::codex::write_json_atomic(file,R"({"xc2Party":2,"presets":[]})"));
+    a.open(file);
+    assert(!a.ready && !a.save({}));
+    a.open(xc2::codex::codex_root_for(root.string()+"-other") / file.filename());
+    assert(a.ready && a.book.empty());
+    assert(fs::remove(file));
+    assert(fs::remove(file.parent_path()));
+}
+
+static void test_torna_alvis_pipeline() {
+    using namespace xc2::codex;
+    using namespace xc2::party_presets;
+    using K = alvis::loadout::SlotKind;
+
+    // Build synthetic base_sd + ira_sd matching retail 3.0.1 Torna offsets.
+    std::vector<uint8_t> base(0x10b000u, 0);
+    std::vector<uint8_t> ira(kIraSaveExtent, 0);
+    auto put16 = [](std::vector<uint8_t>& buf, size_t off, uint16_t v) { std::memcpy(buf.data() + off, &v, 2); };
+    auto put32 = [](std::vector<uint8_t>& buf, size_t off, uint32_t v) { std::memcpy(buf.data() + off, &v, 4); };
+
+    // Scenario 11114, NG+ = 1
+    put16(base, kBaseOffScenarioFlag, 11114u);
+    base[kBaseOffNgPlus] = 1u;
+
+    // Squads: [Addam(18), Mythra(22), Minoth(23)], [Lora(17), Jin(20), Haze(21)], [Hugo(19), Brighid(24), Aegaeon(25)]
+    const uint16_t vangs[3] = {18, 17, 19};
+    const uint16_t r1s[3]   = {22, 20, 24};
+    const uint16_t r2s[3]   = {23, 21, 25};
+    const uint16_t ctrls[3] = {1, 3, 5};
+    for (size_t s = 0; s < 3; ++s) {
+        put16(base, kBaseOffPartyVanguard + s * kPartySlotStride, vangs[s]);
+        put16(base, kBaseOffPartyVanguard + s * kPartySlotStride + 2u, ctrls[s]);
+        put16(ira, kIraOffPartyRear1 + s * kPartySlotStride, r1s[s]);
+        put16(ira, kIraOffPartyRear2 + s * kPartySlotStride, r2s[s]);
+    }
+    put32(base, kBaseOffPartyVanguard + 0x3cu, 3u);  // leader_kind
+    put32(base, kBaseOffPartyVanguard + 0x40u, 18u); // leader_id
+    put32(base, kBaseOffPartyVanguard + 0x44u, 3u);  // secondary_kind
+    put32(base, kBaseOffPartyVanguard + 0x48u, 0u);  // secondary_id
+
+    // 9 Ira characters in ira_sd (stride 0x0dac)
+    for (size_t ch = 0; ch < 9; ++ch) {
+        const size_t o = ch * kIraDriverStride;
+        const uint16_t did = static_cast<uint16_t>(17 + ch);
+        put16(ira, o + 0x20u, 1u);
+        put16(ira, o + 0x22u, did);
+        put16(ira, o + 0x94u, 99u);
+        put16(ira, o + 0x96u, 7000u);
+        if (ch < 3) {
+            ira[o + 0x573u] = 1u; // 2 acc slots unlocked
+            put32(ira, o + 0x574u, (10u << 6) | 2u);
+            put16(ira, o + 0x578u, 524u);
+            put32(ira, o + 0x5a0u, (20u << 6) | 2u);
+            put16(ira, o + 0x5a4u, static_cast<uint16_t>(605u + ch * 21u));
+            ira[o + 0x584u + 6u] = 1u; // pouch 0 unlocked
+        }
+    }
+    // Lora (17) wt=28 arts (587, 585, 586), level 5, WP 500
+    const size_t lora_arts = xc2::arts::ira_table(17, 28);
+    put32(ira, lora_arts + 0, 587u);
+    put32(ira, lora_arts + 4, 585u);
+    put32(ira, lora_arts + 8, 586u);
+    put32(ira, lora_arts + 12, 500u);
+    for (uint32_t aid : {585u, 586u, 587u, 588u}) ira[xc2::arts::ira_level(17, aid)] = 5u;
+
+    // 6 Torna Blades (1127..1132) in base GfDataBlade table
+    const uint8_t elems[6] = {6, 3, 7, 8, 1, 2};
+    const uint8_t wtypes[6] = {18, 31, 1, 32, 7, 14};
+    for (size_t i = 0; i < 6; ++i) {
+        const size_t o = kBaseOffBladeTable + (133u + i) * kBladeSlotStride;
+        put16(base, o + 0u, 1u);
+        put16(base, o + 2u, static_cast<uint16_t>(20 + i));
+        put16(base, o + 6u, static_cast<uint16_t>(1127 + i));
+        base[o + 0x821u] = wtypes[i];
+        base[o + 0x822u] = 2u;
+        base[o + 0x823u] = elems[i];
+        put16(base, o + 0x82cu, static_cast<uint16_t>(5060 + i));
+        put16(base, o + 0xaeu, static_cast<uint16_t>(67 + i));
+        base[o + 0xaeu + 3u] = 3u;
+        put16(base, o + 0x678u, 17351u);
+        put32(base, o + 0x680u, (30u << 6) | 3u);
+    }
+
+    // ItemBox: 2x acc 524, 1x acc 551, 2x charm 605, 1x charm 604, 2x aux 17351, 1x pouch 40330
+    auto put_item = [&](size_t idx, uint32_t cat, uint32_t lid, uint32_t cnt, uint32_t serial) {
+        const size_t o = kBaseOffItemBox + idx * kItemSlotStride;
+        put32(base, o, (lid & 0x1FFFu) | ((cat & 0x3Fu) << 13u) | ((cnt & 0x3FFu) << 19u));
+        put32(base, o + 4u, 100u + static_cast<uint32_t>(idx));
+        put32(base, o + 8u, serial);
+    };
+    put_item(0, 2, 524, 1, 10);
+    put_item(1, 2, 524, 1, 11);
+    put_item(2, 2, 551, 1, 12);
+    put_item(3, 2, 605, 1, 20);
+    put_item(4, 2, 604, 1, 21);
+    put_item(5, 3, 17351 - 17000, 1, 30);
+    put_item(6, 10, 40330 - 40000, 5, 40);
+
+    LiveProgressSnapshot snap{};
+    assert(parse_base_progress(base.data(), base.size(), snap, ProgressSource::Live, true));
+    parse_ira_progress(base.data(), base.size(), ira.data(), ira.size(), snap);
+    assert(snap.valid && snap.in_game && snap.is_torna);
+    assert(snap.active_party_drivers == std::vector<uint16_t>({18, 17, 19}));
+    assert(snap.roster.members[0] == 18 && snap.roster.members[1] == 17 && snap.roster.members[2] == 19);
+    assert(snap.driver_status.at(17).level == 99 && snap.driver_status.at(17).acc_unlocked == 2);
+    assert((snap.driver_status.at(17).blades == std::array<uint16_t, 3>{1127, 1128, 0}));
+    assert((snap.driver_status.at(18).blades == std::array<uint16_t, 3>{1129, 1130, 0}));
+    assert(snap.driver_status.at(17).arts.at(28) == xc2::arts::Slots({587, 585, 586}));
+    assert(snap.blade_status.at(1129).element == 7 && snap.blade_status.at(1129).owner_driver == 18);
+    assert(snap.pouch_owned_count(40330) == 5);
+
+    // Torna field skills & blade roster & synergy
+    xc2::guide::world::Index db{};
+    db.weapon_roles[1] = 1; db.weapon_roles[7] = 2; db.weapon_roles[14] = 2;
+    db.weapon_roles[18] = 1; db.weapon_roles[31] = 3; db.weapon_roles[32] = 1;
+    db.arts_by_weapon[{17, 28}] = {585, 586, 587, 588};
+    db.art_details[587].combo_mask = 1u; // Break
+    const auto f_rep = xc2::guide::field::analyze(db, snap);
+    assert(f_rep.skills.at(67).total == 3 && f_rep.blades[0] == 6);
+    const auto b_rows = xc2::guide::blades::collect(db, snap, 18);
+    assert(b_rows.size() == 6);
+    const auto s_rep = xc2::guide::synergy::analyze(db, snap);
+    assert(s_rep.chain_depth == 1 && s_rep.elements[7] && s_rep.elements[8] && s_rep.slots.size() == 6);
+
+    // Torna presets capture, JSON round-trip (with SlotKind::Charm = 4), and scoped restore
+    const auto cap = capture(snap, {}, "torna-ng+");
+    assert(cap.has_value());
+    assert(cap->drivers.size() == 3 && cap->blades.size() == 6);
+    bool has_charm = false;
+    for (const auto& eq : cap->equipment) if (eq.kind == K::Charm && eq.owner_id == 17 && eq.item_id == 605) has_charm = true;
+    assert(has_charm);
+    auto target_p = *cap;
+    for (auto& eq : target_p.equipment) {
+        if (eq.kind == K::Accessory && eq.owner_id == 17 && eq.slot_index == 0) { eq.item_id = 551; eq.serial = 0; }
+        if (eq.kind == K::Charm && eq.owner_id == 17) { eq.item_id = 604; eq.serial = 0; }
+    }
+    const auto plan = scoped_restore(target_p, snap, db, 1, false, Scope{true, true, false, false});
+    assert(plan.issue == Issue::None && plan.is_torna && plan.gear.size() == 2 && plan.matches(snap, 0));
+}
+
 int main() {
+    test_torna_alvis_pipeline();
+    test_party_restore();
+    test_party_presets();
+    test_fitting_status();
     test_gathering_rank();
     test_shop_economy_progress();
     test_quests_and_community_progress();
@@ -1310,6 +2392,12 @@ int main() {
     test_spawn_conditions();
     test_travel_evidence();
     test_world();
+    test_field_skills();
+    test_party_synergy();
+    test_blade_roster();
+    test_formation();
+    test_party_forms();
+    test_party_roster();
     test_codex_progress();
     test_voice_curation();
     test_p3_team_draft_and_active_party();

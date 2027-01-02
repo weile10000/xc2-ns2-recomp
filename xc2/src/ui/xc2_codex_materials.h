@@ -115,6 +115,7 @@ inline void load_materials(Index &index, const Bytes &common, const Bytes &gmk, 
             const auto fs = table.number(row, "FSID");
             if (fs >= skill.first && fs - skill.first < skill.count) {
                 const auto msg = skill.number(fs - skill.first, "Name");
+                site.skill_id = fs;
                 site.skill = {label(skills_cn, msg), label(skills_en, msg)};
             }
             if (category)

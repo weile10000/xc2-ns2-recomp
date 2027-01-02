@@ -11,6 +11,7 @@
 
 #include <atomic>
 #include <chrono>
+#include <cmath>
 #include <cstring>
 
 #include "nxrt/config.h"
@@ -588,14 +589,8 @@ int init_party_change_request(::Ctx* c, uint64_t req) {
     return active;
 }
 
-// Captures the live field positions of the party into req+288..567 (the 9 PartyChangeRequest position slots) and
-// overrides slot 0 (req+288, rot@304, valid@308) with the currently controlled actor's exact position. Without this,
-// switching back to Nia after dismounting Dromarch (or from a Blade leader whose Driver actor is absent) can leave
-// f_710031c420's slot 0 invalid so f_710063e2c0 falls back to f_71006452c0 (last quick-travel landmark, issue #271).
-bool capture_spawn_positions(::Ctx* c, uint64_t req, uint64_t scratch_handle) {
-    c->x[0] = req + 288ull;
-    nxrt::dispatch_call(c, g_main_base + 0x31c420ull);  // saveCurrentPartyPositions(req + 288)
-
+// Capture the exact position of the controlled actor, including after a party callback.
+bool capture_control_position(::Ctx* c, uint64_t req, uint64_t scratch_handle) {
     nxrt::dispatch_call(c, g_main_base + 0x305d30ull);  // getControlActor()
     const uint64_t ctrl_h = c->x[0];
     if (ctrl_h == ~0ull) return false;
@@ -611,6 +606,13 @@ bool capture_spawn_positions(::Ctx* c, uint64_t req, uint64_t scratch_handle) {
 
     write_guest(req + 308ull, uint8_t{1});
     return true;
+}
+
+// Save the party, then override slot 0 to avoid fallback to the last landmark (#271).
+bool capture_spawn_positions(::Ctx* c, uint64_t req, uint64_t scratch_handle) {
+    c->x[0] = req + 288ull;
+    nxrt::dispatch_call(c, g_main_base + 0x31c420ull);
+    return capture_control_position(c, req, scratch_handle);
 }
 
 uint32_t enqueue_party_change_leader(::Ctx* c, uint64_t req, uint32_t leader_type, uint32_t leader_id) {
@@ -1124,6 +1126,235 @@ void register_hook(uint64_t rva, nxrt::GuestFn wrapper, nxrt::GuestFn& orig_out,
 }
 
 }  // namespace
+
+// Task 53 has a 64-bit outer ticket. It discards the inner party serial.
+bool identity_pending(::Ctx *ctx, uint64_t mb, uint64_t ticket) {
+    uint64_t singleton{}, manager{};
+    if (!ctx || mb != g_main_base || !read_guest(mb+0xe693e0, singleton) || !singleton ||
+        !read_guest(singleton, manager) || !manager) return true;
+    auto copy = *ctx;
+    copy.x[0] = manager;
+    copy.x[1] = ticket;
+    nxrt::dispatch_call(&copy, mb+0x659ca0);
+    if (copy.x[0] & 1) return true;
+    copy.x[0] = 0;
+    nxrt::dispatch_call(&copy, mb+0x641520);
+    return (copy.x[0] & 1) != 0;
+}
+
+bool formation_menu_open(::Ctx *ctx, uint64_t mb) {
+    // Menu polling in the leader hotkey hook may be disabled.
+    if (ctx && mb && mb == g_main_base && nxrt::fn_lookup(mb+0x3e1300) &&
+        nxrt::fn_lookup(mb+0x7891c0) && nxrt::fn_lookup(mb+0x7892a0))
+        update_game_menu_state(ctx);
+    return g_game_menu_open;
+}
+
+bool formation_position(::Ctx *ctx, uint64_t mb, std::array<float,3> &pos) {
+    if (!ctx || !mb || mb != g_main_base) return false;
+    auto copy = *ctx;
+    const auto req = request_buffer_below_sp(&copy);
+    if (!req) return false;
+    copy.x[31] = req;
+    if (!capture_control_position(&copy, req, req + 0x240)) return false;
+    for (unsigned i = 0; i < pos.size(); ++i)
+        if (!read_guest(req+288+4*i, pos[i]) || !std::isfinite(pos[i])) return false;
+    return true;
+}
+
+formation::Result enqueue_formation(::Ctx *ctx, uint64_t mb, const formation::Plan &plan, uint64_t &ticket,
+                                    std::array<float,3> &position) {
+    using R = formation::Result;
+    if (!ctx || !mb || mb != g_main_base || !plan.valid()) return R::Refused;
+    for (auto rva : {0x2e77e0, 0x319500, 0x3007f0, 0x641520, 0x641640, 0x63ddb0, 0x31c420,
+                     0x305d30, 0x600ec0, 0x601160, 0x3e1300, 0x7891c0, 0x7892a0, 0x305bc0, 0x012fe0})
+        if (!nxrt::fn_lookup(mb + rva)) return R::Refused;
+    const auto req = request_buffer_below_sp(ctx);
+    if (!req) return R::Refused;
+    update_game_menu_state(ctx);
+    if (g_game_menu_open) return R::MenuOpen;
+    if (!is_cycle_state_ready(true) || g_restore_pending.load() || g_cycle_req.load()) return R::Busy;
+    // Run native probes on a copy. Reserve the entire request and actor handle above guest SP.
+    auto copy = *ctx;
+    auto *c = &copy;
+    c->x[31] = req;
+    const auto mode = game::query_game_mode(c);
+    if (mode.in_battle) return R::Busy;
+    if (mode.ira != plan.before.is_torna) return R::Refused;
+    if (mode.ira && plan.change != formation::Change::Members) return R::Refused;
+    c->x[0] = 0;
+    nxrt::dispatch_call(c, mb + 0x641520); // Both the party queue and outstanding outer tasks.
+    if (c->x[0] & 1) {
+        NXLOG_I("party", "formation blocked by pending native tasks");
+        return R::Busy;
+    }
+    if (!mode.ira && plan.change == formation::Change::Members && (!plan.from || !plan.to)) {
+        c->x[0] = 0xa9d;
+        nxrt::dispatch_call(c, mb + 0x3007f0);
+        if (c->x[0] & 1) return R::Locked;
+    }
+    using Change = formation::Change;
+    if (plan.direct()) {
+        // These native menu operations complete synchronously, without a party serial.
+        auto call = [&](unsigned rva, uint64_t a = 0, uint32_t b = 0) {
+            c->x[0] = a;
+            c->x[1] = b;
+            c->x[2] = 0;
+            nxrt::dispatch_call(c,mb+rva);
+            return uint32_t(c->x[0]);
+        };
+        const auto &r = plan.before;
+        const auto id = plan.incoming;
+        if (plan.change == Change::Recall) {
+            for (auto fn : {0x29eda0,0x29f0a0,0x2a0680,0x29fc50,0x280f70,0x365960,0x368180})
+                if (!nxrt::fn_lookup(mb+fn)) return R::Refused;
+            const auto i = r.squad(id);
+            const auto team = r.teams[i], mission = r.missions[i];
+            if (call(0x29f0a0,mission) != team || call(0x2a0680,team) != mission ||
+                call(0x29fc50,mission) != 2) return R::Refused; // Never discard a completed mission.
+            for (unsigned j = i*6; j < i*6+6; ++j) {
+                const auto member = r.mercs[j];
+                if (member && (!(call(0x280f70,member)&1) || call(0x29eda0,member) != team))
+                    return R::Refused;
+            }
+            // Standalone cancellation releases the entire team, including Poppi handling.
+            call(0x365960,mission);
+            if (call(0x2a0680,team) || call(0x29fc50,mission) != 1) return R::Mismatch;
+            call(0x368180,team);
+        } else {
+            for (auto fn : {0x31dde0,0x308b00,0x52c980,0x277ea0,0x2831f0,0x2808b0,0x275b90,
+                            0x52c760,0x52c580,0x35e6d0,0x275ad0,0x35e960})
+                if (!nxrt::fn_lookup(mb+fn)) return R::Refused;
+            const auto bond = r.record(id)->bond;
+            if ((call(0x52c980,id)&1) || call(0x277ea0) == id || (call(0x2831f0,id)&1) ||
+                (call(0x2808b0,id)&1) || call(0x275b90,id) != bond || (call(0x52c760,id)&1) ||
+                (bond == 1 && (call(0x52c580,id)&1)) ||
+                (plan.driver == 1 && (call(0x308b00)&1))) return R::Refused;
+            // Same Driver list as the Overdrive menu. Keep the count in guest scratch.
+            std::memset(reinterpret_cast<void *>(req),0,72);
+            call(0x31dde0,req,2);
+            uint64_t count{};
+            if (!read_guest(req+64,count) || count > 32) return R::Refused;
+            bool found = false;
+            for (unsigned i = 0; i < count; ++i) {
+                uint16_t target{};
+                if (!read_guest(req+2*i,target)) return R::Refused;
+                if (target == plan.driver) found = true;
+            }
+            if (!found || call(0x35e6d0,25408) != r.overdrives) return R::Refused;
+            call(0x275ad0,id,plan.driver);
+            if (call(0x275b90,id) != plan.driver) return R::Mismatch;
+            call(0x35e960,25408,UINT32_MAX);
+            const auto remaining = call(0x35e6d0,25408);
+            if (remaining != r.overdrives-1) {
+                // Only undo the native bond write if no Protocol was consumed.
+                if (remaining == r.overdrives && call(0x275b90,id) == plan.driver)
+                    call(0x275ad0,id,bond);
+                return R::Mismatch;
+            }
+        }
+        return R::Applied;
+    }
+    if (plan.identity()) {
+        for (auto rva : {0x64d3e0,0x659ca0,0x52c760,0x28f3e0,0x280f00,0x278020,0x280f70})
+            if (!nxrt::fn_lookup(mb+rva)) return R::Refused;
+        auto check = [&](unsigned rva, unsigned arg) {
+            c->x[0] = arg;
+            c->x[1] = 0;
+            nxrt::dispatch_call(c, mb+rva);
+            return uint32_t(c->x[0]);
+        };
+        const bool to_driver = plan.change == Change::NiaDriver;
+        if ((check(0x278020,0) & 0xffff) != plan.before.scenario ||
+            bool(check(0x28f3e0,2) & 1) != to_driver ||
+            bool(check(0x280f00,1011) & 1) == to_driver ||
+            (check(0x280f70,1004) & 1) || (check(0x280f70,1011) & 1) ||
+            (to_driver && (check(0x52c760,1011) & 1))) return R::Refused;
+    }
+    if (plan.change == Change::Aegis) {
+        for (auto rva : {0x345570,0x27cb70,0x308480})
+            if (!nxrt::fn_lookup(mb+rva)) return R::Refused;
+        nxrt::dispatch_call(c,mb+0x27cb70);
+        if ((c->x[0] & 1) != plan.before.aegis_form) return R::Refused;
+        if (plan.before.scenario <= 5000) {
+            nxrt::dispatch_call(c,mb+0x308480);
+            if (!(c->x[0] & 1)) return R::Locked;
+        }
+    }
+    if (plan.change == Change::Linked) {
+        for (auto rva : {0x27da90,0x27dac0,0x27cc00})
+            if (!nxrt::fn_lookup(mb+rva)) return R::Refused;
+        nxrt::dispatch_call(c,mb+0x27da90);
+        if ((c->x[0] & 1) != plan.before.linked_form) return R::Refused;
+    }
+    if (plan.replacing()) {
+        for (auto rva : {0x2831f0, 0x3454a0, 0x52ca20, 0x308480, 0x308b00, 0x52bbd0})
+            if (!nxrt::fn_lookup(mb + rva)) return R::Refused;
+        auto probe = [&](unsigned rva, unsigned a = 0, unsigned b = 0) {
+            c->x[0] = a;
+            c->x[1] = b;
+            c->x[2] = 0; // No exclusion list.
+            nxrt::dispatch_call(c, mb + rva);
+            return uint32_t(c->x[0]);
+        };
+        if (probe(0x52bbd0) != plan.before.unlocked) return R::Refused;
+        const auto in = plan.incoming;
+        const auto out = plan.before.gear[plan.driver].blades[plan.to];
+        for (auto id : {in, out})
+            if (id && bool(probe(0x2831f0,id) & 1) != formation::free_engage(id)) return R::Refused;
+        if (in) {
+            if (plan.borrowing() && (!(probe(0x308b00) & 1) || !nxrt::fn_lookup(mb+0x27cc00) ||
+                                     !nxrt::fn_lookup(mb+0x27cba0))) return R::Refused;
+            if (!formation::free_engage(in) && !(probe(0x3454a0,plan.driver,in) & 1)) return R::Refused;
+            const auto code = probe(0x52ca20,in,plan.driver);
+            NXLOG_I("party", "Blade engage id=%u source=%u target=%u loan=%d restriction=%u",
+                    unsigned(in), plan.source(), plan.driver, int(plan.borrowing()), code);
+            if (code) return R::Refused; // No last-Blade exception on the source side.
+        }
+        if (out) {
+            const auto code = probe(0x52ca20,out);
+            NXLOG_I("party", "Blade release driver=%u slot=%u out=%u in=%u restriction=%u",
+                    plan.driver, plan.to, unsigned(out), unsigned(in), code);
+            if (code && (code != 3 || !plan.permits_last(probe(0x308480) & 1, probe(0x308b00) & 1)))
+                return R::Refused;
+        }
+    }
+    game::fill_party_request(c, req);
+    if (!formation::prepare(reinterpret_cast<uint8_t *>(req), plan)) {
+        NXLOG_W("party", "formation paused: native slots differ from the reviewed roster");
+        return R::Refused;
+    }
+    if (!capture_spawn_positions(c, req, req + 0x240)) return R::NoPosition;
+    for (auto offset : {288, 292, 296, 304}) {
+        float value;
+        if (!read_guest(req + offset, value) || !std::isfinite(value)) return R::NoPosition;
+        if (offset < 300) position[(offset-288)/4] = value;
+    }
+    if (plan.identity()) {
+        c->x[0] = plan.change == Change::NiaBlade ? 1 : 0;
+        nxrt::dispatch_call(c,mb+0x64d3e0);
+        ticket = c->x[0];
+        if (ticket == ~uint64_t{}) return R::Busy;
+    } else {
+        c->x[0] = req;
+        nxrt::dispatch_call(c, mb + 0x63ddb0);
+        ticket = static_cast<uint32_t>(c->x[0]);
+        if (ticket == 0xffffffffu) return R::Busy;
+        // Apply native form notifications only after admission, before the queued callback.
+        if (plan.change == Change::Aegis) {
+            c->x[0] = !plan.before.aegis_form;
+            nxrt::dispatch_call(c,mb+0x345570);
+        } else if (plan.change == Change::Linked) {
+            c->x[0] = !plan.before.linked_form;
+            nxrt::dispatch_call(c,mb+0x27dac0);
+            c->x[0] = plan.before.linked_form ? 1113 : 1114;
+            c->x[1] = plan.before.record(1113+plan.before.linked_form)->restore;
+            nxrt::dispatch_call(c,mb+0x27cc00);
+        }
+    }
+    g_pre_battle.valid = false;
+    return R::Pending;
+}
 
 bool enabled() {
     return g_enabled.load(std::memory_order_relaxed);

@@ -132,7 +132,7 @@ inline void load_quests(Index &index, const Bytes &common, const Bytes &gmk, con
     load_pair(ms_job, "fld_npcjobname");
     load_pair(ms_res, "fld_npcresult");
     load_pair(ms_lm, "fld_landmark");
-    load_pair(ms_fs, "fld_fieldskill");
+    load_pair(ms_fs, "fld_fieldskilltxt");
     load_pair(ms_wt, "itm_pcwpntype");
     load_pair(ms_dr, "chr_dr_ms");
     load_pair(ms_bl, "chr_bl_ms");
@@ -509,7 +509,10 @@ inline void load_quests(Index &index, const Bytes &common, const Bytes &gmk, con
                     const auto fsid = hints_tbl.number(hr, ("FSkillID" + std::to_string(fs)).c_str());
                     if (fsid && has(fs_tbl, fsid)) {
                         const auto fn = msg_text(ms_fs, num(fs_tbl, fsid, "Name"));
-                        if (!fn.cn.empty()) q.field_skill_names.push_back(fn);
+                        if (!fn.cn.empty()) {
+                            q.field_skill_names.push_back(fn);
+                            q.field_skill_ids.push_back(fsid);
+                        }
                     }
                 }
             }

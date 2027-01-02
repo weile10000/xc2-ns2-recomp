@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // F2 World Codex P4E: Side/Mini Quests, Blade Quests, Mercenary Missions, Torna Quests & Torna Community (Hitonowa).
 #include "ui/xc2_guide_internal.h"
+#include "ui/xc2_field_skills.h"
 #include "xc2_nav_overlay.h"
 
 namespace xc2::guide::detail {
@@ -746,12 +747,12 @@ std::vector<WorldPanel::TalkLine> WorldPanel::quest_lines() const {
         }
 
         if (!q->field_skill_names.empty()) {
-            std::string fs = tr("推荐场景技能  ·  ", "Field Skills  ·  ");
+            const auto report = field::analyze(index, live_prog);
             for (size_t i = 0; i < q->field_skill_names.size(); ++i) {
-                if (i) fs += " · ";
-                fs += q->field_skill_names[i].get(en);
+                std::string fs = tr("推荐技能  ·  ", "Suggested  ·  ") + q->field_skill_names[i].get(en);
+                if (i < q->field_skill_ids.size()) fs += field::levels(report, q->field_skill_ids[i], en);
+                add(std::move(fs), A::Info, 0, kDim);
             }
-            add(std::move(fs), A::Info, 0, kDim);
         }
 
         if (!q->summary.get(en).empty()) {

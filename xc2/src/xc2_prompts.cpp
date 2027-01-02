@@ -845,7 +845,8 @@ std::atomic<bool> g_ticked{false};          // true once tick() has run at least
 // The one answer both sides use (pad mapping in xc2_boot.cpp, glyphs here): computed in tick() from the style, the battle stance and
 // [prompts] confirm. Write-only otherwise.
 std::atomic<bool> g_swap_ab{false};
-std::atomic<bool> g_keyboard_style{false};   // true while the effective style is keyboard/mouse (drives the binding context)
+std::atomic<bool> g_keyboard_style{false};
+std::atomic<int> g_effective_style{0};        // 0=Switch, 1=Xbox, 2=PlayStation, 3=Keyboard   // true while the effective style is keyboard/mouse (drives the binding context)
 std::atomic<int> g_last_device{-1};         // 1 keyboard/mouse, 2 pad, -1 not seen yet (see note_last_device)
 // How many cells the last tick actually painted. A repaint is a one-off after a style or binding change; if this ever stays non-zero
 // the cache is not holding, and that is what a 9 fps keyboard style looked like (issue: the QTE branch forgot to record its epoch).
@@ -1373,6 +1374,10 @@ void set_main_base(uint64_t main_base) {
 
 void note_pad_kind(int pad_kind) {
     g_pad_kind.store(pad_kind, std::memory_order_relaxed);
+    if (!g_ticked.load(std::memory_order_relaxed)) {
+        const int st = (pad_kind == 2) ? 2 : (pad_kind == 1 || pad_kind == 0) ? 1 : 0;
+        g_effective_style.store(st, std::memory_order_relaxed);
+    }
 }
 
 void note_last_device(int device) {
@@ -1385,6 +1390,10 @@ bool is_active() {
 
 bool keyboard_style_active() {
     return g_keyboard_style.load(std::memory_order_relaxed);
+}
+
+int active_prompt_style() {
+    return g_effective_style.load(std::memory_order_relaxed);
 }
 
 bool swap_confirm_active() {
@@ -1425,6 +1434,7 @@ void tick() {
     // "move" in the field. Gamepad styles leave the context exactly as the play layer had it.
     const bool keyboard = (style == kStyleKeyboard);
     g_keyboard_style.store(keyboard, std::memory_order_relaxed);
+    g_effective_style.store(static_cast<int>(style), std::memory_order_relaxed);
     if (keyboard) {
         const bool menu = xc2::party::main_menu_open();
         // nxrt::play::Ctx: Play = 1, Menu = 4 (play_types.h).

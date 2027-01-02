@@ -147,7 +147,26 @@ void test_path_and_id_rules() {
     EXPECT_TRUE(dropped[0] == "2026-12-05_12-00-00_pre_restore");
     EXPECT_TRUE(dropped[4] == "2026-12-01_12-00-00_pre_restore");
     EXPECT_TRUE(format_stamp_pretty("2026-12-23_09-00-00_manual") == "2026-12-23 09:00:00 [手动备份]");
+    EXPECT_TRUE(format_stamp_pretty("2026-12-23_09-00-00_alvis") == "2026-12-23 09:00:00 [Alvis 备份]");
     EXPECT_TRUE(format_stamp_pretty("2026-12-23_09-00-00") == "2026-12-23 09:00:00 [原生备份]");
+
+    // Alvis rolling backups have their own quota and never touch manual/native/pre_restore.
+    std::vector<std::string> alvis_mix = mixed;
+    for (int i = 1; i <= 14; ++i) {
+        char buf[64];
+        std::snprintf(buf, sizeof buf, "2026-12-%02d_15-00-00_alvis", i);
+        alvis_mix.emplace_back(buf);
+    }
+    const auto dropped_auto_with_alvis = auto_backups_to_prune(alvis_mix, 15, 5);
+    for (const auto& d : dropped_auto_with_alvis) {
+        EXPECT_TRUE(!is_alvis_backup_name(d));
+        EXPECT_TRUE(!is_manual_backup_name(d));
+    }
+    const auto dropped_alvis = alvis_backups_to_prune(alvis_mix, 10);
+    EXPECT_EQ(dropped_alvis.size(), 4u);
+    for (const auto& d : dropped_alvis) EXPECT_TRUE(is_alvis_backup_name(d));
+    EXPECT_TRUE(dropped_alvis[0] == "2026-12-04_15-00-00_alvis");
+    EXPECT_TRUE(dropped_alvis[3] == "2026-12-01_15-00-00_alvis");
 
     // Dual-save backup mode inference: explicit metadata wins, otherwise newer mtime breaks ties.
     SavePreview dual{};

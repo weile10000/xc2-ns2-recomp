@@ -612,10 +612,8 @@ struct StudioMotion {
 
         auto apply_smile_mood = [&](float strength) {
             if (has_rich) {
-                add_m(ids.mouth_smile, 0.52f * strength);
-                if (ids.mouth_smileb >= 0 && ids.mouth_smileb != ids.mouth_smile) {
-                    add_m(ids.mouth_smileb, 0.20f * strength);
-                }
+                // Keep manual Smile gentle and closed-mouth: omit mouth_smileb (wide open grin on Rex/Zeke).
+                add_m(ids.mouth_smile, 0.34f * strength);
                 add_pair(ids.mayu_joy_l, ids.mayu_joy_r, 0.22f * strength);
                 add_m(ids.mabu_smile, 0.16f * strength);
             } else {
@@ -690,11 +688,8 @@ struct StudioMotion {
                     apply_wince_mood(0.58f);
                 }
             } else if (b.active_cat == static_cast<int8_t>(AnimCategory::Idle)) {
-                const bool is_fidget = (b.active_entry != b.idle_base_entry &&
-                                        std::find(b.idle_fidget_entries.begin(), b.idle_fidget_entries.end(),
-                                                  b.active_entry) != b.idle_fidget_entries.end());
-                const float smile_w = (is_fidget ? 0.92f : 0.68f) + 0.08f * breathe;
-                apply_smile_mood(smile_w);
+                // Official neutral default facial pose during Idle (closed mouth — avoids open-mouth grin on Rex/Zeke),
+                // while keeping natural blinking and subtle FC_eye_L/R gaze micro-saccades active below.
             } else if (b.active_cat == static_cast<int8_t>(AnimCategory::BattleIdle)) {
                 apply_battle_morphs(0.88f);
                 if (has_rich) add_pair(ids.mouth_oko_l, ids.mouth_oko_r, 0.18f);
@@ -1071,7 +1066,7 @@ struct StudioMotion {
         const float radius = std::max(0.25f, 0.5f * std::sqrt(dot3(size, size)));
         const Vec3 center = (b.bounds_min + b.bounds_max) * 0.5f;
         model_radius_ = radius;
-        base_center_ = {center.x, b.bounds_min.y + size.y * 0.48f, center.z};
+        base_center_ = {center.x, b.bounds_min.y + size.y * 0.50f, center.z};
         if (b.hover_on_stage) {
             // Frame both the levitating weapon and the Aether pedestal disc cleanly in view.
             base_center_.y -= b.hover_drop * 0.22f;
@@ -1093,10 +1088,17 @@ struct StudioMotion {
             goal_pitch_ = 0.06f;
             goal_dist_ = std::clamp(model_radius_ * 0.78f, 0.40f, model_radius_ * 1.38f);
         } else {
+            const Vec3 size = b.bounds_max - b.bounds_min;
+            // Perspective vertical FOV is 38 deg (half = 19 deg). Fit full head-to-toe height and horizontal span
+            // with ~14% breathing room so tall Drivers and wide/winged Blades are never clipped at head or feet.
+            const float half_fov_tan = std::tan(19.0f * kPi / 180.0f);
+            const float dist_for_h = (size.y * 0.58f) / half_fov_tan;
+            const float horiz_span = std::max(size.x, size.z);
+            const float dist_for_w = (horiz_span * 0.58f) / (half_fov_tan * std::max(0.55f, viewport_aspect_));
             goal_target_ = base_center_;
             goal_yaw_ = -0.35f;
-            goal_pitch_ = b.hover_on_stage ? 0.18f : 0.14f;
-            goal_dist_ = std::max(0.75f, model_radius_ * (b.hover_on_stage ? 2.52f : 2.38f));
+            goal_pitch_ = b.hover_on_stage ? 0.18f : 0.11f;
+            goal_dist_ = std::max({0.75f, model_radius_ * (b.hover_on_stage ? 2.55f : 2.52f), dist_for_h, dist_for_w});
         }
 
         if (snap) {
