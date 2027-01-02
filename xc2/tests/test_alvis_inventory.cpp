@@ -100,6 +100,7 @@ void nxrt::dispatch_call(Ctx *c, uint64_t fn) {
         return;
     }
     if (rva == 0x308480) { c->x[0] = 0; return; }
+    if (rva == 0x641520) { c->x[0] = 0; return; }
     if (rva == 0x641640) {
         assert(c->x[0] == 0);
         c->x[0] = waiting;

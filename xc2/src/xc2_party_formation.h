@@ -83,6 +83,18 @@ struct Roster {
     }
     bool operator==(const Roster&) const = default;
 
+    // Compares all semantic party/gear/blade/merc/form/scenario state while tolerating
+    // XC2's native active-slot control-mode refresh on slots 1..2 when active party size changes
+    // (editable() still enforces control[0] == 1 for the player leader).
+    bool same_state(const Roster& o) const {
+        if (control[0] != o.control[0]) return false;
+        auto a = *this;
+        auto b = o;
+        a.control[1] = a.control[2] = 0;
+        b.control[1] = b.control[2] = 0;
+        return a == b;
+    }
+
     bool editable() const {
         if (irregular || !scenario || leader_kind != 3 || !members[0] ||
             (leader_id && leader_id != members[0]) || (secondary_kind && secondary_kind != 3) ||

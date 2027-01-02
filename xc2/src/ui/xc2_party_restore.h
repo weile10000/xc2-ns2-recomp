@@ -63,7 +63,7 @@ struct Restore {
     bool matches(const codex::LiveProgressSnapshot &live, size_t completed) const {
         if (!live.valid || !live.in_game || live.is_torna || completed > size()) return false;
         const auto &expected = completed < edits.size() ? edits[completed].before : target;
-        if (live.roster != expected) return false;
+        if (!live.roster.same_state(expected)) return false;
         for (const auto &b : identities) if (!identifiable(live,b)) return false;
         for (const auto &[from,to] : gear) {
             const auto *slot=slot_at(live.equipment,from);
@@ -130,15 +130,21 @@ inline Restore plan_restore(const Preset &p, const codex::LiveProgressSnapshot &
     if (p.leader_kind != 3 || (p.leader_id && p.leader_id != p.members[0]) || p.secondary_id ||
         (p.secondary_kind && p.secondary_kind != 3)) return reject(Issue::Leader);
 
-    // A preset file is untrusted. Only accept the same set of present Drivers, with exactly
-    // one definition per Driver and per Blade. Never substitute a recycled Common Blade ID.
-    std::set<uint16_t> ids, blades;
+    // A preset file is untrusted. Only accept the same set of present Drivers (regardless of
+    // active party size 1..3), with valid compacted active/reserve layout and one definition per
+    // Driver and per Blade. Never substitute a recycled Common Blade ID.
+    std::set<uint16_t> ids, live_ids, blades;
+    unsigned p_act = 0, p_res = 0;
     for (size_t i=0;i<p.members.size();++i) {
-        auto id = p.members[i];
-        if (bool(id) != bool(r.members[i])) return reject(Issue::Members,id);
-        if (id && (!ids.insert(id).second || std::find(r.members.begin(),r.members.end(),id)==r.members.end()))
+        const auto id = p.members[i];
+        if (r.members[i]) live_ids.insert(r.members[i]);
+        if (!id) continue;
+        if ((i && i != 3 && !p.members[i-1]) || id > 6 || id == 5 || !ids.insert(id).second)
             return reject(Issue::Members,id);
+        if (i < 3) ++p_act;
+        else ++p_res;
     }
+    if (!p_act || ids != live_ids) return reject(Issue::Members);
     for (const auto &d : p.drivers) {
         if (!ids.erase(d.id) || !live.driver_status.contains(d.id)) return reject(Issue::Members,d.id);
         const auto &g = r.gear[d.id];
@@ -165,16 +171,50 @@ inline Restore plan_restore(const Preset &p, const codex::LiveProgressSnapshot &
         return true;
     };
     auto swap = [&](unsigned a, unsigned b) { return append({epoch,r,a,b}); };
-    for (unsigned i=0;i<p.members.size();++i) {
-        if (r.members[i]==p.members[i]) continue;
-        unsigned j=unsigned(std::find(r.members.begin(),r.members.end(),p.members[i])-r.members.begin());
-        if (i<3) {
-            if (!swap(i,j)) return reject(Issue::Leader);
-        } else {
-            // Two reserves cannot be exchanged directly. Use a non-leader active slot if possible.
-            const unsigned via = r.members[1] ? 1 : 0;
-            if (!swap(via,i) || !swap(via,j) || !swap(via,i)) return reject(Issue::Members);
+    auto count_act = [&]() {
+        unsigned n = 0;
+        for (unsigned i = 0; i < 3; ++i) if (r.members[i]) ++n;
+        return n;
+    };
+    auto count_res = [&]() {
+        unsigned n = 0;
+        for (unsigned i = 3; i < r.members.size(); ++i) if (r.members[i]) ++n;
+        return n;
+    };
+    auto in_target_active = [&](uint16_t id) {
+        for (unsigned i = 0; i < p_act; ++i) if (p.members[i] == id) return true;
+        return false;
+    };
+    // Phase A: Adjust active party size (1..3) cleanly via Join Active / Move to Reserve.
+    while (count_act() < p_act) {
+        const unsigned act = count_act();
+        const unsigned res = count_res();
+        unsigned src = 3;
+        for (unsigned j = 3; j < 3 + res; ++j) {
+            if (in_target_active(r.members[j])) { src = j; break; }
         }
+        if (!swap(src, act)) return reject(Issue::Members);
+    }
+    while (count_act() > p_act) {
+        const unsigned act = count_act();
+        const unsigned res = count_res();
+        unsigned src = act - 1;
+        for (int i = int(act) - 1; i >= 0; --i) {
+            if (!in_target_active(r.members[unsigned(i)])) { src = unsigned(i); break; }
+        }
+        if (!swap(src, 3 + res)) return reject(Issue::Leader);
+    }
+    // Phase B: Match exact active slots 0..p_act-1.
+    for (unsigned i = 0; i < p_act; ++i) {
+        if (r.members[i] == p.members[i]) continue;
+        unsigned j = unsigned(std::find(r.members.begin(), r.members.end(), p.members[i]) - r.members.begin());
+        if (!swap(i, j)) return reject(Issue::Leader);
+    }
+    // Phase C: Match exact reserve slots 3..3+p_res-1 via direct reserve swap (zero active-slot churn).
+    for (unsigned i = 3; i < 3 + p_res; ++i) {
+        if (r.members[i] == p.members[i]) continue;
+        unsigned j = unsigned(std::find(r.members.begin() + i, r.members.end(), p.members[i]) - r.members.begin());
+        if (j >= r.members.size() || !swap(i, j)) return reject(Issue::Members);
     }
 
     // Each pass fixes a slot or a lead, or frees a misplaced Blade for an empty slot.

@@ -717,6 +717,10 @@ struct Bridge {
     Clock::time_point restore_until{};
     bool presets_open{};
     void stop_restore(formation::Result reason) {
+        if (restore) {
+            NXLOG_I("alvis", "preset restore end reason=%d completed=%zu/%zu",
+                    int(reason), progress.completed, restore->size());
+        }
         restore.reset();
         progress.result = reason;
     }
@@ -724,7 +728,7 @@ struct Bridge {
         if (!restore) return;
         if (result != formation::Result::Applied) { stop_restore(result); return; }
         ++progress.completed;
-        restore_until = Clock::now() + std::chrono::seconds(3);
+        restore_until = Clock::now() + std::chrono::seconds(8);
     }
     std::optional<formation::Plan> lineup;
     std::array<float,3> lineup_position{};
@@ -799,7 +803,7 @@ void update(const Native &native, uint64_t visit, bool safe, bool supported, boo
         }
         if (b.menu_open) { b.stop_restore(R::MenuOpen); return; }
         if (b.gate != Gate::Ready) {
-            b.stop_restore(R::Busy);
+            // Wait transiently for field gate during multi-step restore until b.restore_until expires.
             return;
         }
         codex::LiveProgressSnapshot current;
@@ -811,6 +815,12 @@ void update(const Native &native, uint64_t visit, bool safe, bool supported, boo
             return;
         }
         if (index == work.size()) { b.stop_restore(R::Applied); return; }
+        // Wait for XC2's outer native actor tasks (0x641520) from the previous step to drain cleanly
+        // before admitting the next step; otherwise enqueue_formation hits R::Busy and aborts mid-restore.
+        if (nxrt::fn_lookup(native.mb + 0x641520) && (native.call(0x641520, 0) & 1)) {
+            b.gate = Gate::Busy;
+            return;
+        }
         if (!work.gear.empty() && !native.equip_ready()) { b.stop_restore(R::Refused); return; }
         if (!work.uses.empty()) {
             const auto result=native.replace(work.uses[index]);
@@ -836,7 +846,7 @@ void update(const Native &native, uint64_t visit, bool safe, bool supported, boo
         if (index < work.edits.size()) {
             b.lineup = work.edits[index];
             b.ticket = ~uint64_t{};
-            b.lineup_until = now + std::chrono::seconds(2);
+            b.lineup_until = now + std::chrono::seconds(6);
         } else {
             const auto &a = work.assignments[index-work.edits.size()];
             const auto outcome = native.replace(a);
@@ -891,10 +901,21 @@ void update(const Native &native, uint64_t visit, bool safe, bool supported, boo
             const bool ready = same && b.status_open && b.gate == Gate::Ready && now <= b.lineup_until &&
                                !b.request && !b.sell_request && !b.loadout_request && !b.replacement &&
                                (!p.replacing() || p.native_relaxed == b.relaxed) &&
-                               codex::read_party(native.base) == p.before;
+                               codex::read_party(native.base).same_state(p.before);
             if (b.menu_open) b.lineup_result = R::MenuOpen;
-            else b.lineup_result = ready ? party::enqueue_formation(native.ctx, native.mb, p, b.ticket,
-                                                                     b.lineup_position) : R::Refused;
+            else if (b.restore && ready && nxrt::fn_lookup(native.mb + 0x641520) &&
+                     (native.call(0x641520, 0) & 1)) {
+                // Native outer tasks still draining between multi-step restore edits; wait until lineup_until.
+                b.gate = Gate::Busy;
+                return;
+            } else {
+                b.lineup_result = ready ? party::enqueue_formation(native.ctx, native.mb, p, b.ticket,
+                                                                   b.lineup_position) : R::Refused;
+                if (b.restore && b.lineup_result == R::Busy && now < b.lineup_until) {
+                    b.gate = Gate::Busy;
+                    return;
+                }
+            }
             if (p.direct() && b.lineup_result == R::Applied && !p.matches(codex::read_party(native.base)))
                 b.lineup_result = R::Mismatch;
             if (b.lineup_result == R::Pending) {
@@ -3132,7 +3153,7 @@ RestoreProgress submit_restore(const party_presets::Restore &plan, bool allow_co
         bridge.gate!=Gate::Ready || bridge.request || bridge.sell_request || bridge.loadout_request ||
         bridge.replacement || bridge.lineup || bridge.restore) return {R::Refused};
     bridge.restore = plan;
-    bridge.restore_until = Clock::now() + std::chrono::seconds(3);
+    bridge.restore_until = Clock::now() + std::chrono::seconds(8);
     return bridge.progress = {R::Pending,0};
 }
 formation::Result submit_formation(const formation::Plan &p) {

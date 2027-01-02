@@ -265,6 +265,144 @@ void test_team_loadout_diff_confirm_and_undo() {
     EXPECT_EQ(static_cast<int>(ucmd.kind), static_cast<int>(LoadoutCommand::Kind::SubmitUndo));
 }
 
+void test_fixed_17_slots_tags_lock_auto_backup_and_chained_consumables() {
+    const auto base = std::filesystem::temp_directory_path() / "alvis_p56_slots_test";
+    std::error_code ec;
+    std::filesystem::remove_all(base, ec);
+    std::filesystem::create_directories(base, ec);
+    const auto lib_path = base / "alvis_party_presets.json";
+
+    PartyPresetsController ctrl{};
+    EXPECT_TRUE(ctrl.sync_library_path(lib_path));
+    EXPECT_EQ(ctrl.occupied_manual_count(), 0);
+    EXPECT_TRUE(!ctrl.slot_at(kAutoBackupSlot).occupied);
+
+    auto live = make_live_snapshot();
+    auto db = make_db();
+
+    // Save directly into sparse manual slot 05 using Quick Tag 1 ("破球队")
+    ctrl.select_slot(5, 8);
+    EXPECT_TRUE(ctrl.open_save_dialog(SaveDialogMode::SaveNew, false));
+    ctrl.select_draft_tag(1, false);  // "破球队"
+    EXPECT_TRUE(ctrl.confirm_save_dialog(live, {}, false));
+    EXPECT_TRUE(ctrl.slot_at(5).occupied);
+    EXPECT_EQ(ctrl.slot_at(5).meta.tag_id, 1);
+    EXPECT_EQ(ctrl.slot_at(5).meta.chapter, 8);
+    EXPECT_TRUE(ctrl.slot_at(5).preset.name == "破球队");
+    EXPECT_EQ(ctrl.occupied_manual_count(), 1);
+
+    // Lock slot 05 -> overwrite and delete MUST be blocked!
+    EXPECT_TRUE(ctrl.toggle_lock_selected());
+    EXPECT_TRUE(ctrl.slot_at(5).meta.locked);
+    EXPECT_TRUE(!ctrl.open_save_dialog(SaveDialogMode::Overwrite, false));
+    EXPECT_TRUE(!ctrl.delete_selected());
+
+    // Capture Auto-Backup into pinned Slot 00
+    EXPECT_TRUE(ctrl.capture_auto_backup(live, {}));
+    EXPECT_TRUE(ctrl.slot_at(0).occupied);
+
+    // Reload fresh controller from disk -> sparse slot 05, lock flag, tag, and Slot 00 MUST persist!
+    PartyPresetsController reloaded{};
+    EXPECT_TRUE(reloaded.sync_library_path(lib_path));
+    EXPECT_TRUE(reloaded.slot_at(0).occupied);
+    EXPECT_TRUE(!reloaded.slot_at(1).occupied);
+    EXPECT_TRUE(reloaded.slot_at(5).occupied);
+    EXPECT_TRUE(reloaded.slot_at(5).meta.locked);
+    EXPECT_EQ(reloaded.slot_at(5).meta.tag_id, 1);
+    EXPECT_TRUE(reloaded.slot_at(5).preset.name == "破球队");
+
+    // Load Confirmation Modal with BOTH ordinary gear change AND opt-in Pouch consumable:
+    // Consumables MUST default OFF; checking Pouch MUST require 2nd SpendConfirm and chain Stage 2 after Stage 1!
+    auto target_live = live;
+    target_live.equipment[0].item_id = 2003;         // spare accessory available
+    target_live.driver_status[1].pouch[0].item_id = 40002;  // owned pouch available
+    reloaded.select_slot(2, 8);
+    EXPECT_TRUE(reloaded.open_save_dialog(SaveDialogMode::SaveNew, false));
+    reloaded.select_draft_tag(2, false);
+    EXPECT_TRUE(reloaded.confirm_save_dialog(target_live, {}, false));
+
+    PartyPresetLiveGate gate{true, false, false, 88, true, false, false};
+    const auto prev = reloaded.compute_live_preview(live, &db, gate);
+    EXPECT_TRUE(prev.computed && prev.has_changes);
+    EXPECT_EQ(prev.gear_steps, 1u);
+    EXPECT_EQ(prev.pouch_diff, 1u);
+
+    reloaded.begin_load_modal(live, db, gate, false, false, 10.0);
+    EXPECT_EQ(static_cast<int>(reloaded.phase()), static_cast<int>(PartyPresetPhase::Review));
+    EXPECT_TRUE(!reloaded.want_pouch() && !reloaded.want_chip());  // Default OFF!
+
+    // Check Pouch inside Load Modal and recompute
+    reloaded.toggle_consumable(0);
+    reloaded.recompute_review_plans(live, db, gate, false, false, 11.0);
+    EXPECT_TRUE(reloaded.has_selected_consumables());
+
+    // First confirm MUST go to SpendConfirm
+    auto c1 = reloaded.confirm_review(live, gate, 12.0);
+    EXPECT_EQ(static_cast<int>(c1.kind), static_cast<int>(PartyPresetCommandKind::Consumed));
+    EXPECT_EQ(static_cast<int>(reloaded.phase()), static_cast<int>(PartyPresetPhase::SpendConfirm));
+
+    // Second confirm submits Stage 1 (ordinary gear) FIRST with allow_consumption=false!
+    auto c2 = reloaded.confirm_review(live, gate, 13.0);
+    EXPECT_EQ(static_cast<int>(c2.kind), static_cast<int>(PartyPresetCommandKind::SubmitRestore));
+    EXPECT_TRUE(!c2.allow_consumption);
+    reloaded.note_submit_started(formation::Result::Pending, 0);
+
+    // Stage 1 succeeds -> triggers Stage 2 consumables automatically!
+    reloaded.sync_running(formation::Result::Applied, 1, target_live);
+    EXPECT_TRUE(reloaded.needs_chained_consumables());
+    EXPECT_TRUE(reloaded.prepare_chained_consumables(live, db, 89));
+    EXPECT_EQ(reloaded.plan().uses.size(), 1u);
+    EXPECT_TRUE(reloaded.running_consumables_stage());
+
+    std::filesystem::remove_all(base, ec);
+}
+
+void test_variable_active_party_size_presets() {
+    auto live = make_live_snapshot();  // 3 active [1, 2, 4], 1 reserve [6]
+    auto db = make_db();
+
+    // Solo preset: 1 active [4, 0, 0], 3 reserve [6, 2, 1]
+    auto solo_live = live;
+    solo_live.roster.members = {4, 0, 0, 6, 2, 1, 0, 0, 0, 0};
+    solo_live.roster.leader_id = 4;
+    auto solo_preset = party_presets::capture(solo_live, {}, "Solo Tora");
+    EXPECT_TRUE(solo_preset.has_value());
+
+    // 3-active -> 1-active solo MUST plan cleanly without Issue::Members!
+    auto to_solo = party_presets::scoped_restore(*solo_preset, live, db, 77, true, {true, false, false, false});
+    EXPECT_EQ(static_cast<int>(to_solo.issue), static_cast<int>(party_presets::Issue::None));
+    EXPECT_TRUE(to_solo.skipped.empty());
+    EXPECT_TRUE(to_solo.target.members == solo_preset->members);
+    auto proj = live.roster;
+    for (size_t i = 0; i < to_solo.edits.size(); ++i) {
+        const auto& step = to_solo.edits[i];
+        EXPECT_TRUE(step.before == proj && step.valid());
+        proj = step.projected();
+        EXPECT_TRUE(step.matches(proj));
+        // Simulate XC2 clearing active-slot control bytes on emptied active slots 1..2!
+        auto sim_live = live;
+        sim_live.roster = proj;
+        for (size_t k = 1; k < 3; ++k) sim_live.roster.control[k] = sim_live.roster.members[k] ? 2 : 0;
+        EXPECT_TRUE(to_solo.matches(sim_live, i + 1));
+    }
+    EXPECT_TRUE(proj.members == solo_preset->members);
+
+    // 1-active solo -> 3-active MUST also plan cleanly!
+    auto full_preset = party_presets::capture(live, {}, "Full 3");
+    EXPECT_TRUE(full_preset.has_value());
+    auto back_to_3 = party_presets::scoped_restore(*full_preset, solo_live, db, 78, true, {true, false, false, false});
+    EXPECT_EQ(static_cast<int>(back_to_3.issue), static_cast<int>(party_presets::Issue::None));
+    EXPECT_TRUE(back_to_3.skipped.empty());
+    EXPECT_TRUE(back_to_3.target.members == full_preset->members);
+    proj = solo_live.roster;
+    for (const auto& step : back_to_3.edits) {
+        EXPECT_TRUE(step.before == proj && step.valid());
+        proj = step.projected();
+        EXPECT_TRUE(step.matches(proj));
+    }
+    EXPECT_TRUE(proj.members == full_preset->members);
+}
+
 }  // namespace
 
 int main() {
@@ -272,6 +410,8 @@ int main() {
     test_scope_invariants_and_consumables_double_confirm();
     test_interrupt_non_rollback_report();
     test_team_loadout_diff_confirm_and_undo();
+    test_fixed_17_slots_tags_lock_auto_backup_and_chained_consumables();
+    test_variable_active_party_size_presets();
     if (g_failures == 0) {
         std::printf("test_alvis_presets_logic: ALL PASS\n");
     }

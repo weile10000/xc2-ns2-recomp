@@ -109,8 +109,10 @@ struct ShellModuleState {
     int blades_sub_cursor = 0;
     int field_subzone = 0;   // 0=skill list, 1=mode pills(0..2)
     int field_sub_cursor = 0;
-    int presets_subzone = 0; // 0=list, 1=toolbar(0..3), 2=right controls
+    int presets_subzone = 0; // 0=slot list, 1=right action bar(0..4)
     int presets_sub_cursor = 0;
+    int presets_last_click_slot = -1;
+    double presets_last_click_sec = 0.0;
     int inv_subzone = 0;     // 0=list, 1=toolbar(0..5), 2=right actions(0..3)
     int inv_sub_cursor = 0;
     int logos_subzone = 0;   // 0=digits/list, 1=boundary toggle, 2=right stack controls(0..6)
@@ -1084,6 +1086,11 @@ void refresh_party_locked(ShellModuleState& s, bool force = false) {
             if (!typed.empty()) {
                 s.inv_ctrl.apply_search_keys(typed);
             }
+        } else if (sec == shell::Section::Presets && s.party_presets_ctrl.is_typing()) {
+            const std::string typed = xc2::inventory::shell_bag_take_keys();
+            if (!typed.empty()) {
+                s.party_presets_ctrl.apply_name_keys(typed);
+            }
         } else if (sec == shell::Section::Logos && s.logos_ctrl.stack_search_typing()) {
             const std::string typed = xc2::inventory::shell_bag_take_keys();
             if (!typed.empty()) {
@@ -1093,7 +1100,7 @@ void refresh_party_locked(ShellModuleState& s, bool force = false) {
         s.bag_snap = xc2::inventory::shell_bag_snapshot();
     }
 
-    // P5-5 Presets (Dynamic Party + Team Loadouts)
+    // Presets Center (Unified 17-Slot F2-Style Party Snapshots)
     if (sec == shell::Section::Presets || s.party_presets_ctrl.is_running()) {
         s.party_presets_ctrl.sync_library_path(current_party_presets_path());
         s.party_presets_gate.in_game = s.live_gate.in_game;
@@ -1106,19 +1113,9 @@ void refresh_party_locked(ShellModuleState& s, bool force = false) {
         if (s.party_presets_ctrl.is_running()) {
             const auto prog = xc2::inventory::restore_progress();
             s.party_presets_ctrl.sync_running(prog.result, prog.completed, s.live_snap);
-            if (!s.party_presets_ctrl.is_running()) {
+            if (!s.party_presets_ctrl.is_running() || s.party_presets_ctrl.needs_chained_consumables()) {
                 finish_preset_look_locked(s, store);
             }
-        }
-        s.loadout_ctrl.sync_live(s.bag_snap.epoch, s.bag_snap.ready, s.bag_snap.pending, s.last_now_sec);
-        if (s.bag_snap.last_result == 1 && s.presets_subtab == presets_ui::PresetsSubTab::TeamLoadouts) {
-            s.loadout_ctrl.set_notice("全队装备快照已应用并回读确认 · 保留单步撤销",
-                                      "Team loadout applied & verified · Single-step undo ready.", false);
-        } else if (s.bag_snap.last_result == 2 && s.presets_subtab == presets_ui::PresetsSubTab::TeamLoadouts) {
-            s.loadout_ctrl.set_notice("已单步撤销上一次全队装备换装", "Undid last team loadout swap.", false);
-        } else if (s.bag_snap.last_result == 3 && s.presets_subtab == presets_ui::PresetsSubTab::TeamLoadouts) {
-            s.loadout_ctrl.set_notice("装备快照应用未完成或备份失败，请核对装备栏",
-                                      "Loadout apply failed or backup declined; check equipment.", true);
         }
     }
 
@@ -1383,7 +1380,7 @@ void draw_shell_frame(const Canvas& c, const Rect& safe_rect, float alpha,
         (ctrl.active_section() == shell::Section::Character && char_ctrl.is_modal());
     const char* badge = logos_live_unlocked ? (english ? "LOGOS UNLOCKED" : "LOGOS 已解锁")
                         : unapplied         ? (english ? "UNAPPLIED" : "未应用")
-                                            : "P5-5 · ALVIS";
+                                            : "ALVIS";
     float bw = 0.f, bh = 0.f;
     c.measure_text(13.5f * sc, badge, &bw, &bh);
     const shell::Rect2D hdr_pill{L.workspace.x + L.workspace.w - bw - 26.f * sc,
@@ -1574,8 +1571,7 @@ void register_shell_module() {
             st.char_vp_dragging = false;
             st.char_vp_panning = false;
             const auto sec = st.ctrl.active_section();
-            need_presets = (sec == shell::Section::Presets && st.presets_subtab == presets_ui::PresetsSubTab::PartyPresets) ||
-                           st.party_presets_ctrl.is_running();
+            need_presets = (sec == shell::Section::Presets) || st.party_presets_ctrl.is_running();
             need_bridge = (sec == shell::Section::Party || sec == shell::Section::Character ||
                            sec == shell::Section::Presets) ||
                           st.swap.is_pending() || st.blade_edit.is_pending() || st.party_presets_ctrl.is_running();
@@ -1665,6 +1661,7 @@ void register_shell_module() {
     d.on_tick = [](float dt, bool hub_open) {
         bool stop_bridge = false;
         bool tick_fitting = false;
+        std::optional<party_presets::Restore> chained_consumables_plan;
         const float clamped_dt = std::clamp(dt, 0.f, 0.1f);
         {
             auto& st = mod();
@@ -1675,10 +1672,26 @@ void register_shell_module() {
             const bool any_pending = st.swap.is_pending() || st.blade_edit.is_pending() || st.party_presets_ctrl.is_running();
             if (hub_open || any_pending) {
                 refresh_party_locked(st, false);
+                // If Stage 1 (Party/Gear/Look) just succeeded and user explicitly confirmed Stage 2 consumables,
+                // re-plan consumables against the freshly updated live snapshot and launch Stage 2 seamlessly!
+                if (st.party_presets_ctrl.needs_chained_consumables()) {
+                    const auto& store = guide::shared_codex_store();
+                    if (store.loaded && st.party_presets_ctrl.prepare_chained_consumables(
+                                            st.live_snap, store.index, st.party_presets_gate.epoch)) {
+                        chained_consumables_plan = st.party_presets_ctrl.plan();
+                    }
+                }
                 sync_alvis_studio_locked(st, guide::shared_codex_store(), clamped_dt);
-                const bool still_pending = st.swap.is_pending() || st.blade_edit.is_pending() || st.party_presets_ctrl.is_running();
+                const bool still_pending = st.swap.is_pending() || st.blade_edit.is_pending() ||
+                                           st.party_presets_ctrl.is_running() || chained_consumables_plan.has_value();
                 if (any_pending && !still_pending && !st.open) stop_bridge = true;
             }
+        }
+        if (chained_consumables_plan) {
+            const auto prog = xc2::inventory::submit_restore(*chained_consumables_plan, true);
+            auto& st = mod();
+            std::lock_guard<std::mutex> lock(st.mu);
+            st.party_presets_ctrl.note_submit_started(prog.result, prog.completed);
         }
         if (tick_fitting) guide::tick_embedded_fitting_room(clamped_dt);
         if (stop_bridge) sync_status_bridge(false, false);
@@ -2764,360 +2777,368 @@ void register_shell_module() {
                 }
             }
 
-            // Route P5-5 Presets Center (Dynamic Party Presets + Team Equipment Loadouts)
+            // Route Unified F2-Save-Style 17-Slot Presets Center (00 Auto-Backup + 01..16 Manual)
             if (cmd.kind == shell::CommandKind::None && st.ctrl.active_section() == shell::Section::Presets &&
-                (st.ctrl.focus_zone() == shell::FocusZone::Content || st.party_presets_ctrl.is_modal() ||
-                 st.loadout_ctrl.is_modal() || mouse_in_ws)) {
-                const bool p_modal = st.party_presets_ctrl.is_modal() || st.loadout_ctrl.is_modal();
-                const auto P = presets_ui::compute_presets_layout(
-                    presets_ui::presets_subtab_body(L.workspace, sc, L.compact), sc, L.compact);
+                (st.ctrl.focus_zone() == shell::FocusZone::Content || st.party_presets_ctrl.is_modal() || mouse_in_ws)) {
+                const auto P = presets_ui::compute_presets_layout(L.workspace, sc, L.compact);
+                auto& pc = st.party_presets_ctrl;
+                const auto& store = guide::shared_codex_store();
+                const bool english = ui::hub_english();
 
-                if (!p_modal && in.mouse_click && in.mouse_in_safe) {
-                    for (int i = 0; i < presets_ui::kPresetsSubTabCount; ++i) {
-                        if (ui::logic::point_in_rect(in.mouse_x, in.mouse_y,
-                                                     presets_ui::compute_presets_subtab_pill(L.workspace, i, sc, L.compact))) {
-                            const auto next_st = static_cast<presets_ui::PresetsSubTab>(i);
-                            if (next_st != st.presets_subtab) {
-                                st.presets_subtab = next_st;
-                                st.presets_subzone = 0;
-                                st.presets_sub_cursor = 0;
-                                update_bridge = true;
-                                bridge_active = true;
-                                bridge_presets = (next_st == presets_ui::PresetsSubTab::PartyPresets) ||
-                                                 st.party_presets_ctrl.is_running();
-                            }
-                            st.ctrl.set_focus_zone(shell::FocusZone::Content);
-                            cmd.kind = shell::CommandKind::Consumed;
-                            break;
+                auto eval_look_plan = [&](bool& look_valid_dirty, bool& look_blocked) {
+                    st.preset_look_draft.reset();
+                    look_valid_dirty = false;
+                    look_blocked = false;
+                    if (!pc.selected_occupied() || !pc.scope().appearance || !store.loaded) return;
+                    auto look = pc.selected_entry().preset.look;
+                    look["name"] = "";
+                    guide::fitting::TeamDraft draft;
+                    draft.reset_from_applied(st.studio_fit.capture_team(store));
+                    const bool valid = store.mods_added && !st.fitting_draft_dirty &&
+                                       st.studio_fit.valid_team(store, look);
+                    if (valid) {
+                        draft.load_preset(look, -1);
+                        if (draft.dirty()) {
+                            look_valid_dirty = true;
+                            st.preset_look_draft = std::move(draft);
                         }
+                    } else {
+                        look_blocked = true;
                     }
-                }
-                if (cmd.kind == shell::CommandKind::None && !p_modal &&
-                    st.ctrl.focus_zone() == shell::FocusZone::Content && (e.tab_prev || e.tab_next)) {
-                    st.presets_subtab = (st.presets_subtab == presets_ui::PresetsSubTab::PartyPresets)
-                                            ? presets_ui::PresetsSubTab::TeamLoadouts
-                                            : presets_ui::PresetsSubTab::PartyPresets;
-                    st.presets_subzone = 0;
-                    st.presets_sub_cursor = 0;
-                    update_bridge = true;
-                    bridge_active = true;
-                    bridge_presets = (st.presets_subtab == presets_ui::PresetsSubTab::PartyPresets) ||
-                                     st.party_presets_ctrl.is_running();
-                    cmd.kind = shell::CommandKind::Consumed;
-                }
+                };
 
-                if (cmd.kind == shell::CommandKind::None &&
-                    st.presets_subtab == presets_ui::PresetsSubTab::PartyPresets) {
-                    auto& pc = st.party_presets_ctrl;
-                    const auto& store = guide::shared_codex_store();
-                    auto begin_scoped = [&]() {
-                        if (pc.book().empty() || !store.loaded) return;
-                        const auto& chosen = pc.book()[static_cast<size_t>(pc.selected())];
-                        st.preset_look_draft.reset();
-                        bool look_valid_dirty = false;
-                        bool look_blocked = false;
-                        if (pc.scope().appearance) {
-                            auto look = chosen.look;
-                            look["name"] = "";
-                            guide::fitting::TeamDraft draft;
-                            draft.reset_from_applied(st.studio_fit.capture_team(store));
-                            const bool valid = store.mods_added && !st.fitting_draft_dirty &&
-                                               st.studio_fit.valid_team(store, look);
-                            if (valid) {
-                                draft.load_preset(look, -1);
-                                if (draft.dirty()) {
-                                    look_valid_dirty = true;
-                                    st.preset_look_draft = std::move(draft);
-                                }
-                            } else {
-                                look_blocked = true;
-                            }
-                        }
-                        pc.begin_scoped_review(st.live_snap, store.index, st.party_presets_gate, look_valid_dirty,
-                                               in.now_sec);
-                        if (look_blocked && pc.plan().issue == party_presets::Issue::None) {
-                            pc.mark_appearance_skipped();
-                        }
-                    };
+                auto open_load_modal = [&]() {
+                    if (!pc.selected_occupied() || !store.loaded) return;
+                    bool lvd = false, lblk = false;
+                    eval_look_plan(lvd, lblk);
+                    pc.begin_load_modal(st.live_snap, store.index, st.party_presets_gate, lvd, lblk, in.now_sec);
+                };
 
-                    if (in.mouse_click && in.mouse_in_safe) {
-                        bool handled = false;
-                        if (!pc.is_modal()) {
-                            if (ui::logic::point_in_rect(in.mouse_x, in.mouse_y, P.save_new_btn)) {
-                                pc.save_current(st.live_snap,
-                                                guide::fitting::active_look(st.studio_fit.capture_team(store)), false);
+                auto replan_load_modal = [&]() {
+                    if (!pc.selected_occupied() || !store.loaded) return;
+                    bool lvd = false, lblk = false;
+                    eval_look_plan(lvd, lblk);
+                    pc.recompute_review_plans(st.live_snap, store.index, st.party_presets_gate, lvd, lblk, in.now_sec);
+                };
+
+                auto activate_selected_slot = [&]() {
+                    if (pc.selected_occupied()) {
+                        open_load_modal();
+                    } else if (pc.selected_slot() == presets_ui::kAutoBackupSlot) {
+                        pc.set_notice("00 号位为换队前自动快照，加载任意手动预设时自动生成",
+                                      "Slot 00 is auto-captured before loading any manual preset.", true);
+                    } else {
+                        pc.open_save_dialog(presets_ui::SaveDialogMode::SaveNew, english);
+                    }
+                };
+
+                if (in.mouse_click && in.mouse_in_safe) {
+                    bool handled = false;
+                    if (!pc.is_modal()) {
+                        const float pad = (L.compact ? 14.f : 18.f) * sc;
+                        const float rx = P.right_card.x + pad;
+                        const float rw = P.right_card.w - pad * 2.f;
+                        const shell::Rect2D full_bar{rx, P.action_btns[0].y, rw, P.action_btns[0].h};
+                        const bool is_auto = (pc.selected_slot() == presets_ui::kAutoBackupSlot);
+
+                        if (pc.selected_occupied() && ui::logic::point_in_rect(in.mouse_x, in.mouse_y, P.detail_toggle_btn)) {
+                            pc.toggle_gear_detail();
+                            handled = true;
+                        } else if (!pc.selected_occupied() && !is_auto &&
+                                   ui::logic::point_in_rect(in.mouse_x, in.mouse_y, full_bar)) {
+                            pc.open_save_dialog(presets_ui::SaveDialogMode::SaveNew, english);
+                            handled = true;
+                        } else if (pc.selected_occupied() && is_auto &&
+                                   ui::logic::point_in_rect(in.mouse_x, in.mouse_y, full_bar)) {
+                            open_load_modal();
+                            handled = true;
+                        } else if (pc.selected_occupied() && !is_auto) {
+                            if (ui::logic::point_in_rect(in.mouse_x, in.mouse_y, P.action_btns[0])) {
+                                open_load_modal();
                                 handled = true;
-                            } else if (ui::logic::point_in_rect(in.mouse_x, in.mouse_y, P.overwrite_btn)) {
-                                pc.begin_confirm_overwrite();
+                            } else if (ui::logic::point_in_rect(in.mouse_x, in.mouse_y, P.action_btns[1])) {
+                                pc.open_save_dialog(presets_ui::SaveDialogMode::Overwrite, english);
                                 handled = true;
-                            } else if (ui::logic::point_in_rect(in.mouse_x, in.mouse_y, P.dup_or_undo_btn)) {
-                                pc.duplicate_selected();
+                            } else if (ui::logic::point_in_rect(in.mouse_x, in.mouse_y, P.action_btns[2])) {
+                                pc.open_save_dialog(presets_ui::SaveDialogMode::Rename, english);
                                 handled = true;
-                            } else if (ui::logic::point_in_rect(in.mouse_x, in.mouse_y, P.del_btn)) {
+                            } else if (ui::logic::point_in_rect(in.mouse_x, in.mouse_y, P.action_btns[3])) {
+                                pc.toggle_lock_selected();
+                                handled = true;
+                            } else if (ui::logic::point_in_rect(in.mouse_x, in.mouse_y, P.action_btns[4])) {
                                 pc.begin_confirm_delete();
                                 handled = true;
-                            } else if (ui::logic::point_in_rect(in.mouse_x, in.mouse_y, P.primary_btn)) {
-                                begin_scoped();
-                                handled = true;
-                            } else if (ui::logic::point_in_rect(in.mouse_x, in.mouse_y, P.pouch_btn)) {
-                                if (store.loaded) pc.begin_consumables_review(st.live_snap, store.index, st.party_presets_gate, true, false, in.now_sec);
-                                handled = true;
-                            } else if (ui::logic::point_in_rect(in.mouse_x, in.mouse_y, P.chip_btn)) {
-                                if (store.loaded) pc.begin_consumables_review(st.live_snap, store.index, st.party_presets_gate, false, true, in.now_sec);
-                                handled = true;
-                            } else if (ui::logic::point_in_rect(in.mouse_x, in.mouse_y, P.detail_toggle_btn)) {
-                                pc.toggle_gear_detail();
-                                handled = true;
-                            } else {
-                                for (int i = 0; i < 4; ++i) {
-                                    if (ui::logic::point_in_rect(in.mouse_x, in.mouse_y, P.scope_pills[static_cast<size_t>(i)])) {
-                                        pc.toggle_scope(i);
-                                        handled = true;
-                                        break;
-                                    }
+                            }
+                        }
+
+                        if (!handled) {
+                            const int hit = P.list.hit_row(in.mouse_x, in.mouse_y, pc.scroll_top(),
+                                                           presets_ui::kTotalSlotCount);
+                            if (hit >= 0) {
+                                const bool is_dbl = (hit == st.presets_last_click_slot) &&
+                                                    (in.now_sec - st.presets_last_click_sec <= 0.38);
+                                st.presets_last_click_slot = hit;
+                                st.presets_last_click_sec = in.now_sec;
+                                pc.select_slot(hit, P.list.visible_rows);
+                                st.presets_subzone = 0;
+                                if (is_dbl) {
+                                    st.presets_last_click_slot = -1;
+                                    activate_selected_slot();
                                 }
-                                if (!handled) {
-                                    const int hit = P.list.hit_row(in.mouse_x, in.mouse_y, pc.scroll_top(),
-                                                                   static_cast<int>(pc.book().size()));
-                                    if (hit >= 0) {
-                                        pc.select_index(hit, P.list.visible_rows);
-                                        handled = true;
-                                    }
+                                handled = true;
+                            }
+                        }
+                    } else if (pc.phase() == presets_ui::PartyPresetPhase::SaveDialog) {
+                        if (ui::logic::point_in_rect(in.mouse_x, in.mouse_y, P.modal_name_box)) {
+                            pc.set_name_typing(true);
+                            update_typing = true;
+                            typing_active = true;
+                            handled = true;
+                        } else if (ui::logic::point_in_rect(in.mouse_x, in.mouse_y, P.modal_confirm_btn)) {
+                            pc.set_name_typing(false);
+                            update_typing = true;
+                            typing_active = false;
+                            pc.confirm_save_dialog(st.live_snap,
+                                                   guide::fitting::active_look(st.studio_fit.capture_team(store)),
+                                                   english);
+                            handled = true;
+                        } else if (ui::logic::point_in_rect(in.mouse_x, in.mouse_y, P.modal_cancel_btn)) {
+                            pc.cancel_or_back(st.live_snap);
+                            update_typing = true;
+                            typing_active = false;
+                            handled = true;
+                        } else {
+                            for (int i = 0; i < presets_ui::kPresetTagCount; ++i) {
+                                if (ui::logic::point_in_rect(in.mouse_x, in.mouse_y,
+                                                             P.modal_tag_pills[static_cast<size_t>(i)])) {
+                                    pc.select_draft_tag(static_cast<uint8_t>(i), english);
+                                    pc.set_modal_cursor(8);
+                                    update_typing = true;
+                                    typing_active = pc.is_typing();
+                                    handled = true;
+                                    break;
                                 }
                             }
-                        } else if (pc.phase() == presets_ui::PartyPresetPhase::ConfirmOverwrite) {
-                            if (ui::logic::point_in_rect(in.mouse_x, in.mouse_y, P.primary_btn)) {
-                                pc.save_current(st.live_snap,
-                                                guide::fitting::active_look(st.studio_fit.capture_team(store)), true);
+                        }
+                    } else if (pc.phase() == presets_ui::PartyPresetPhase::ConfirmDelete) {
+                        if (ui::logic::point_in_rect(in.mouse_x, in.mouse_y, P.modal_confirm_btn)) {
+                            pc.delete_selected();
+                            handled = true;
+                        } else if (ui::logic::point_in_rect(in.mouse_x, in.mouse_y, P.modal_cancel_btn)) {
+                            pc.cancel_or_back(st.live_snap);
+                            handled = true;
+                        }
+                    } else if (pc.phase() == presets_ui::PartyPresetPhase::Review) {
+                        for (int i = 0; i < 4; ++i) {
+                            if (ui::logic::point_in_rect(in.mouse_x, in.mouse_y,
+                                                         P.modal_scope_checks[static_cast<size_t>(i)])) {
+                                pc.toggle_scope(i);
+                                pc.set_modal_cursor(i);
+                                replan_load_modal();
                                 handled = true;
-                            } else if (ui::logic::point_in_rect(in.mouse_x, in.mouse_y, P.cancel_btn)) {
-                                pc.cancel_or_back(st.live_snap);
-                                handled = true;
+                                break;
                             }
-                        } else if (pc.phase() == presets_ui::PartyPresetPhase::ConfirmDelete) {
-                            if (ui::logic::point_in_rect(in.mouse_x, in.mouse_y, P.primary_btn)) {
-                                pc.delete_selected();
-                                handled = true;
-                            } else if (ui::logic::point_in_rect(in.mouse_x, in.mouse_y, P.cancel_btn)) {
-                                pc.cancel_or_back(st.live_snap);
-                                handled = true;
+                        }
+                        if (!handled) {
+                            for (int i = 0; i < 2; ++i) {
+                                if (ui::logic::point_in_rect(in.mouse_x, in.mouse_y,
+                                                             P.modal_consumable_checks[static_cast<size_t>(i)])) {
+                                    pc.toggle_consumable(i);
+                                    pc.set_modal_cursor(4 + i);
+                                    replan_load_modal();
+                                    handled = true;
+                                    break;
+                                }
                             }
-                        } else if (pc.phase() == presets_ui::PartyPresetPhase::Review ||
-                                   pc.phase() == presets_ui::PartyPresetPhase::SpendConfirm) {
-                            if (ui::logic::point_in_rect(in.mouse_x, in.mouse_y, P.primary_btn)) {
+                        }
+                        if (!handled && ui::logic::point_in_rect(in.mouse_x, in.mouse_y, P.modal_confirm_btn)) {
+                            preset_cmd = pc.confirm_review(st.live_snap, st.party_presets_gate, in.now_sec);
+                            handled = true;
+                        } else if (!handled && ui::logic::point_in_rect(in.mouse_x, in.mouse_y, P.modal_cancel_btn)) {
+                            preset_cmd = pc.cancel_or_back(st.live_snap);
+                            handled = true;
+                        }
+                    } else if (pc.phase() == presets_ui::PartyPresetPhase::SpendConfirm) {
+                        if (ui::logic::point_in_rect(in.mouse_x, in.mouse_y, P.modal_confirm_btn)) {
+                            preset_cmd = pc.confirm_review(st.live_snap, st.party_presets_gate, in.now_sec);
+                            handled = true;
+                        } else if (ui::logic::point_in_rect(in.mouse_x, in.mouse_y, P.modal_cancel_btn)) {
+                            preset_cmd = pc.cancel_or_back(st.live_snap);
+                            handled = true;
+                        }
+                    } else if (pc.phase() == presets_ui::PartyPresetPhase::Running) {
+                        if (ui::logic::point_in_rect(in.mouse_x, in.mouse_y, P.modal_cancel_btn)) {
+                            preset_cmd = pc.cancel_or_back(st.live_snap);
+                            handled = true;
+                        }
+                    } else if (pc.phase() == presets_ui::PartyPresetPhase::Report) {
+                        if (ui::logic::point_in_rect(in.mouse_x, in.mouse_y, P.modal_confirm_btn)) {
+                            pc.cancel_or_back(st.live_snap);
+                            handled = true;
+                        }
+                    }
+                    if (handled) {
+                        st.ctrl.set_focus_zone(shell::FocusZone::Content);
+                        cmd.kind = shell::CommandKind::Consumed;
+                    }
+                } else if (pc.is_modal()) {
+                    if (pc.phase() == presets_ui::PartyPresetPhase::SaveDialog) {
+                        if (e.toggle_pure_view) {  // [H] toggles custom name typing
+                            pc.set_name_typing(!pc.is_typing());
+                            update_typing = true;
+                            typing_active = pc.is_typing();
+                        } else if (pc.is_typing()) {
+                            if (in.cancel || in.confirm) {
+                                pc.set_name_typing(false);
+                                update_typing = true;
+                                typing_active = false;
+                                if (in.confirm) pc.set_modal_cursor(8);
+                            }
+                        } else {
+                            int cur = std::clamp(pc.modal_cursor(), 0, 9);
+                            if (in.cancel) {
+                                pc.cancel_or_back(st.live_snap);
+                                update_typing = true;
+                                typing_active = false;
+                            } else if (in.left) {
+                                if (cur < 8) cur = (cur / 4) * 4 + ((cur % 4) + 3) % 4;
+                                else cur = (cur == 9) ? 8 : 9;
+                                pc.set_modal_cursor(cur);
+                            } else if (in.right) {
+                                if (cur < 8) cur = (cur / 4) * 4 + ((cur % 4) + 1) % 4;
+                                else cur = (cur == 8) ? 9 : 8;
+                                pc.set_modal_cursor(cur);
+                            } else if (in.up) {
+                                if (cur >= 8) cur = (cur == 8) ? 4 : 6;
+                                else if (cur >= 4) cur -= 4;
+                                pc.set_modal_cursor(cur);
+                            } else if (in.down) {
+                                if (cur < 4) cur += 4;
+                                else if (cur < 8) cur = (cur < 6) ? 8 : 9;
+                                pc.set_modal_cursor(cur);
+                            } else if (in.confirm) {
+                                if (cur < 8) {
+                                    pc.select_draft_tag(static_cast<uint8_t>(cur), english);
+                                    update_typing = true;
+                                    typing_active = pc.is_typing();
+                                    if (!pc.is_typing()) pc.set_modal_cursor(8);
+                                } else if (cur == 8) {
+                                    pc.confirm_save_dialog(st.live_snap,
+                                                           guide::fitting::active_look(st.studio_fit.capture_team(store)),
+                                                           english);
+                                    update_typing = true;
+                                    typing_active = false;
+                                } else {
+                                    pc.cancel_or_back(st.live_snap);
+                                    update_typing = true;
+                                    typing_active = false;
+                                }
+                            }
+                        }
+                    } else if (pc.phase() == presets_ui::PartyPresetPhase::Review) {
+                        int cur = std::clamp(pc.modal_cursor(), 0, 7);
+                        if (in.cancel) {
+                            preset_cmd = pc.cancel_or_back(st.live_snap);
+                        } else if (std::fabs(in.mouse_wheel_y) > 0.001f) {
+                            pc.scroll_detail(in.mouse_wheel_y < 0.f ? 1 : -1, 64, P.modal_list.visible_rows);
+                        } else if (in.left) {
+                            if (cur % 2 == 1) pc.set_modal_cursor(cur - 1);
+                        } else if (in.right) {
+                            if (cur % 2 == 0) pc.set_modal_cursor(cur + 1);
+                        } else if (in.up) {
+                            if (cur >= 2) pc.set_modal_cursor(cur - 2);
+                        } else if (in.down) {
+                            if (cur + 2 <= 7) pc.set_modal_cursor(cur + 2);
+                        } else if (in.confirm) {
+                            if (cur < 4) {
+                                pc.toggle_scope(cur);
+                                replan_load_modal();
+                            } else if (cur < 6) {
+                                pc.toggle_consumable(cur - 4);
+                                replan_load_modal();
+                            } else if (cur == 6) {
                                 preset_cmd = pc.confirm_review(st.live_snap, st.party_presets_gate, in.now_sec);
-                                handled = true;
-                            } else if (ui::logic::point_in_rect(in.mouse_x, in.mouse_y, P.cancel_btn)) {
+                            } else {
                                 preset_cmd = pc.cancel_or_back(st.live_snap);
-                                handled = true;
-                            }
-                        } else if (pc.phase() == presets_ui::PartyPresetPhase::Running) {
-                            if (ui::logic::point_in_rect(in.mouse_x, in.mouse_y, P.cancel_btn)) {
-                                preset_cmd = pc.cancel_or_back(st.live_snap);
-                                handled = true;
-                            }
-                        } else if (pc.phase() == presets_ui::PartyPresetPhase::Report) {
-                            if (ui::logic::point_in_rect(in.mouse_x, in.mouse_y, P.primary_btn)) {
-                                pc.cancel_or_back(st.live_snap);
-                                handled = true;
                             }
                         }
-                        if (handled) {
-                            st.ctrl.set_focus_zone(shell::FocusZone::Content);
-                            cmd.kind = shell::CommandKind::Consumed;
-                        }
-                    } else if (pc.is_modal()) {
+                    } else {
                         if (in.cancel) {
                             preset_cmd = pc.cancel_or_back(st.live_snap);
                         } else if (in.confirm) {
-                            if (pc.phase() == presets_ui::PartyPresetPhase::ConfirmOverwrite) {
-                                pc.save_current(st.live_snap,
-                                                guide::fitting::active_look(st.studio_fit.capture_team(store)), true);
-                            } else if (pc.phase() == presets_ui::PartyPresetPhase::ConfirmDelete) {
+                            if (pc.phase() == presets_ui::PartyPresetPhase::ConfirmDelete) {
                                 pc.delete_selected();
-                            } else if (pc.phase() == presets_ui::PartyPresetPhase::Review ||
-                                       pc.phase() == presets_ui::PartyPresetPhase::SpendConfirm) {
+                            } else if (pc.phase() == presets_ui::PartyPresetPhase::SpendConfirm) {
                                 preset_cmd = pc.confirm_review(st.live_snap, st.party_presets_gate, in.now_sec);
                             } else if (pc.phase() == presets_ui::PartyPresetPhase::Report) {
                                 pc.cancel_or_back(st.live_snap);
                             }
                         } else if (in.up || in.down || std::fabs(in.mouse_wheel_y) > 0.001f) {
                             const int step = (in.down || in.mouse_wheel_y < 0.f) ? 1 : -1;
-                            pc.scroll_detail(step, 64, P.detail_list.visible_rows);
-                        }
-                        cmd.kind = shell::CommandKind::Consumed;
-                    } else {
-                        if (st.presets_subzone == 1) {
-                            if (in.left) { st.presets_sub_cursor = (st.presets_sub_cursor + 3) % 4; cmd.kind = shell::CommandKind::Consumed; }
-                            else if (in.right) { st.presets_sub_cursor = (st.presets_sub_cursor + 1) % 4; cmd.kind = shell::CommandKind::Consumed; }
-                            else if (in.down || in.cancel) { st.presets_subzone = 0; cmd.kind = shell::CommandKind::Consumed; }
-                            else if (in.confirm) {
-                                if (st.presets_sub_cursor == 0) pc.save_current(st.live_snap, guide::fitting::active_look(st.studio_fit.capture_team(store)), false);
-                                else if (st.presets_sub_cursor == 1) pc.begin_confirm_overwrite();
-                                else if (st.presets_sub_cursor == 2) pc.duplicate_selected();
-                                else pc.begin_confirm_delete();
-                                cmd.kind = shell::CommandKind::Consumed;
-                            } else if (in.up) { cmd.kind = shell::CommandKind::Consumed; }
-                        } else if (st.presets_subzone == 2) {
-                            // 2-col x 4-row grid: 0..3 scope pills, 4=primary, 5=cancel/rail, 6=pouch, 7=chip
-                            int cur = std::clamp(st.presets_sub_cursor, 0, 7);
-                            if (in.cancel) { st.presets_subzone = 0; cmd.kind = shell::CommandKind::Consumed; }
-                            else if (in.left) {
-                                if (cur % 2 == 0) st.presets_subzone = 0;
-                                else st.presets_sub_cursor = cur - 1;
-                                cmd.kind = shell::CommandKind::Consumed;
-                            } else if (in.right) {
-                                if (cur % 2 == 0) st.presets_sub_cursor = cur + 1;
-                                cmd.kind = shell::CommandKind::Consumed;
-                            } else if (in.up) {
-                                if (cur >= 2) st.presets_sub_cursor = cur - 2;
-                                cmd.kind = shell::CommandKind::Consumed;
-                            } else if (in.down) {
-                                if (cur + 2 <= 7) st.presets_sub_cursor = cur + 2;
-                                cmd.kind = shell::CommandKind::Consumed;
-                            } else if (in.confirm) {
-                                if (cur < 4) pc.toggle_scope(cur);
-                                else if (cur == 4) begin_scoped();
-                                else if (cur == 5) { st.presets_subzone = 0; st.ctrl.set_focus_zone(shell::FocusZone::LeftRail); }
-                                else if (cur == 6 && store.loaded) pc.begin_consumables_review(st.live_snap, store.index, st.party_presets_gate, true, false, in.now_sec);
-                                else if (cur == 7 && store.loaded) pc.begin_consumables_review(st.live_snap, store.index, st.party_presets_gate, false, true, in.now_sec);
-                                cmd.kind = shell::CommandKind::Consumed;
-                            }
-                        } else {
-                            if (in.up && (pc.book().empty() || pc.selected() <= 0)) {
-                                st.presets_subzone = 1;
-                                st.presets_sub_cursor = 0;
-                                cmd.kind = shell::CommandKind::Consumed;
-                            } else if (in.right) {
-                                st.presets_subzone = 2;
-                                st.presets_sub_cursor = 0;
-                                cmd.kind = shell::CommandKind::Consumed;
-                            } else if (in.up || in.down || std::fabs(in.mouse_wheel_y) > 0.001f) {
-                                const int step = (in.down || in.mouse_wheel_y < 0.f) ? 1 : -1;
-                                if (pc.show_gear_detail() && in.mouse_in_safe &&
-                                    ui::logic::point_in_rect(in.mouse_x, in.mouse_y, P.detail_list.viewport)) {
-                                    pc.scroll_detail(step, 96, P.detail_list.visible_rows);
-                                } else {
-                                    pc.select_index(pc.selected() + step, P.list.visible_rows);
-                                }
-                                cmd.kind = shell::CommandKind::Consumed;
-                            } else if (in.confirm && !pc.book().empty()) {
-                                begin_scoped();
-                                cmd.kind = shell::CommandKind::Consumed;
-                            } else if (in.action_y) {
-                                pc.save_current(st.live_snap,
-                                                guide::fitting::active_look(st.studio_fit.capture_team(store)), false);
-                                cmd.kind = shell::CommandKind::Consumed;
-                            }
+                            pc.scroll_detail(step, 64, P.modal_list.visible_rows);
                         }
                     }
-                } else if (cmd.kind == shell::CommandKind::None &&
-                           st.presets_subtab == presets_ui::PresetsSubTab::TeamLoadouts) {
-                    auto& lc = st.loadout_ctrl;
-                    static const std::vector<::alvis::loadout::EquippedSlot> kEmptyEq{};
-                    static const ::alvis::bag::Holdings kEmptyStock{};
-                    const auto& eq = st.bag_snap.equipped_slots ? *st.bag_snap.equipped_slots : kEmptyEq;
-                    const auto& stk = st.bag_snap.stock ? *st.bag_snap.stock : kEmptyStock;
-                    const int n_presets = static_cast<int>(st.bag_snap.presets.size());
-                    lc.select_index(lc.selected(), n_presets, P.list.visible_rows);
-
-                    if (in.mouse_click && in.mouse_in_safe) {
-                        bool handled = false;
-                        if (!lc.is_modal()) {
-                            if (ui::logic::point_in_rect(in.mouse_x, in.mouse_y, P.save_new_btn)) {
-                                loadout_cmd = presets_ui::LoadoutCommand{presets_ui::LoadoutCommand::Kind::SaveNew, lc.selected(), {}, {}};
-                                handled = true;
-                            } else if (ui::logic::point_in_rect(in.mouse_x, in.mouse_y, P.overwrite_btn)) {
-                                loadout_cmd = presets_ui::LoadoutCommand{presets_ui::LoadoutCommand::Kind::OverwriteSelected, lc.selected(), {}, {}};
-                                handled = true;
-                            } else if (ui::logic::point_in_rect(in.mouse_x, in.mouse_y, P.del_btn)) {
-                                loadout_cmd = presets_ui::LoadoutCommand{presets_ui::LoadoutCommand::Kind::DeleteSelected, lc.selected(), {}, {}};
-                                handled = true;
-                            } else if (ui::logic::point_in_rect(in.mouse_x, in.mouse_y, P.dup_or_undo_btn) ||
-                                       ui::logic::point_in_rect(in.mouse_x, in.mouse_y, P.cancel_btn)) {
-                                lc.stage_undo(st.bag_snap.epoch, st.bag_snap.ready, st.bag_snap.undo_loadout, eq, stk, in.now_sec);
-                                handled = true;
-                            } else if (ui::logic::point_in_rect(in.mouse_x, in.mouse_y, P.primary_btn)) {
-                                lc.stage_apply(st.bag_snap.epoch, st.bag_snap.ready, st.bag_snap.presets, eq, stk, in.now_sec);
-                                handled = true;
-                            } else {
-                                const int hit = P.list.hit_row(in.mouse_x, in.mouse_y, lc.scroll_top(), n_presets);
-                                if (hit >= 0) {
-                                    lc.select_index(hit, n_presets, P.list.visible_rows);
-                                    handled = true;
-                                }
+                    cmd.kind = shell::CommandKind::Consumed;
+                } else {
+                    const bool is_auto = (pc.selected_slot() == presets_ui::kAutoBackupSlot);
+                    if (st.presets_subzone == 1) {
+                        const int max_act = (pc.selected_occupied() && !is_auto) ? 4 : 0;
+                        int cur = std::clamp(st.presets_sub_cursor, 0, max_act);
+                        if (in.cancel) {
+                            st.presets_subzone = 0;
+                            cmd.kind = shell::CommandKind::Consumed;
+                        } else if (in.left) {
+                            if (cur == 0) st.presets_subzone = 0;
+                            else st.presets_sub_cursor = cur - 1;
+                            cmd.kind = shell::CommandKind::Consumed;
+                        } else if (in.right) {
+                            if (cur < max_act) st.presets_sub_cursor = cur + 1;
+                            cmd.kind = shell::CommandKind::Consumed;
+                        } else if (in.confirm) {
+                            if (!pc.selected_occupied()) {
+                                activate_selected_slot();
+                            } else if (is_auto || cur == 0) {
+                                open_load_modal();
+                            } else if (cur == 1) {
+                                pc.open_save_dialog(presets_ui::SaveDialogMode::Overwrite, english);
+                            } else if (cur == 2) {
+                                pc.open_save_dialog(presets_ui::SaveDialogMode::Rename, english);
+                            } else if (cur == 3) {
+                                pc.toggle_lock_selected();
+                            } else if (cur == 4) {
+                                pc.begin_confirm_delete();
                             }
-                        } else {
-                            if (ui::logic::point_in_rect(in.mouse_x, in.mouse_y, P.primary_btn)) {
-                                loadout_cmd = lc.confirm_staged(st.bag_snap.epoch, st.bag_snap.ready, in.now_sec);
-                                handled = true;
-                            } else if (ui::logic::point_in_rect(in.mouse_x, in.mouse_y, P.cancel_btn)) {
-                                lc.cancel();
-                                handled = true;
-                            }
-                        }
-                        if (handled) {
-                            st.ctrl.set_focus_zone(shell::FocusZone::Content);
                             cmd.kind = shell::CommandKind::Consumed;
                         }
-                    } else if (lc.is_modal()) {
-                        if (in.cancel) lc.cancel();
-                        else if (in.confirm) loadout_cmd = lc.confirm_staged(st.bag_snap.epoch, st.bag_snap.ready, in.now_sec);
-                        cmd.kind = shell::CommandKind::Consumed;
                     } else {
-                        if (st.presets_subzone == 1) {
-                            if (in.left) { st.presets_sub_cursor = (st.presets_sub_cursor + 3) % 4; cmd.kind = shell::CommandKind::Consumed; }
-                            else if (in.right) { st.presets_sub_cursor = (st.presets_sub_cursor + 1) % 4; cmd.kind = shell::CommandKind::Consumed; }
-                            else if (in.down || in.cancel) { st.presets_subzone = 0; cmd.kind = shell::CommandKind::Consumed; }
-                            else if (in.confirm) {
-                                if (st.presets_sub_cursor == 0) loadout_cmd = presets_ui::LoadoutCommand{presets_ui::LoadoutCommand::Kind::SaveNew, lc.selected(), {}, {}};
-                                else if (st.presets_sub_cursor == 1) loadout_cmd = presets_ui::LoadoutCommand{presets_ui::LoadoutCommand::Kind::OverwriteSelected, lc.selected(), {}, {}};
-                                else if (st.presets_sub_cursor == 2) lc.stage_undo(st.bag_snap.epoch, st.bag_snap.ready, st.bag_snap.undo_loadout, eq, stk, in.now_sec);
-                                else loadout_cmd = presets_ui::LoadoutCommand{presets_ui::LoadoutCommand::Kind::DeleteSelected, lc.selected(), {}, {}};
-                                cmd.kind = shell::CommandKind::Consumed;
-                            } else if (in.up) { cmd.kind = shell::CommandKind::Consumed; }
-                        } else if (st.presets_subzone == 2) {
-                            int cur = std::clamp(st.presets_sub_cursor, 0, 1);
-                            if (in.cancel) { st.presets_subzone = 0; cmd.kind = shell::CommandKind::Consumed; }
-                            else if (in.left) {
-                                if (cur == 0) st.presets_subzone = 0;
-                                else st.presets_sub_cursor = 0;
-                                cmd.kind = shell::CommandKind::Consumed;
-                            } else if (in.right) {
-                                st.presets_sub_cursor = 1;
-                                cmd.kind = shell::CommandKind::Consumed;
-                            } else if (in.confirm) {
-                                if (cur == 0) lc.stage_apply(st.bag_snap.epoch, st.bag_snap.ready, st.bag_snap.presets, eq, stk, in.now_sec);
-                                else lc.stage_undo(st.bag_snap.epoch, st.bag_snap.ready, st.bag_snap.undo_loadout, eq, stk, in.now_sec);
-                                cmd.kind = shell::CommandKind::Consumed;
-                            } else if (in.up || in.down) {
-                                lc.scroll_diff(in.down ? 1 : -1, 128, P.detail_list.visible_rows);
-                                cmd.kind = shell::CommandKind::Consumed;
+                        if (in.right) {
+                            st.presets_subzone = 1;
+                            st.presets_sub_cursor = 0;
+                            cmd.kind = shell::CommandKind::Consumed;
+                        } else if (in.up || in.down || std::fabs(in.mouse_wheel_y) > 0.001f) {
+                            const int step = (in.down || in.mouse_wheel_y < 0.f) ? 1 : -1;
+                            if (pc.show_gear_detail() && in.mouse_in_safe &&
+                                ui::logic::point_in_rect(in.mouse_x, in.mouse_y, P.detail_list.viewport)) {
+                                pc.scroll_detail(step, 96, P.detail_list.visible_rows);
+                            } else {
+                                pc.select_slot(pc.selected_slot() + step, P.list.visible_rows);
                             }
-                        } else {
-                            if (in.up && (n_presets == 0 || lc.selected() <= 0)) {
-                                st.presets_subzone = 1;
-                                st.presets_sub_cursor = 0;
-                                cmd.kind = shell::CommandKind::Consumed;
-                            } else if (in.right) {
-                                st.presets_subzone = 2;
-                                st.presets_sub_cursor = 0;
-                                cmd.kind = shell::CommandKind::Consumed;
-                            } else if (in.up || in.down || std::fabs(in.mouse_wheel_y) > 0.001f) {
-                                const int step = (in.down || in.mouse_wheel_y < 0.f) ? 1 : -1;
-                                if (in.mouse_in_safe && ui::logic::point_in_rect(in.mouse_x, in.mouse_y, P.detail_list.viewport)) {
-                                    lc.scroll_diff(step, 128, P.detail_list.visible_rows);
-                                } else {
-                                    lc.select_index(lc.selected() + step, n_presets, P.list.visible_rows);
-                                }
-                                cmd.kind = shell::CommandKind::Consumed;
-                            } else if (in.confirm) {
-                                lc.stage_apply(st.bag_snap.epoch, st.bag_snap.ready, st.bag_snap.presets, eq, stk, in.now_sec);
-                                cmd.kind = shell::CommandKind::Consumed;
-                            } else if (in.action_y) {
-                                lc.stage_undo(st.bag_snap.epoch, st.bag_snap.ready, st.bag_snap.undo_loadout, eq, stk, in.now_sec);
-                                cmd.kind = shell::CommandKind::Consumed;
+                            cmd.kind = shell::CommandKind::Consumed;
+                        } else if (in.confirm) {
+                            activate_selected_slot();
+                            cmd.kind = shell::CommandKind::Consumed;
+                        } else if (in.action_x) {
+                            if (pc.selected_occupied() && !is_auto) {
+                                pc.open_save_dialog(presets_ui::SaveDialogMode::Overwrite, english);
                             }
+                            cmd.kind = shell::CommandKind::Consumed;
+                        } else if (in.action_y) {
+                            if (pc.selected_occupied() && !is_auto) {
+                                pc.open_save_dialog(presets_ui::SaveDialogMode::Rename, english);
+                            } else if (!pc.selected_occupied() && !is_auto) {
+                                pc.open_save_dialog(presets_ui::SaveDialogMode::SaveNew, english);
+                            }
+                            cmd.kind = shell::CommandKind::Consumed;
                         }
                     }
                 }
@@ -3638,8 +3659,7 @@ void register_shell_module() {
                         if (in.mouse_click) st.ctrl.set_focus_zone(shell::FocusZone::Content);
                     }
                     update_bridge = true;
-                    bridge_presets = (next_sec == shell::Section::Presets &&
-                                      st.presets_subtab == presets_ui::PresetsSubTab::PartyPresets) ||
+                    bridge_presets = (next_sec == shell::Section::Presets) ||
                                      st.party_presets_ctrl.is_running();
                     bridge_active = (next_sec == shell::Section::Party || next_sec == shell::Section::Character ||
                                      next_sec == shell::Section::Presets) ||
@@ -3827,8 +3847,13 @@ void register_shell_module() {
             if (preset_cmd->kind == K::ApplyLookOnly) {
                 auto& st = mod();
                 std::lock_guard<std::mutex> lock(st.mu);
+                const auto& store = guide::shared_codex_store();
+                if (st.party_presets_ctrl.selected_slot() >= 1 && store.loaded) {
+                    st.party_presets_ctrl.capture_auto_backup(
+                        st.live_snap, guide::fitting::active_look(st.studio_fit.capture_team(store)));
+                }
                 st.party_presets_ctrl.note_submit_started(formation::Result::Applied, 0);
-                finish_preset_look_locked(st, guide::shared_codex_store());
+                finish_preset_look_locked(st, store);
                 return true;
             }
             if (preset_cmd->kind == K::SubmitRestore || preset_cmd->kind == K::SubmitConsumables) {
@@ -3836,6 +3861,11 @@ void register_shell_module() {
                 {
                     auto& st = mod();
                     std::lock_guard<std::mutex> lock(st.mu);
+                    const auto& store = guide::shared_codex_store();
+                    if (st.party_presets_ctrl.selected_slot() >= 1 && store.loaded) {
+                        st.party_presets_ctrl.capture_auto_backup(
+                            st.live_snap, guide::fitting::active_look(st.studio_fit.capture_team(store)));
+                    }
                     plan_copy = st.party_presets_ctrl.plan();
                 }
                 const auto prog = xc2::inventory::submit_restore(plan_copy, preset_cmd->allow_consumption);
