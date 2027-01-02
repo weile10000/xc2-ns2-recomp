@@ -3188,4 +3188,25 @@ void draw_gear_drawer(const nxrt::gfx::CanvasBuildCtx &c, nxrt::gfx::RectF box, 
     std::lock_guard lock(browser_mutex);
     browser.draw_drawer(c, box, scale, alpha, owner_id, is_driver, owner_name);
 }
+GearCatalogSnapshot gear_snapshot() {
+    std::lock_guard lock(browser_mutex);
+    browser.ensure_drawer_loaded();
+    browser.tick();
+    GearCatalogSnapshot out{};
+    out.ready = (browser.gate == Gate::Ready);
+    out.catalog_ready = !browser.db.items.empty();
+    out.epoch = browser.epoch;
+    if (out.catalog_ready) {
+        out.catalog = std::make_shared<const alvis::bag::Catalog>(browser.db.items);
+    }
+    out.stock = browser.stock;
+    out.equipped_slots = browser.equipped_slots;
+    return out;
+}
+bool submit_single_gear_slot(uint32_t owner_id, bool is_driver, uint8_t slot_idx, uint32_t target_item_id) {
+    std::lock_guard lock(browser_mutex);
+    browser.ensure_drawer_loaded();
+    browser.tick();
+    return browser.submit_single_slot_swap(owner_id, is_driver, slot_idx, target_item_id);
+}
 } // namespace xc2::inventory

@@ -160,7 +160,7 @@ inline void draw_blades_subview(const nxrt::gfx::CanvasBuildCtx& c, const Rect2D
                                 const guide::world::Index* db, const std::vector<guide::blades::Row>& rows,
                                 const std::vector<BladeActionOption>& actions, double now_sec, bool en,
                                 const ui::WilayAtlas* face, const ui::WilayAtlas* mnu_face,
-                                bool live_model_active = false) {
+                                uint64_t studio_tex_handle = 0) {
     const auto B = compute_blades_layout(body, sc, compact);
     const float pad = (compact ? 14.f : 20.f) * sc;
     const uint16_t did = edit.active_driver();
@@ -385,8 +385,26 @@ inline void draw_blades_subview(const nxrt::gfx::CanvasBuildCtx& c, const Rect2D
     }
 
     // Right Region — Scheme A Browse Mode:
-    // Upper transparent 3D model stage (no solid dark box; live 3D Blade model connects in P5-4).
-    if (!live_model_active) {
+    // Upper transparent 3D model stage (no solid dark box; live 3D Blade model composites directly over twilight clouds).
+    if (studio_tex_handle) {
+        const float cx = B.stage_rect.x + B.stage_rect.w * 0.5f;
+        const float dim = (std::min)(B.stage_rect.w * 0.98f, B.stage_rect.h * 1.18f);
+        nxrt::gfx::SdfDrawParams p{};
+        p.mode = nxrt::gfx::SdfMode::ChamferTex;
+        p.x = cx - dim * 0.5f;
+        p.y = B.stage_rect.y + (B.stage_rect.h - dim) * 0.42f;
+        p.w = dim;
+        p.h = dim;
+        p.bevel_px = 0.f;
+        p.border_px = 0.f;
+        p.border_rgba = 0u;
+        p.glow_softness_px = 0.f;
+        p.alpha = alpha;
+        p.u0 = 0.f; p.v0 = 0.f; p.u1 = 1.f; p.v1 = 1.f;
+        p.fill_rgba0 = 0xFFFFFFFFu;
+        p.fill_rgba1 = 0xFFFFFFFFu;
+        c.emit_sdf(p, studio_tex_handle);
+    } else {
         const float cx = B.stage_rect.x + B.stage_rect.w * 0.5f;
         const float cy = B.stage_rect.y + B.stage_rect.h * 0.46f;
         const float r_outer = (std::min)(B.stage_rect.w, B.stage_rect.h) * 0.37f;
@@ -401,7 +419,7 @@ inline void draw_blades_subview(const nxrt::gfx::CanvasBuildCtx& c, const Rect2D
         theme::draw_portrait(c, face, mnu_face, r.id, {cx - hsz * 0.5f, cy - hsz * 0.5f, hsz, hsz},
                              sc, alpha, detail::elem_col(r.element));
 
-        const char* st_tag = en ? "Live 3D Blade Stage · Shared Viewport (P5-4)" : "实时 3D 异刃舞台 · P5-4 共享视口接入";
+        const char* st_tag = en ? "Live 3D Blade Stage · Loading" : "实时 3D 异刃舞台 · 模型加载中";
         float stw = 0.f, sth = 0.f;
         c.measure_text(12.5f * sc, st_tag, &stw, &sth);
         c.text(cx - stw * 0.5f, B.stage_rect.y + B.stage_rect.h - sth - 6.f * sc, 12.5f * sc,

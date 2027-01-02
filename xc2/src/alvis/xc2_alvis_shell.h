@@ -3,6 +3,7 @@
 #pragma once
 
 #include "alvis/xc2_alvis_blades_logic.h"
+#include "alvis/xc2_alvis_character_view.h"
 #include "alvis/xc2_alvis_party_logic.h"
 #include "alvis/xc2_alvis_shell_logic.h"
 #include "nxrt/overlay_canvas.h"
@@ -27,6 +28,9 @@ struct ShellRenderBundle {
     const guide::field::Report* field_report = nullptr;
     const std::vector<uint32_t>* field_skill_ids = nullptr;
     const std::vector<guide::FieldLink>* field_links = nullptr;
+    const character_ui::CharacterController* char_ctrl = nullptr;
+    const character_ui::CharacterViewData* char_data = nullptr;
+    uint64_t blade_studio_tex = 0;
     double now_sec = 0.0;
 };
 

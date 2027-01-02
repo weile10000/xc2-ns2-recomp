@@ -4,8 +4,12 @@
 #include "xc2_replacement.h"
 #include "xc2_driver_arts.h"
 #include "xc2_party_formation.h"
+#include "alvis/inventory.h"
+#include "alvis/loadout.h"
 #include <filesystem>
 #include <functional>
+#include <memory>
+#include <vector>
 #include "nxrt/abi.h"
 #include "ui/xc2_quick_hub.h"
 
@@ -44,4 +48,16 @@ bool input_gear_drawer(const ui::HubInputEvent &e, nxrt::gfx::RectF box, float s
                        uint32_t owner_id, bool is_driver);
 void draw_gear_drawer(const nxrt::gfx::CanvasBuildCtx &c, nxrt::gfx::RectF box, float scale,
                       float alpha, uint32_t owner_id, bool is_driver, const std::string &owner_name);
+
+// Shared read-only gear catalog/stock/equipped snapshot and single-slot swap submit for Alvis P5 Character view.
+struct GearCatalogSnapshot {
+    bool ready = false;
+    bool catalog_ready = false;
+    uint64_t epoch = 0;
+    std::shared_ptr<const ::alvis::bag::Catalog> catalog;
+    std::shared_ptr<const ::alvis::bag::Holdings> stock;
+    std::shared_ptr<const std::vector<::alvis::loadout::EquippedSlot>> equipped_slots;
+};
+GearCatalogSnapshot gear_snapshot();
+bool submit_single_gear_slot(uint32_t owner_id, bool is_driver, uint8_t slot_idx, uint32_t target_item_id);
 } // namespace xc2::inventory

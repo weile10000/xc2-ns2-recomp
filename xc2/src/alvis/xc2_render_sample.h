@@ -747,11 +747,316 @@ inline int render_p53b_sample(nxrt::gfx::Device& device, nxrt::gfx::Renderer& re
     return ok ? 0 : 4;
 }
 
+inline int render_p54_sample(nxrt::gfx::Device& device, nxrt::gfx::Renderer& renderer) {
+    const char* root = std::getenv("NXRT_FS_ROMFS");
+    if (!root || !*root) return 2;
+    nxrt::play::StartOptions opts{};
+    opts.device = &device;
+    opts.renderer = &renderer;
+    if (!nxrt::play::start(opts)) return 3;
+    nav::mesh_init(root);
+    studio::init();
+    studio::set_active(true);
+    studio::set_subject_only(true);
+    studio::set_studio_theme(studio::StudioTheme::CloudSea);
+    studio::set_viewport_aspect(1.f);
+
+    std::vector<uint8_t> common;
+    nav::ArchiveTable dr, bl;
+    if (!nav::read_archive_file("/bdat/common.bdat", common) || !dr.load(common, "CHR_Dr") ||
+        !bl.load(common, "CHR_Bl")) {
+        studio::set_subject_only(false);
+        studio::shutdown();
+        nav::mesh_shutdown();
+        nxrt::play::stop();
+        nxrt::play::release_overlay();
+        return 5;
+    }
+
+    codex::LiveProgressSnapshot snap{};
+    snap.valid = true;
+    snap.in_game = true;
+    snap.chapter = 8;
+    snap.unlocked_slots = 3;
+    snap.roster.unlocked = 3;
+    snap.roster.scenario = 8000;
+    snap.roster.leader_kind = 3;
+    snap.roster.leader_id = 1;
+    snap.roster.control = {1, 2, 3};
+    snap.roster.members = {1, 2, 4, 6, 3, 0, 0, 0, 0, 0};
+    snap.roster.gear[1].blades = {1001, 0, 1008, 1002, 0};
+    snap.roster.gear[1].bonded = {1, 0, 1, 1, 0};
+    snap.roster.gear[2].blades = {1004, 0, 0, 0, 0};
+    snap.roster.gear[2].bonded = {2, 0, 0, 0, 0};
+    snap.roster.gear[4].blades = {1005, 1006, 1007, 0, 0};
+    snap.roster.gear[6].blades = {1009, 1014, 0, 0, 0};
+    snap.roster.gear[3].blades = {1010, 0, 0, 0, 0};
+    snap.driver_status[1].level = 84;
+    snap.driver_status[1].base_stats = {6480, 426, 318, 294, 272, 245};
+    snap.driver_status[1].blades = {1001, 0, 1008};
+    snap.driver_status[1].lead_blade = 1001;
+    snap.driver_status[1].arts[1] = {10, 0, 0};
+
+    auto add_bl = [&](uint16_t id, uint16_t bond, uint16_t own, uint8_t elem, uint8_t wt, uint8_t state = 1,
+                      uint16_t fsk = 0, uint8_t flv = 0) {
+        auto& bs = snap.blade_status[id];
+        bs.state = state; bs.bonded_driver = bond; bs.owner_driver = own;
+        bs.element = elem; bs.weapon_type = wt; bs.hana_element = elem; bs.hana_role = 2;
+        if (fsk) bs.field_skills[0] = {fsk, flv};
+        const uint16_t idx = static_cast<uint16_t>(id - (id >= 1014 && id <= 1189 ? 994 : 1001));
+        snap.roster.records.push_back({id, state, bond, own, idx, 0, 0, wt});
+    };
+    add_bl(1001, 1, 1, 1, 1, 1, 1, 3);
+    snap.blade_status[1001].field_skills[1] = {5, 3};
+    add_bl(1008, 1, 1, 3, 1, 1, 3, 3);
+    add_bl(1024, 1, 0, 2, 1, 1, 2, 2);
+    snap.blade_status[1024].field_skills[1] = {5, 1};
+    add_bl(1015, 1, 0, 6, 4, 1, 4, 2);
+    add_bl(1029, 2, 0, 6, 2, 2, 4, 3);
+
+    guide::world::Index db{};
+    auto add_bn = [&](uint16_t id, const char* zh, const char* en) {
+        guide::world::BladeEntry e{}; e.id = id; e.name = {zh, en}; db.showcase.blades.push_back(std::move(e));
+    };
+    add_bn(1001, "焰", "Pyra"); add_bn(1008, "朱雀", "Roc"); add_bn(1024, "水分", "Praxis");
+    add_bn(1015, "红莲", "Godfrey"); add_bn(1029, "七冰", "Ursula");
+    db.driver_classes[{0, 1, 1}] = {"大师攻击者", "Master Attacker"};
+    db.weapon_roles = {{1, 1}, {2, 3}, {3, 2}, {4, 2}};
+    db.wpn_type_names[1] = {"圣杯之剑 / 长枪", "Aegis / Megalance"};
+    db.art_details[10].combo_mask = 1u << 0;
+    db.field_names[1] = {"火属性之力", "Fire Mastery"};
+    db.field_names[2] = {"水属性之力", "Water Mastery"};
+    db.field_names[3] = {"风属性之力", "Wind Mastery"};
+    db.field_names[4] = {"冰属性之力", "Ice Mastery"};
+    db.field_names[5] = {"怪力", "Superstrength"};
+
+    const auto vm = shell::build_party_view_model_with_names(snap, [&](uint16_t bid, bool en) {
+        return blades_ui::detail::resolve_blade_name(&db, snap, bid, en);
+    });
+
+    // Character View Data for Rex (Driver Overview + Accessory Compare) and Pyra (Blade Detail + Aux Core Inline Sub-List)
+    character_ui::CharacterController cctrl{};
+    character_ui::CharacterViewData cdata{};
+    cdata.party_drivers = {1, 2, 4, 6, 3};
+    cdata.driver_id = 1;
+    cdata.driver_level = 84;
+    cdata.driver_class_zh = "大师攻击者";
+    cdata.driver_class_en = "Master Attacker";
+    cdata.driver_stats = snap.driver_status[1].base_stats;
+    cdata.engaged_blades = {1001, 0, 1008};
+    cdata.unlocked_blade_slots = 3;
+    cdata.lead_blade_slot = 0;
+    cdata.accessories[0] = {2001, true, 3, 4, "力量腰带", "Power Belt", "力量 +24%（当前装备）", "Strength +24%"};
+    cdata.accessories[1] = {2002, true, 3, 3, "贝壳项链", "Optical Headband", "暴击伤害提升 50%", "Crit Damage +50%"};
+    cdata.accessories[2] = {0, false, 0, 0, "", "", "", ""};
+    cdata.pouches[0] = {40001, true, 2, 0, "纳尔佩亚果冻", "Narcipear Jelly", "每秒回复武技 0.4 · 伤害减免", "Arts Recharge +0.4/s"};
+    cdata.pouches[1] = {0, true, 0, 0, "", "", "", ""};
+    cdata.arts_summary_zh = "剑刃回旋 Lv.5 · 锚击 Lv.5 · 飞燕连斩 Lv.5";
+    cdata.arts_summary_en = "Double Spinning Edge · Anchor Shot · Sword Bash";
+
+    cdata.blade_id = 1001;
+    cdata.blade_element = 1;
+    cdata.blade_role = 1;
+    cdata.blade_weapon_type = 1;
+    cdata.blade_owner_driver = 1;
+    cdata.blade_owner_slot = 0;
+    cdata.core_chip = {10040, true, 3, 2, "月物质晶片", "Moon Matter Chip", "攻击 812 · 暴击 36% · 格挡 14%", "ATK 812 · Crit 36%"};
+    cdata.aux_cores[0] = {3001, true, 3, 5, "会心提升 V", "Affinity MAX Atk V", "最高牵绊时伤害提升 50%", "Max Affinity DMG +50%"};
+    cdata.aux_cores[1] = {3002, true, 3, 7, "室内攻击提升 V", "Indoor Attack Up V", "室内伤害提升 40%", "Indoor DMG +40%"};
+    cdata.aux_cores[2] = {0, false, 0, 0, "", "", "", ""};
+    cdata.wpn_atk = 812; cdata.wpn_crit = 36; cdata.wpn_block = 14;
+    cdata.wpn_name_zh = "天之圣杯 · 圣焰之剑"; cdata.wpn_name_en = "Aegis Sword";
+    cdata.affinity_summary_zh = "信赖度 S · 牵绊圆环 42/45 已解锁";
+    cdata.affinity_summary_en = "Trust S · Affinity 42/45 unlocked";
+    cdata.blade_field_skills_zh = {"火属性之力 Lv.3", "料理 Lv.3", "集中力 Lv.3"};
+    cdata.blade_field_skills_en = {"Fire Mastery Lv.3", "Cooking Lv.3", "Focus Lv.3"};
+
+    // Accessory candidates (High-Density Drawer)
+    std::vector<character_ui::CandidateEntry> acc_cands;
+    {
+        auto add_acc = [&](uint32_t id, const char* zh, const char* eff, uint32_t cnt, int8_t si, bool pct, int32_t val, bool cur = false) {
+            character_ui::CandidateEntry e{};
+            e.kind = character_ui::CandidateActionKind::EquipGearSlot;
+            e.item_id = id; e.count = cnt; e.name_zh = zh; e.effect_zh = eff;
+            e.stat_index = si; e.stat_is_percent = pct; e.stat_value = val; e.is_current = cur;
+            acc_cands.push_back(std::move(e));
+        };
+        add_acc(2005, "肌肉腰带 ★3", "力量 +32%", 2, 1, true, 32);
+        add_acc(2001, "力量腰带 ★3", "力量 +24%", 1, 1, true, 24, true);
+        add_acc(2006, "前卫勋章 ★3", "暴击时回复造成伤害的 22% HP", 1, -1, false, 0);
+        add_acc(2007, "深红头带 ★3", "暴击伤害提升 60%", 2, -1, false, 0);
+        add_acc(2008, "英雄护腕 ★3", "攻击等级更高的敌人伤害 +45%", 1, -1, false, 0);
+        add_acc(2009, "超频手环 ★3", "切换异刃冷却时间缩短", 3, -1, false, 0);
+    }
+
+    // Aux Core candidates (Lightweight Inline Sub-List under AuxCore1)
+    std::vector<character_ui::CandidateEntry> aux_cands;
+    {
+        auto add_aux = [&](uint32_t id, const char* zh, const char* eff, uint32_t cnt, bool cur = false) {
+            character_ui::CandidateEntry e{};
+            e.kind = character_ui::CandidateActionKind::EquipGearSlot;
+            e.item_id = id; e.count = cnt; e.name_zh = zh; e.effect_zh = eff; e.is_current = cur;
+            aux_cands.push_back(std::move(e));
+        };
+        add_aux(3010, "必杀技Lv1强化 V", "必杀技 Lv.1 伤害提升 50%", 2);
+        add_aux(3011, "室外攻击提升 V", "室外战斗造成伤害提升 40%", 3);
+        add_aux(3002, "室内攻击提升 V", "室内战斗造成伤害提升 40%", 1, true);
+        add_aux(3012, "牵绊MAX命中 V", "最高牵绊时命中率提升 50%", 2);
+        add_aux(3013, "切换缩短 V", "异刃切换冷却时间缩短 28%", 1);
+    }
+
+    // Party->Blades 3D verification data
+    blades_ui::BladeLiveGate bgate{true, false, false, 77, true, snap.roster};
+    blades_ui::BladeEditController bedit{};
+    bedit.set_driver(1);
+    auto brows = guide::blades::collect(db, snap, 1);
+    int praxis_idx = 0;
+    for (int i = 0; i < static_cast<int>(brows.size()); ++i) {
+        if (brows[static_cast<size_t>(i)].id == 1024) { praxis_idx = i; break; }
+    }
+    bedit.set_selection(praxis_idx, static_cast<int>(brows.size()), 6, 1024, false, 1.0);
+    const auto bacts = blades_ui::collect_blade_actions(bgate, 1, brows[static_cast<size_t>(praxis_idx)]);
+
+    shell::ShellController ctrl{};
+    ctrl.select_section(shell::Section::Character);
+    ctrl.set_focus_zone(shell::FocusZone::Content);
+    blades_ui::PartySubTab subtab = blades_ui::PartySubTab::Blades;
+    uint64_t blade_tex = 0;
+
+    const auto token = nxrt::gfx::register_canvas(
+        nxrt::gfx::CanvasLayerId::ModalHub, {}, [&](const nxrt::gfx::CanvasBuildCtx& c) {
+            ShellRenderBundle bundle{};
+            bundle.party_subtab = subtab;
+            bundle.blade_edit = &bedit;
+            bundle.blade_gate = &bgate;
+            bundle.live_snap = &snap;
+            bundle.codex_db = &db;
+            bundle.blade_rows = &brows;
+            bundle.blade_actions = &bacts;
+            bundle.char_ctrl = &cctrl;
+            bundle.char_data = &cdata;
+            bundle.blade_studio_tex = blade_tex;
+            bundle.now_sec = 2.0;
+            draw_shell_frame(c, c.safe_rect, 1.0f, ctrl, vm, false, &bundle);
+        });
+
+    auto load_and_capture = [&](unsigned actor_id, bool is_blade, studio::CameraPreset preset,
+                                float zoom_val, float pan_y, float orbit_x,
+                                const std::function<void(uint64_t)>& setup_shot, const char* file) -> bool {
+        const auto& tbl = is_blade ? bl : dr;
+        if (actor_id < tbl.first || actor_id - tbl.first >= tbl.count) return false;
+        const auto row = actor_id - tbl.first;
+        studio::ModelRequest req{};
+        req.model_path = tbl.text(row, "Model");
+        req.motion_path = tbl.text(row, "Motion");
+        req.key = req.model_path + "|p54|" + std::to_string(actor_id);
+        req.head_bone = "JU_head";
+        req.center_bone = "JU_spB";
+        req.clip_suffix = "idle";
+        studio::request_model(req);
+
+        int ready = 0;
+        for (int i = 0; i < 360; ++i) {
+            studio::tick(1.f / 60.f);
+            auto st = studio::status();
+            if (st.failed) return false;
+            if (!st.loading && st.has_model && st.active_key == req.key && st.tex_handle) ++ready;
+            else ready = 0;
+            if (ready == 1) {
+                studio::set_camera_preset(preset);
+                studio::zoom(zoom_val);
+                studio::pan(0.f, pan_y);
+                studio::orbit(orbit_x, -0.06f);
+                studio::set_expression_mode(studio::ExpressionMode::Smile);
+                studio::set_anim_playing(true);
+            }
+            setup_shot(ready >= 1 ? st.tex_handle : 0u);
+            nxrt::gfx::FrameInfo frame{};
+            if (!renderer.begin_frame(&frame)) return false;
+            std::vector<uint8_t> pixels;
+            uint32_t w = 0, h = 0;
+            const bool want = (ready == 36);
+            if (want) renderer.capture_next_frame(&pixels, &w, &h);
+            renderer.end_frame();
+            if (want) {
+                if (w != 1920 || h != 1080 || pixels.size() != size_t(w) * h * 4 ||
+                    !nxrt::gfx::save_png_rgba(file, pixels.data(), w, h))
+                    return false;
+                NXLOG_I("alvis", "p54 %s %ux%u model=%s", file, w, h, st.active_key.c_str());
+                return true;
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(4));
+        }
+        return false;
+    };
+
+    bool ok = token != 0;
+    // 1. Driver Overview (Rex full-body live 3D centered + ring slots + top LB/RB bar + 3 Blade cards)
+    if (ok) {
+        ok = load_and_capture(1, false, studio::CameraPreset::Full, -2.2f, -0.02f, -0.22f, [&](uint64_t tex) {
+            ctrl.select_section(shell::Section::Character);
+            cctrl.set_driver(1);
+            cctrl.set_driver_slot(character_ui::DriverRingSlot::Blade0);
+            cctrl.cancel_edit();
+            cdata.studio_tex_handle = tex;
+            cdata.candidates.clear();
+            cdata.compare = {};
+        }, "p54-driver-overview-zh.png");
+    }
+    // 2. Accessory Compare (High-Density Left Drawer + Rex 3D stays visible + Right Stat Delta Compare)
+    if (ok) {
+        ok = load_and_capture(1, false, studio::CameraPreset::Full, -2.2f, -0.02f, -0.22f, [&](uint64_t tex) {
+            ctrl.select_section(shell::Section::Character);
+            cctrl.set_driver_slot(character_ui::DriverRingSlot::Accessory0);
+            cctrl.open_candidate_picker(static_cast<int>(acc_cands.size()));
+            cctrl.select_candidate_index(0, static_cast<int>(acc_cands.size()), 7);
+            cdata.studio_tex_handle = tex;
+            cdata.candidates = acc_cands;
+            cdata.compare = character_ui::compute_gear_compare("饰品 01", "Accessory 01", acc_cands[1], acc_cands[0], cdata.driver_stats);
+        }, "p54-accessory-compare-zh.png");
+    }
+    // 3. Independent Blade Detail (Pyra full-body live 3D + Core Chip + Aux Core Lightweight Inline Sub-List + Return to Rex)
+    if (ok) {
+        ok = load_and_capture(1001, true, studio::CameraPreset::Full, -2.2f, -0.01f, -0.16f, [&](uint64_t tex) {
+            ctrl.select_section(shell::Section::Character);
+            if (cctrl.mode() != character_ui::CharacterViewMode::BladeDetail) {
+                cctrl.enter_blade_detail(1001, 0, 1);
+            }
+            cctrl.set_blade_slot(character_ui::BladeRingSlot::AuxCore1);
+            cctrl.open_candidate_picker(static_cast<int>(aux_cands.size()));
+            cctrl.select_candidate_index(0, static_cast<int>(aux_cands.size()), 4);
+            cdata.studio_tex_handle = tex;
+            cdata.candidates = aux_cands;
+            cdata.compare = character_ui::compute_gear_compare("辅助核心 02", "Aux Core 02", aux_cands[2], aux_cands[0], cdata.driver_stats);
+        }, "p54-blade-detail-zh.png");
+    }
+    // 4. Party -> Blades with Live 3D Blade Stage connected (Praxis upper-body transparent 3D over clouds!)
+    if (ok) {
+        ok = load_and_capture(1024, true, studio::CameraPreset::Head, -3.0f, -0.12f, 0.04f, [&](uint64_t tex) {
+            ctrl.select_section(shell::Section::Party);
+            subtab = blades_ui::PartySubTab::Blades;
+            blade_tex = tex;
+        }, "p54-blades-3d-zh.png");
+    }
+
+    renderer.wait_idle();
+    nxrt::gfx::unregister_canvas(token);
+    studio::set_subject_only(false);
+    studio::shutdown();
+    shutdown_shell();
+    ui::reset_atlas_cache();
+    nav::mesh_shutdown();
+    nxrt::play::stop();
+    nxrt::play::release_overlay();
+    return ok ? 0 : 4;
+}
+
 inline int render_sample(nxrt::gfx::Device &device, nxrt::gfx::Renderer &renderer) {
     if (const char* mode = std::getenv("XC2_ALVIS_RENDER_SAMPLE")) {
         if (std::string(mode) == "p52b") return render_shell_sample(device, renderer);
         if (std::string(mode) == "p53a") return render_party_p53a_sample(device, renderer);
         if (std::string(mode) == "p53b") return render_p53b_sample(device, renderer);
+        if (std::string(mode) == "p54") return render_p54_sample(device, renderer);
     }
     const char *root = std::getenv("NXRT_FS_ROMFS");
     if (!root || !*root)

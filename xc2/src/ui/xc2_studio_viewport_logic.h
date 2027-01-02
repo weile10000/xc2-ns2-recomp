@@ -21,6 +21,7 @@ enum class ViewportOwner : uint8_t {
     WorldCodex = 1,
     FittingRoom = 2,
     PhotoStudio = 3,
+    AlvisShell = 4,
 };
 
 // Mutually exclusive viewport overlay drawers (at most one open at any time).
