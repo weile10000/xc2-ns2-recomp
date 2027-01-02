@@ -5666,6 +5666,7 @@ void register_fitting_room_module() {
     d.subtitle_en = "Active Party · Multi-char try-on & one-click Apply · Team Presets & Weapons";
     d.footer_en = "[L] Filter  [↑↓] Character  [←→] Outfit  [X] Weapon  [Y] Apply  [V] Voice  [H] Pure  [P] PNG";
     d.order = 30;
+    d.hidden = true;  // P5-7: integrated into full-bleed Alvis workspace; keep embedded Fitting Room instance alive.
     d.on_open = [p] { p->opened(true); };
     d.on_close = [p] { p->opened(false); };
     d.on_tick = [p](float dt, bool) { p->tick(dt); };

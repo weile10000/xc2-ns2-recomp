@@ -248,22 +248,72 @@ inline void draw_swap_review(const nxrt::gfx::CanvasBuildCtx& c, const shell::Sh
 
 }  // namespace detail
 
+struct PartyDetailMetrics {
+    float hero_y = 0.f;
+    float hero_sz = 0.f;
+    float div_y = 0.f;
+    float blade_hdr_y = 0.f;
+    Rect2D banner{};
+    std::array<Rect2D, 3> blade_slots{};
+    bool tight = false;
+};
+
+inline PartyDetailMetrics compute_party_detail_metrics(const shell::ShellLayout& L,
+                                                       const shell::PartyPanelGeometry& G, float sc) {
+    PartyDetailMetrics M{};
+    const float pad = (L.compact ? 14.f : 20.f) * sc;
+    const float banner_h = (L.compact ? 42.f : 48.f) * sc;
+    const float banner_bot = (L.compact ? 12.f : 14.f) * sc;
+    M.banner = {G.right_card.x + pad, G.right_card.y + G.right_card.h - banner_h - banner_bot,
+                G.right_card.w - pad * 2.f, banner_h};
+
+    const float hdr_off = (L.compact ? 50.f : 60.f) * sc;
+    const float hero_full = (L.compact ? 84.f : 104.f) * sc;
+    const float div_gap_full = (L.compact ? 14.f : 20.f) * sc;
+    const float blade_hdr_full = (L.compact ? 36.f : 44.f) * sc;
+    const float slot_h_full = (L.compact ? 56.f : 64.f) * sc;
+    const float slot_gap_full = (L.compact ? 8.f : 10.f) * sc;
+
+    const float slots_limit_y = M.banner.y - 8.f * sc;
+    const float avail_h = (std::max)(140.f * sc, slots_limit_y - G.right_card.y);
+    const float full_need = hdr_off + hero_full + div_gap_full + blade_hdr_full + 3.f * slot_h_full + 2.f * slot_gap_full;
+
+    float div_gap = div_gap_full;
+    float blade_hdr_h = blade_hdr_full;
+    float slot_gap = slot_gap_full;
+    float slot_h = slot_h_full;
+
+    if (full_need <= avail_h) {
+        M.hero_y = G.right_card.y + hdr_off;
+        M.hero_sz = hero_full;
+    } else {
+        M.tight = true;
+        const float deficit = full_need - avail_h;
+        const float shrink_hero = (std::min)(deficit * 0.35f, hero_full - 68.f * sc);
+        M.hero_y = G.right_card.y + (L.compact ? 46.f : 52.f) * sc;
+        M.hero_sz = (std::max)(64.f * sc, hero_full - shrink_hero);
+        div_gap = (L.compact ? 8.f : 10.f) * sc;
+        blade_hdr_h = (L.compact ? 26.f : 30.f) * sc;
+        slot_gap = (L.compact ? 5.f : 6.f) * sc;
+    }
+
+    M.div_y = M.hero_y + M.hero_sz + div_gap;
+    M.blade_hdr_y = M.div_y + (M.tight ? 6.f : (L.compact ? 10.f : 14.f)) * sc;
+    const float slot_top = M.div_y + blade_hdr_h;
+    const float rem_slots = (std::max)(90.f * sc, slots_limit_y - slot_top);
+    slot_h = std::clamp((rem_slots - 2.f * slot_gap) / 3.f, 30.f * sc, slot_h_full);
+
+    for (int b = 0; b < 3; ++b) {
+        M.blade_slots[static_cast<size_t>(b)] = {G.right_card.x + pad,
+                                                 slot_top + static_cast<float>(b) * (slot_h + slot_gap),
+                                                 G.right_card.w - pad * 2.f, slot_h};
+    }
+    return M;
+}
+
 inline std::array<Rect2D, 3> compute_engaged_blade_slots(const shell::ShellLayout& L,
                                                          const shell::PartyPanelGeometry& G, float sc) {
-    const float pad = (L.compact ? 14.f : 20.f) * sc;
-    const float hero_y = G.right_card.y + (L.compact ? 54.f : 64.f) * sc;
-    const float hero_sz = (L.compact ? 84.f : 104.f) * sc;
-    const float div_y = hero_y + hero_sz + (L.compact ? 14.f : 20.f) * sc;
-    const float slot_top = div_y + (L.compact ? 38.f : 46.f) * sc;
-    const float slot_h = (L.compact ? 56.f : 64.f) * sc;
-    const float slot_gap = (L.compact ? 8.f : 10.f) * sc;
-    std::array<Rect2D, 3> out{};
-    for (int b = 0; b < 3; ++b) {
-        out[static_cast<size_t>(b)] = {G.right_card.x + pad,
-                                       slot_top + static_cast<float>(b) * (slot_h + slot_gap),
-                                       G.right_card.w - pad * 2.f, slot_h};
-    }
-    return out;
+    return compute_party_detail_metrics(L, G, sc).blade_slots;
 }
 
 inline void draw_party_page(const nxrt::gfx::CanvasBuildCtx& c, const shell::ShellLayout& L,
@@ -520,15 +570,18 @@ inline void draw_party_page(const nxrt::gfx::CanvasBuildCtx& c, const shell::She
     c.text(G.right_card.x + pad, G.right_card.y + (L.compact ? 16.f : 20.f) * sc,
            (L.compact ? 18.f : 21.f) * sc, theme::with_alpha(theme::kWhite, alpha), detail_hdr);
 
+    const auto dm = compute_party_detail_metrics(L, G, sc);
+
     if (sel_item && sel_item->vm_row_index >= 0) {
         const auto& sel = vm.rows[static_cast<size_t>(sel_item->vm_row_index)];
-        const float hero_y = G.right_card.y + (L.compact ? 54.f : 64.f) * sc;
-        const float hero_sz = (L.compact ? 84.f : 104.f) * sc;
+        const float hero_y = dm.hero_y;
+        const float hero_sz = dm.hero_sz;
         const Rect2D hero_pr{G.right_card.x + pad, hero_y, hero_sz, hero_sz};
         theme::draw_portrait(c, face, mnu_face, sel.driver_id, hero_pr, sc, alpha, theme::kCyan);
 
         const float info_x = hero_pr.x + hero_pr.w + 18.f * sc;
-        c.text(info_x, hero_y + 4.f * sc, (L.compact ? 24.f : 28.f) * sc,
+        const float name_fs = (dm.tight ? 22.f : (L.compact ? 24.f : 28.f)) * sc;
+        c.text(info_x, hero_y + (dm.tight ? 1.f : 4.f) * sc, name_fs,
                theme::with_alpha(theme::kWhite, alpha), sel.display_name(english).c_str());
 
         char meta_buf[128];
@@ -545,7 +598,7 @@ inline void draw_party_page(const nxrt::gfx::CanvasBuildCtx& c, const shell::She
                           sel.leader ? (english ? "Leader" : "队长")
                                      : (sel.active ? (english ? "Active" : "出战") : (english ? "Reserve" : "待命")));
         }
-        c.text(info_x, hero_y + (L.compact ? 38.f : 44.f) * sc, 15.f * sc,
+        c.text(info_x, hero_y + (dm.tight ? 28.f : (L.compact ? 38.f : 44.f)) * sc, (dm.tight ? 13.5f : 15.f) * sc,
                theme::with_alpha(theme::kCyan, alpha), meta_buf);
 
         std::string state_line =
@@ -555,18 +608,18 @@ inline void draw_party_page(const nxrt::gfx::CanvasBuildCtx& c, const shell::She
                                                 : "黄金之国伊拉 · 实时同步（可出战/待命/换队长）")
                                      : (english ? "Live Field · Party Swap Ready" : "大地图实时同步 · 可编成换位"))
                               : (english ? "Live · Read-only (gated)" : "实时只读（当前状态门控）");
-        c.text(info_x, hero_y + (L.compact ? 62.f : 72.f) * sc, 14.f * sc,
+        c.text(info_x, hero_y + (dm.tight ? 48.f : (L.compact ? 62.f : 72.f)) * sc, (dm.tight ? 12.5f : 14.f) * sc,
                theme::with_alpha(gate.editable() ? theme::kMint : theme::kMuted, alpha),
                state_line.c_str());
 
-        const float div_y = hero_y + hero_sz + (L.compact ? 14.f : 20.f) * sc;
+        const float div_y = dm.div_y;
         theme::hline(c, G.right_card.x + pad, div_y, G.right_card.w - pad * 2.f, 1.2f * sc, theme::kHairline, alpha);
-        c.text(G.right_card.x + pad, div_y + (L.compact ? 10.f : 14.f) * sc, 16.f * sc,
+        c.text(G.right_card.x + pad, dm.blade_hdr_y, (dm.tight ? 14.5f : 16.f) * sc,
                theme::with_alpha(theme::kCyan, alpha),
                vm.is_torna ? (english ? "/ Squad Blades (Vanguard / Rear Guard)" : "/ 小队异刃（先锋 / 后卫）")
                            : (english ? "/ Engaged Blades" : "/ 同调异刃槽位"));
 
-        const auto blade_rects = compute_engaged_blade_slots(L, G, sc);
+        const auto& blade_rects = dm.blade_slots;
         const int max_b = vm.is_torna ? 2 : 3;
         for (int b = 0; b < max_b; ++b) {
             const Rect2D& sr = blade_rects[static_cast<size_t>(b)];
@@ -574,14 +627,16 @@ inline void draw_party_page(const nxrt::gfx::CanvasBuildCtx& c, const shell::She
             const bool is_lead = bid && (bid == sel.lead_blade_id || (sel.lead_blade_id == 0 && b == 0));
             const bool locked = !bid && (b >= static_cast<int>(vm.unlocked_blade_slots));
             const bool is_gold_blade = content_focus && !picking_target && focus_subzone == 2 && sub_cursor == b;
+            const bool compact_row = sr.h < 50.f * sc;
 
             if (is_gold_blade) theme::draw_gold_focus_box(c, sr, sc, alpha);
             else if (is_lead) theme::draw_cyan_context_box(c, sr, sc, alpha);
             else theme::fill_rect(c, sr, 0x0C2038C8u, 0x081628D4u, alpha,
                                   locked ? 0x3D556B66u : 0x4B82A666u, 8.f * sc, 1.1f * sc);
 
-            const float bp_sz = sr.h - 14.f * sc;
-            const Rect2D bpr{sr.x + 10.f * sc, sr.y + 7.f * sc, bp_sz, bp_sz};
+            const float bp_pad = compact_row ? 4.f * sc : 7.f * sc;
+            const float bp_sz = (std::max)(20.f * sc, sr.h - bp_pad * 2.f);
+            const Rect2D bpr{sr.x + 10.f * sc, sr.y + (sr.h - bp_sz) * 0.5f, bp_sz, bp_sz};
             if (bid) {
                 theme::draw_portrait(c, face, mnu_face, bid, bpr, sc, alpha, is_lead ? theme::kCyan : 0x4B82A688u);
             } else {
@@ -596,13 +651,15 @@ inline void draw_party_page(const nxrt::gfx::CanvasBuildCtx& c, const shell::She
             const float btx = bpr.x + bpr.w + 14.f * sc;
             char idx_lbl[16];
             std::snprintf(idx_lbl, sizeof(idx_lbl), "0%d", b + 1);
-            c.text(btx, sr.y + 10.f * sc, 14.f * sc, theme::with_alpha(theme::kCyan, alpha), idx_lbl);
+            c.text(btx, sr.y + (compact_row ? 5.f : 10.f) * sc, (compact_row ? 13.f : 14.f) * sc,
+                   theme::with_alpha(theme::kCyan, alpha), idx_lbl);
 
             const std::string title =
                 bid ? sel.blade_name(static_cast<size_t>(b), english)
                     : (locked ? std::string(english ? "Locked Slot" : "未解锁槽位")
                               : std::string(english ? "Empty Slot" : "空位"));
-            c.text(btx + 30.f * sc, sr.y + 8.f * sc, (L.compact ? 17.f : 19.f) * sc,
+            c.text(btx + 30.f * sc, sr.y + (compact_row ? 3.f : 8.f) * sc,
+                   (compact_row ? 15.5f : (L.compact ? 17.f : 19.f)) * sc,
                    theme::with_alpha(bid ? theme::kWhite : theme::kDim, alpha), title.c_str());
 
             const char* sub =
@@ -610,7 +667,7 @@ inline void draw_party_page(const nxrt::gfx::CanvasBuildCtx& c, const shell::She
                 : bid    ? (english ? "Engaged" : "已同调")
                 : locked ? (english ? "Unlocks with story progression" : "随剧情进度解锁")
                          : (english ? "Empty" : "空槽位");
-            c.text(btx, sr.y + sr.h - 22.f * sc, 13.f * sc,
+            c.text(btx, sr.y + sr.h - (compact_row ? 16.f : 22.f) * sc, (compact_row ? 11.5f : 13.f) * sc,
                    theme::with_alpha(is_lead ? theme::kCyan : theme::kMuted, alpha), sub);
         }
     } else if (sel_item && sel_item->kind == RosterItemKind::ActiveEmpty) {
@@ -662,8 +719,7 @@ inline void draw_party_page(const nxrt::gfx::CanvasBuildCtx& c, const shell::She
     }
 
     // Bottom status / result banner inside right card.
-    const Rect2D banner{G.right_card.x + pad, G.right_card.y + G.right_card.h - (L.compact ? 56.f : 64.f) * sc,
-                        G.right_card.w - pad * 2.f, (L.compact ? 42.f : 48.f) * sc};
+    const Rect2D& banner = dm.banner;
     const char* res_msg = result_message(swap.last_result(), english);
     if (swap.is_pending()) {
         theme::fill_rect(c, banner, 0x164468D8u, 0x0C2A46E0u, alpha, theme::kCyan, 8.f * sc, 1.4f * sc);

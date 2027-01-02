@@ -559,14 +559,21 @@ void rebuild_character_data_locked(ShellModuleState& s, const guide::CodexStore&
                 d.candidates.push_back(std::move(un));
             }
             if (s.gear_snap.catalog && s.gear_snap.stock) {
+                const int sm = s.char_ctrl.sort_mode() % 5;
                 ::alvis::bag::Query q{};
                 q.category = 2u;
                 q.filter = s.char_ctrl.spare_only() ? ::alvis::bag::Filter::Spare : ::alvis::bag::Filter::Owned;
-                q.sort = s.char_ctrl.sort_mode() == 0 ? ::alvis::bag::Sort::Newest
-                         : s.char_ctrl.sort_mode() == 1 ? ::alvis::bag::Sort::EffectDesc
-                         : s.char_ctrl.sort_mode() == 2 ? ::alvis::bag::Sort::Rarity
-                                                        : ::alvis::bag::Sort::Name;
+                q.sort = sm == 0 ? ::alvis::bag::Sort::Newest
+                         : sm == 1 ? ::alvis::bag::Sort::Owner
+                         : sm == 2 ? ::alvis::bag::Sort::EffectDesc
+                         : sm == 3 ? ::alvis::bag::Sort::Rarity
+                                   : ::alvis::bag::Sort::Name;
                 q.english = ui::hub_english();
+                const auto resolve_owner = [&](uint32_t oid, bool en_lang) -> std::string {
+                    return inventory_ui::detail::resolve_wearer_name(
+                        store.loaded ? &store.index : nullptr, s.live_snap, oid, en_lang);
+                };
+                const size_t first_item_idx = d.candidates.size();
                 const auto ids = ::alvis::bag::search(*s.gear_snap.catalog, *s.gear_snap.stock, q, {}, {});
                 for (uint32_t iid : ids) {
                     const auto& it = s.gear_snap.catalog->at(iid);
@@ -585,8 +592,22 @@ void rebuild_character_data_locked(ShellModuleState& s, const guide::CodexStore&
                     ce.equipped = st.equipped;
                     ce.rarity = static_cast<uint8_t>(it.rarity);
                     ce.is_current = (iid == eq.item_id);
-                    if (st.equipped >= ce.count && !st.owners.empty()) {
-                        for (uint32_t ow : st.owners) if (ow != d.driver_id) { ce.conflict_owner = ow; break; }
+                    ce.owners = ::alvis::bag::sorted_owners(st);
+                    if (!ce.owners.empty()) {
+                        ce.owners_zh = ::alvis::bag::format_owners(
+                            ce.owners, [&](uint32_t ow) { return resolve_owner(ow, false); }, "·", 4);
+                        ce.owners_en = ::alvis::bag::format_owners(
+                            ce.owners, [&](uint32_t ow) { return resolve_owner(ow, true); }, "·", 4);
+                    }
+                    if (st.equipped >= ce.count && !ce.owners.empty()) {
+                        for (uint32_t ow : ce.owners) {
+                            if (ow != d.driver_id) {
+                                ce.conflict_owner = ow;
+                                ce.conflict_owner_zh = resolve_owner(ow, false);
+                                ce.conflict_owner_en = resolve_owner(ow, true);
+                                break;
+                            }
+                        }
                     }
                     ce.name_zh = it.name.cn; ce.name_en = it.name.en;
                     ce.effect_zh = it.effect.cn; ce.effect_en = it.effect.en;
@@ -595,6 +616,19 @@ void rebuild_character_data_locked(ShellModuleState& s, const guide::CodexStore&
                     ce.stat_is_percent = pct;
                     ce.stat_value = it.has_effect_value ? static_cast<int32_t>(std::lround(it.effect_value)) : 0;
                     d.candidates.push_back(std::move(ce));
+                }
+                // Option C combined ordering: outside explicit By-Owner sort, keep directly usable/spare gear first,
+                // and order wholly occupied-by-others items cleanly by ascending Driver ID -> Blade ID.
+                if (sm != 1 && d.candidates.size() > first_item_idx + 1u) {
+                    std::stable_sort(d.candidates.begin() + static_cast<std::ptrdiff_t>(first_item_idx),
+                                     d.candidates.end(),
+                                     [](const character_ui::CandidateEntry& a, const character_ui::CandidateEntry& b) {
+                                         const bool a_occ = (a.conflict_owner != 0u && !a.is_current);
+                                         const bool b_occ = (b.conflict_owner != 0u && !b.is_current);
+                                         if (a_occ != b_occ) return !a_occ;
+                                         if (a_occ && b_occ && a.owners != b.owners) return a.owners < b.owners;
+                                         return false;
+                                     });
                 }
             }
         } else if (!is_drv && character_ui::blade_aux_slot_index(s.char_ctrl.blade_slot()) >= 0) {
@@ -613,14 +647,21 @@ void rebuild_character_data_locked(ShellModuleState& s, const guide::CodexStore&
                 d.candidates.push_back(std::move(un));
             }
             if (s.gear_snap.catalog && s.gear_snap.stock) {
+                const int sm = s.char_ctrl.sort_mode() % 5;
                 ::alvis::bag::Query q{};
                 q.category = 3u;
                 q.filter = s.char_ctrl.spare_only() ? ::alvis::bag::Filter::Spare : ::alvis::bag::Filter::Owned;
-                q.sort = s.char_ctrl.sort_mode() == 0 ? ::alvis::bag::Sort::Newest
-                         : s.char_ctrl.sort_mode() == 1 ? ::alvis::bag::Sort::EffectDesc
-                         : s.char_ctrl.sort_mode() == 2 ? ::alvis::bag::Sort::Rarity
-                                                        : ::alvis::bag::Sort::Name;
+                q.sort = sm == 0 ? ::alvis::bag::Sort::Newest
+                         : sm == 1 ? ::alvis::bag::Sort::Owner
+                         : sm == 2 ? ::alvis::bag::Sort::EffectDesc
+                         : sm == 3 ? ::alvis::bag::Sort::Rarity
+                                   : ::alvis::bag::Sort::Name;
                 q.english = ui::hub_english();
+                const auto resolve_owner = [&](uint32_t oid, bool en_lang) -> std::string {
+                    return inventory_ui::detail::resolve_wearer_name(
+                        store.loaded ? &store.index : nullptr, s.live_snap, oid, en_lang);
+                };
+                const size_t first_item_idx = d.candidates.size();
                 const auto ids = ::alvis::bag::search(*s.gear_snap.catalog, *s.gear_snap.stock, q, {}, {});
                 for (uint32_t iid : ids) {
                     const auto& it = s.gear_snap.catalog->at(iid);
@@ -633,12 +674,37 @@ void rebuild_character_data_locked(ShellModuleState& s, const guide::CodexStore&
                     ce.equipped = st.equipped;
                     ce.rarity = static_cast<uint8_t>(it.rarity);
                     ce.is_current = (iid == eq.item_id);
-                    if (st.equipped >= ce.count && !st.owners.empty()) {
-                        for (uint32_t ow : st.owners) if (ow != d.blade_id) { ce.conflict_owner = ow; break; }
+                    ce.owners = ::alvis::bag::sorted_owners(st);
+                    if (!ce.owners.empty()) {
+                        ce.owners_zh = ::alvis::bag::format_owners(
+                            ce.owners, [&](uint32_t ow) { return resolve_owner(ow, false); }, "·", 4);
+                        ce.owners_en = ::alvis::bag::format_owners(
+                            ce.owners, [&](uint32_t ow) { return resolve_owner(ow, true); }, "·", 4);
+                    }
+                    if (st.equipped >= ce.count && !ce.owners.empty()) {
+                        for (uint32_t ow : ce.owners) {
+                            if (ow != d.blade_id) {
+                                ce.conflict_owner = ow;
+                                ce.conflict_owner_zh = resolve_owner(ow, false);
+                                ce.conflict_owner_en = resolve_owner(ow, true);
+                                break;
+                            }
+                        }
                     }
                     ce.name_zh = it.name.cn; ce.name_en = it.name.en;
                     ce.effect_zh = it.effect.cn; ce.effect_en = it.effect.en;
                     d.candidates.push_back(std::move(ce));
+                }
+                if (sm != 1 && d.candidates.size() > first_item_idx + 1u) {
+                    std::stable_sort(d.candidates.begin() + static_cast<std::ptrdiff_t>(first_item_idx),
+                                     d.candidates.end(),
+                                     [](const character_ui::CandidateEntry& a, const character_ui::CandidateEntry& b) {
+                                         const bool a_occ = (a.conflict_owner != 0u && !a.is_current);
+                                         const bool b_occ = (b.conflict_owner != 0u && !b.is_current);
+                                         if (a_occ != b_occ) return !a_occ;
+                                         if (a_occ && b_occ && a.owners != b.owners) return a.owners < b.owners;
+                                         return false;
+                                     });
                 }
             }
         } else if (!is_drv && s.char_ctrl.blade_slot() == character_ui::BladeRingSlot::CoreChip) {
@@ -907,6 +973,7 @@ void release_alvis_studio_locked(ShellModuleState& s) {
     s.blade_studio_tex = 0;
     s.char_data.studio_tex_handle = 0;
     s.char_data.studio_loading = false;
+    s.char_data.studio_failed = false;
     s.char_vp_dragging = false;
     s.char_vp_panning = false;
 }
@@ -932,12 +999,13 @@ void sync_alvis_studio_locked(ShellModuleState& s, const guide::CodexStore& stor
         s.active_studio_key.clear();
     }
     if (s.studio_stage_mode != desired_mode) {
-        // Switching between Party > Blades and Character MUST clear the old key and reset the new stage's gate
+        // Switching between Party > Blades and Character clears the old key and resets the new stage's gate
         // so the previous section's model never bleeds over and returning to the same Driver always re-requests.
         s.studio_stage_mode = desired_mode;
         s.active_studio_key.clear();
         s.blade_studio_tex = 0;
         s.char_data.studio_tex_handle = 0;
+        s.char_data.studio_failed = false;
         if (want_blade_stage) s.blade_edit.model_gate().reset();
         else s.char_ctrl.model_gate().reset();
     }
@@ -953,7 +1021,8 @@ void sync_alvis_studio_locked(ShellModuleState& s, const guide::CodexStore& stor
         target_id = s.blade_rows[static_cast<size_t>(sel)].id;
         target_is_driver = false;
         gate_ptr = &s.blade_edit.model_gate();
-        gate_ptr->on_selection_changed(target_id, false, s.last_now_sec);
+        const bool first_entry = (gate_ptr->desired_blade() == 0u);
+        gate_ptr->on_selection_changed(target_id, false, s.last_now_sec, first_entry);
     } else {
         target_is_driver = (s.char_ctrl.mode() == character_ui::CharacterViewMode::DriverOverview);
         target_id = target_is_driver ? s.char_data.driver_id : s.char_data.blade_id;
@@ -961,7 +1030,8 @@ void sync_alvis_studio_locked(ShellModuleState& s, const guide::CodexStore& stor
         gate_ptr = &s.char_ctrl.model_gate();
         const uint16_t gate_key = static_cast<uint16_t>(
             (target_is_driver ? 0u : 0x8000u) | ((target_id ^ (chip_wpn_id << 3)) & 0x7FFFu));
-        gate_ptr->on_selection_changed(gate_key, false, s.last_now_sec);
+        // Character tab requests immediately (no 180 ms list-scroll debounce) so cached GPU models show on frame 0.
+        gate_ptr->on_selection_changed(gate_key, false, s.last_now_sec, /*immediate=*/true);
     }
 
     if (store.loaded && target_id && gate_ptr) {
@@ -987,24 +1057,35 @@ void sync_alvis_studio_locked(ShellModuleState& s, const guide::CodexStore& stor
                 }
                 auto req = s.studio_fit.build_request(store, chip_we);
                 if (!req.model_path.empty()) {
-                    req.key += "|alvis|" + std::to_string(desired_mode) + "|" + std::to_string(ticket->generation);
+                    // Use the deterministic studio request key (without generation suffix) so revisiting
+                    // Character / Blades hits ModelStudio's GPU LRU cache on frame 0 without re-uploading.
                     s.active_studio_key = req.key;
+                    s.char_data.studio_failed = false;
                     // Use full-body framing on BOTH Party > Blades and Character so head & feet are never cropped.
                     studio::set_camera_preset(studio::CameraPreset::Full);
                     studio::request_model(req);
+                } else {
+                    s.active_studio_key.clear();
+                    if (!want_blade_stage) s.char_data.studio_failed = true;
                 }
+            } else {
+                s.active_studio_key.clear();
+                if (!want_blade_stage) s.char_data.studio_failed = true;
             }
         }
     }
 
     const auto st_vp = studio::status();
-    const bool ready_match = st_vp.has_model && st_vp.tex_handle != 0u &&
+    const bool ready_match = !st_vp.loading && st_vp.has_model && st_vp.tex_handle != 0u &&
                              !s.active_studio_key.empty() && st_vp.active_key == s.active_studio_key;
     if (want_blade_stage) {
         s.blade_studio_tex = ready_match ? st_vp.tex_handle : 0u;
     } else {
         s.char_data.studio_tex_handle = ready_match ? st_vp.tex_handle : 0u;
-        s.char_data.studio_loading = st_vp.loading || s.active_studio_key.empty();
+        s.char_data.studio_loading = st_vp.loading || (s.active_studio_key.empty() && !s.char_data.studio_failed);
+        if (st_vp.failed && !s.active_studio_key.empty() && st_vp.active_key == s.active_studio_key) {
+            s.char_data.studio_failed = true;
+        }
     }
 }
 
@@ -1297,7 +1378,7 @@ void draw_shell_frame(const Canvas& c, const Rect& safe_rect, float alpha,
         return;
     }
 
-    const float sc = safe_rect.h > 0.f ? (safe_rect.h / 1080.f) : c.scale;
+    const float sc = c.scale > 0.01f ? c.scale : (safe_rect.h > 0.f ? (safe_rect.h / 1080.f) : 1.f);
     const shell::Rect2D safe = to_r2(safe_rect);
     const shell::ShellLayout L = shell::compute_shell_layout(safe, sc);
     const shell::Rect2D party_body = blades_ui::party_subtab_body(L.workspace, sc, L.compact);
@@ -1567,8 +1648,8 @@ void register_shell_module() {
     d.id = "alvis_shell";
     d.title = "Alvis 界面";
     d.title_en = "Alvis UI";
-    d.subtitle = "全幅融合界面 · 队伍 / 角色 / 预设 / 物品 / Logos / 试衣间（P5-5）";
-    d.subtitle_en = "Full-bleed Alvis workspace · Party / Character / Presets / Items / Logos / Fitting (P5-5)";
+    d.subtitle = "全幅融合界面 · 队伍 / 角色 / 试衣间 / 物品 / 预设 / Logos";
+    d.subtitle_en = "Full-bleed Alvis workspace · Party / Character / Fitting / Items / Presets / Logos";
     d.order = 25;
     d.full_bleed = true;
     d.on_open = [] {
@@ -1730,7 +1811,7 @@ void register_shell_module() {
                 pure_fitting = st.embedded_fitting_open && st.ctrl.active_section() == shell::Section::FittingRoom;
             }
             if (pure_fitting && guide::embedded_fitting_room_pure_view()) {
-                const float sc = safe_rect.h > 0.f ? (safe_rect.h / 1080.f) : scale;
+                const float sc = scale > 0.01f ? scale : (safe_rect.h > 0.f ? (safe_rect.h / 1080.f) : 1.f);
                 guide::input_embedded_fitting_room(e, safe_rect, sc);
                 return true;
             }
@@ -1740,7 +1821,7 @@ void register_shell_module() {
         {
             bool route_embedded_fitting = false;
             Rect ws_rect{};
-            float sc = safe_rect.h > 0.f ? (safe_rect.h / 1080.f) : scale;
+            float sc = scale > 0.01f ? scale : (safe_rect.h > 0.f ? (safe_rect.h / 1080.f) : 1.f);
             {
                 auto& st = mod();
                 std::lock_guard<std::mutex> lock(st.mu);
@@ -1842,7 +1923,7 @@ void register_shell_module() {
             std::lock_guard<std::mutex> lock(st.mu);
             refresh_party_locked(st, false);
 
-            const float sc = safe_rect.h > 0.f ? (safe_rect.h / 1080.f) : scale;
+            const float sc = scale > 0.01f ? scale : (safe_rect.h > 0.f ? (safe_rect.h / 1080.f) : 1.f);
             const shell::ShellLayout L = shell::compute_shell_layout(to_r2(safe_rect), sc);
             const shell::Rect2D party_body = blades_ui::party_subtab_body(L.workspace, sc, L.compact);
             shell::ShellLayout L_body = L;
@@ -3700,6 +3781,9 @@ void register_shell_module() {
                     if (next_sec == shell::Section::Character) {
                         st.gear_snap = xc2::inventory::gear_snapshot();
                         rebuild_character_data_locked(st, guide::shared_codex_store());
+                        if (!toggle_embedded_fitting) {
+                            sync_alvis_studio_locked(st, guide::shared_codex_store(), 0.f);
+                        }
                     }
                 }
             }
@@ -3785,6 +3869,11 @@ void register_shell_module() {
         if (toggle_embedded_fitting) {
             guide::open_embedded_fitting_room(embedded_fitting_want_open, fitting_target_id, fitting_target_driver,
                                               /*discard_draft_on_close=*/false);
+            if (!embedded_fitting_want_open) {
+                auto& st = mod();
+                std::lock_guard<std::mutex> lock(st.mu);
+                sync_alvis_studio_locked(st, guide::shared_codex_store(), 0.f);
+            }
             return true;
         }
 

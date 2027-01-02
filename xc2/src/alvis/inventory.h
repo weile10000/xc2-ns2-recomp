@@ -50,7 +50,7 @@ inline std::string fold(std::string s) {
     return s;
 }
 enum class Filter { Owned, All, Missing, Equipped, Spare, Favorites, Marked, Count };
-enum class Sort { Newest, Id, Name, Quantity, Rarity, Price, EffectAsc, EffectDesc, Count };
+enum class Sort { Newest, Owner, Id, Name, Quantity, Rarity, Price, EffectAsc, EffectDesc, Count };
 struct Query {
     uint32_t category{};
     Filter filter{};
@@ -58,6 +58,44 @@ struct Query {
     std::string text;
     bool english{};
 };
+inline std::vector<uint32_t> sorted_owners(const Stock &s) {
+    auto out = s.owners;
+    std::sort(out.begin(), out.end());
+    return out;
+}
+// Formats owner IDs in ascending Driver-ID (< 1001) then Blade-ID (>= 1001) order,
+// consolidating duplicate copies worn by the same character as "<Name>×<N>".
+template <typename Resolver>
+inline std::string format_owners(const std::vector<uint32_t> &owners, Resolver &&resolve,
+                                 const char *sep = " · ", size_t max_entries = 8) {
+    if (owners.empty()) return {};
+    std::vector<uint32_t> sorted = owners;
+    std::sort(sorted.begin(), sorted.end());
+    std::string out;
+    size_t shown = 0;
+    size_t hidden = 0;
+    for (size_t i = 0; i < sorted.size();) {
+        const uint32_t oid = sorted[i];
+        size_t j = i + 1;
+        while (j < sorted.size() && sorted[j] == oid) ++j;
+        const size_t cnt = j - i;
+        i = j;
+        if (shown < max_entries) {
+            if (!out.empty()) out += sep;
+            out += resolve(oid);
+            if (cnt > 1) {
+                out += "\xC3\x97" + std::to_string(cnt);
+            }
+            ++shown;
+        } else {
+            ++hidden;
+        }
+    }
+    if (hidden > 0) {
+        out += " +" + std::to_string(hidden);
+    }
+    return out;
+}
 inline int compare_name(const Item &l, const Item &r, bool english) {
     const auto &kl = english ? l.key_en : l.key_cn;
     const auto &kr = english ? r.key_en : r.key_cn;
@@ -111,6 +149,15 @@ inline std::vector<uint32_t> search(const Catalog &db, const Holdings &bag, cons
                     return sa.latest_meta > sb.latest_meta;
                 if (sa.latest_serial != sb.latest_serial)
                     return sa.latest_serial > sb.latest_serial;
+                return compare_name(l, r, q.english) < 0;
+            }
+            if (q.sort == Sort::Owner) {
+                const auto oa = sorted_owners(lookup(bag, a));
+                const auto ob = sorted_owners(lookup(bag, b));
+                if (oa.empty() != ob.empty())
+                    return !oa.empty();
+                if (oa != ob)
+                    return oa < ob;
                 return compare_name(l, r, q.english) < 0;
             }
             if (q.sort == Sort::Quantity) {

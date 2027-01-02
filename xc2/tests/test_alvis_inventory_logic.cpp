@@ -145,11 +145,69 @@ void test_p43_bulk_sell_guards_and_payout() {
     EXPECT_EQ(ok.sell_plan.lines[0].unit_price, 400u);
 }
 
+void test_owner_sort_and_format() {
+    ::alvis::bag::Catalog db{};
+    auto add = [&](uint32_t id, uint32_t cat, const char* cn, const char* en) {
+        ::alvis::bag::Item it{};
+        it.id = id;
+        it.category = cat;
+        it.name = {cn, en};
+        it.gear = true;
+        db.emplace(id, std::move(it));
+    };
+    add(2001, 2, "饰品A", "Acc A");
+    add(2002, 2, "饰品B", "Acc B");
+    add(2003, 2, "饰品C", "Acc C");
+    add(3001, 3, "核心A", "Aux A");
+    add(3002, 3, "核心B", "Aux B");
+
+    ::alvis::bag::Holdings stock{};
+    stock[2001] = {2, 2, 2, {5, 1}, {1, 2}, 100, 1};       // unsorted owners [5, 1] -> min Driver #1
+    stock[2002] = {1, 1, 1, {2}, {3}, 200, 2};             // Driver #2
+    stock[2003] = {1, 0, 1, {}, {4}, 300, 3};              // Spare (no owner)
+    stock[3001] = {1, 1, 1, {1004}, {5}, 400, 4};          // Blade #1004
+    stock[3002] = {1, 1, 1, {1001}, {6}, 500, 5};          // Blade #1001
+
+    InventoryController ctrl{};
+    ::alvis::bag::Selection favs{};
+    std::map<uint32_t, std::string> names{};
+
+    // Switching filter to Equipped from default Newest auto-switches to Sort::Owner
+    ctrl.set_filter(::alvis::bag::Filter::Equipped);
+    EXPECT_EQ(static_cast<int>(ctrl.query().sort), static_cast<int>(::alvis::bag::Sort::Owner));
+    ctrl.rebuild(db, stock, favs, names, false, 10, false);
+    // Expected order: Driver #1 (2001) -> Driver #2 (2002) -> Blade #1001 (3002) -> Blade #1004 (3001)
+    EXPECT_EQ(ctrl.rows().size(), 4u);
+    EXPECT_EQ(ctrl.rows()[0], 2001u);
+    EXPECT_EQ(ctrl.rows()[1], 2002u);
+    EXPECT_EQ(ctrl.rows()[2], 3002u);
+    EXPECT_EQ(ctrl.rows()[3], 3001u);
+
+    // Owned filter + Sort::Owner places unoccupied 2003 after all occupied gear
+    ctrl.set_filter(::alvis::bag::Filter::Owned);
+    ctrl.set_sort(::alvis::bag::Sort::Owner);
+    ctrl.rebuild(db, stock, favs, names, false, 10, false);
+    EXPECT_EQ(ctrl.rows().size(), 5u);
+    EXPECT_EQ(ctrl.rows()[4], 2003u);
+
+    // Duplicate wearer formatting & Driver -> Blade ordering: [1001, 1, 2, 1] -> "莱克斯×2 · 尼亚 · 焰"
+    const std::string fmt = ::alvis::bag::format_owners(
+        std::vector<uint32_t>{1001u, 1u, 2u, 1u},
+        [](uint32_t oid) -> std::string {
+            if (oid == 1u) return "莱克斯";
+            if (oid == 2u) return "尼亚";
+            if (oid == 1001u) return "焰";
+            return "#" + std::to_string(oid);
+        });
+    EXPECT_TRUE(fmt == "莱克斯\xC3\x97" "2 · 尼亚 · 焰");
+}
+
 }  // namespace
 
 int main() {
     test_search_pinyin_and_wearer();
     test_p43_bulk_sell_guards_and_payout();
+    test_owner_sort_and_format();
     if (g_failures == 0) {
         std::printf("test_alvis_inventory_logic: ALL PASS\n");
     }

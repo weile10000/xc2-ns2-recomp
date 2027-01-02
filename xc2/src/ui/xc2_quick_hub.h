@@ -63,6 +63,7 @@ struct HubModuleDesc {
     const char* footer_en = nullptr;
     int order = 100;                 // ascending tab sort order
     bool full_bleed = false;         // when true, draws across full 16:9 safe_rect with no outer F2 chrome
+    bool hidden = false;             // when true, keeps background on_tick active without showing a top-bar tab
 
     std::function<void()> on_open;
     std::function<void()> on_close;

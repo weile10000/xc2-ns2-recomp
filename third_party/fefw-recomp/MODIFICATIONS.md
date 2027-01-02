@@ -1,5 +1,7 @@
 # Modifications to fefw-recomp
 
+2027-01-02 — Regenerated `runtime/docs/CONFIG.md` via `tools/ci/config_table.py --emit` after adding `[xc2] hub_text_scale` (`NXRT_XC2_HUB_TEXT_SCALE`, default `1.0`) for the F2 Quick Hub & Alvis global font/UI scale toggle.
+
 2027-01-02 — Regenerated `runtime/docs/CONFIG.md` via `tools/ci/config_table.py --emit` after adding `[xc2] hub_pad` (`NXRT_XC2_HUB_PAD`, default `l+minus`) for the F2 Quick Hub gamepad toggle chord.
 
 2027-01-02 — Add an explicit post-stop play::release_overlay() for offscreen rendering tools so their overlay is detached and destroyed before the caller-owned Vulkan renderer and device.

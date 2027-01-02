@@ -184,17 +184,6 @@ inline void draw_inventory_workspace(const nxrt::gfx::CanvasBuildCtx& c, const R
                 tx += 20.f * sc;
             }
 
-            const std::string name = item.name.get(english);
-            c.text(tx, r.y + (compact ? 5.f : 7.f) * sc, (compact ? 14.5f : 16.f) * sc,
-                   theme::with_alpha(gold ? theme::kGoldBright : theme::kWhite, alpha), name.c_str());
-
-            // Compact subtitle (effect or category)
-            const std::string eff = item.effect.get(english);
-            if (!eff.empty()) {
-                c.text(tx, r.y + (compact ? 23.f : 26.f) * sc, 11.5f * sc, theme::with_alpha(theme::kMuted, alpha),
-                       eff.c_str());
-            }
-
             // Right-aligned quantity / equipped badge
             std::string qty_str = "x" + std::to_string(st.count);
             if (item.gear && st.equipped > 0) {
@@ -202,8 +191,54 @@ inline void draw_inventory_workspace(const nxrt::gfx::CanvasBuildCtx& c, const R
             }
             float qw = 0.f, qh = 0.f;
             c.measure_text(14.f * sc, qty_str.c_str(), &qw, &qh);
+            const uint32_t total_copies = st.copies ? st.copies : st.count;
+            const bool all_occupied = item.gear && total_copies > 0u && st.equipped >= total_copies;
             c.text(r.x + r.w - 12.f * sc - qw, r.y + (r.h - qh) * 0.5f, 14.f * sc,
-                   theme::with_alpha(st.count > 0 ? theme::kCyan : theme::kDim, alpha), qty_str.c_str());
+                   theme::with_alpha(all_occupied ? theme::kAmber : (st.count > 0 ? theme::kCyan : theme::kDim), alpha),
+                   qty_str.c_str());
+
+            const float text_max_w = (std::max)(60.f * sc, (r.x + r.w - 20.f * sc - qw) - tx);
+            const std::string name = ui::sdf::truncate_text(
+                item.name.get(english), text_max_w,
+                [&](const std::string& s) { return ui::sdf::text_width(c, (compact ? 14.5f : 16.f) * sc, s.c_str()); });
+            c.text(tx, r.y + (compact ? 4.f : 6.f) * sc, (compact ? 14.5f : 16.f) * sc,
+                   theme::with_alpha(gold ? theme::kGoldBright : theme::kWhite, alpha), name.c_str());
+
+            // Compact subtitle: wearer tag (sorted Driver -> Blade ID, Name×2) + effect
+            const std::string eff = item.effect.get(english);
+            std::string own_tag;
+            if (item.gear && !st.owners.empty()) {
+                own_tag = (english ? "[Eq: " : "[占: ") +
+                          ::alvis::bag::format_owners(
+                              st.owners,
+                              [&](uint32_t oid) { return detail::resolve_wearer_name(db, live, oid, english); },
+                              "·", 3) +
+                          "]";
+            }
+            const float sub_y = r.y + (compact ? 22.f : 25.f) * sc;
+            const float sub_px = 12.5f * sc;
+            if (!own_tag.empty()) {
+                const std::string fit_own = ui::sdf::truncate_text(
+                    own_tag, text_max_w, [&](const std::string& s) { return ui::sdf::text_width(c, sub_px, s.c_str()); });
+                c.text(tx, sub_y, sub_px,
+                       theme::with_alpha(all_occupied ? theme::kAmber : theme::kCyan, alpha), fit_own.c_str());
+                if (!eff.empty()) {
+                    float ow = 0.f, oh = 0.f;
+                    c.measure_text(sub_px, fit_own.c_str(), &ow, &oh);
+                    const float rem_w = text_max_w - ow - 8.f * sc;
+                    if (rem_w > 40.f * sc) {
+                        const std::string fit_eff = ui::sdf::truncate_text(
+                            "· " + eff, rem_w,
+                            [&](const std::string& s) { return ui::sdf::text_width(c, sub_px, s.c_str()); });
+                        c.text(tx + ow + 8.f * sc, sub_y, sub_px, theme::with_alpha(theme::kMuted, alpha),
+                               fit_eff.c_str());
+                    }
+                }
+            } else if (!eff.empty()) {
+                const std::string fit_eff = ui::sdf::truncate_text(
+                    eff, text_max_w, [&](const std::string& s) { return ui::sdf::text_width(c, sub_px, s.c_str()); });
+                c.text(tx, sub_y, sub_px, theme::with_alpha(theme::kMuted, alpha), fit_eff.c_str());
+            }
         }
     }
 
@@ -320,15 +355,23 @@ inline void draw_inventory_workspace(const nxrt::gfx::CanvasBuildCtx& c, const R
             y += 30.f * sc;
         }
 
-        // Current wearers (for Accessories / Aux Cores)
+        // Current wearers (for Accessories / Aux Cores, sorted Driver ID -> Blade ID, Name×N)
         if (!st.owners.empty()) {
-            std::string own_s = english ? "Equipped by: " : "当前穿戴者：";
-            for (size_t i = 0; i < st.owners.size() && i < 6; ++i) {
-                if (i > 0) own_s += " · ";
-                own_s += detail::resolve_wearer_name(db, live, st.owners[i], english);
+            const std::string own_s =
+                (english ? "Equipped by: " : "当前穿戴者：") +
+                ::alvis::bag::format_owners(
+                    st.owners, [&](uint32_t oid) { return detail::resolve_wearer_name(db, live, oid, english); },
+                    " · ", 12);
+            const auto ol = ui::sdf::wrap_two_lines_measured(
+                own_s, rw, english,
+                [&](const std::string& s) { return ui::sdf::text_width(c, 13.5f * sc, s.c_str()); });
+            c.text(rx, y, 13.5f * sc, theme::with_alpha(theme::kCyan, alpha), ol.first.c_str());
+            y += 22.f * sc;
+            if (!ol.second.empty()) {
+                c.text(rx, y, 13.5f * sc, theme::with_alpha(theme::kCyan, alpha), ol.second.c_str());
+                y += 22.f * sc;
             }
-            c.text(rx, y, 13.5f * sc, theme::with_alpha(theme::kCyan, alpha), own_s.c_str());
-            y += 28.f * sc;
+            y += 6.f * sc;
         }
 
         // Pouch favorites for active party Drivers & engaged Blades (Category 10)

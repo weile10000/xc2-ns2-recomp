@@ -3787,6 +3787,7 @@ void init(SaveInitDeps deps) {
     alvis_tab.footer_hint = "[←→] 选位   [↑↓] 加减   [A/Enter] 预览与确认   [N/X] 撤销   [B/Esc] 取消";
     alvis_tab.footer_en = "[Left/Right] Digit   [Up/Down] Adjust   [A/Enter] Preview / Confirm   [N/X] Undo   [B/Esc] Cancel";
     alvis_tab.order = 90;
+    alvis_tab.hidden = true;  // P5-7: legacy Logos tab integrated into full-bleed Alvis workspace.
     alvis_tab.on_open = [] {
         auto& state = mod();
         std::lock_guard lock(state.mu);

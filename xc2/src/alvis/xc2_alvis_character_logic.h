@@ -92,6 +92,11 @@ struct CandidateEntry {
     uint32_t count = 0;
     uint32_t equipped = 0;
     uint32_t conflict_owner = 0;
+    std::vector<uint32_t> owners;
+    std::string owners_zh;
+    std::string owners_en;
+    std::string conflict_owner_zh;
+    std::string conflict_owner_en;
     uint8_t rarity = 0;
     bool consumable = false;
     bool is_current = false;
@@ -139,6 +144,7 @@ struct CandidateEntry {
 
     const std::string& name(bool en) const { return (en && !name_en.empty()) ? name_en : name_zh; }
     const std::string& effect(bool en) const { return (en && !effect_en.empty()) ? effect_en : effect_zh; }
+    const std::string& owners_label(bool en) const { return (en && !owners_en.empty()) ? owners_en : owners_zh; }
     const std::string& pouch_fav(bool en) const { return (en && !pouch_fav_en.empty()) ? pouch_fav_en : pouch_fav_zh; }
     const std::string& pouch_cat(bool en) const { return (en && !pouch_cat_en.empty()) ? pouch_cat_en : pouch_cat_zh; }
 };
@@ -158,6 +164,8 @@ struct GearCompareReport {
     bool has_conflict = false;
     bool appearance_changes = false;
     uint32_t conflict_owner = 0;
+    std::string conflict_owner_zh;
+    std::string conflict_owner_en;
     std::string slot_title_zh;
     std::string slot_title_en;
     std::string current_name_zh;
@@ -323,6 +331,8 @@ inline GearCompareReport compute_gear_compare(const std::string& slot_zh, const 
     r.consumable = candidate.consumable;
     r.has_conflict = candidate.conflict_owner != 0u;
     r.conflict_owner = candidate.conflict_owner;
+    r.conflict_owner_zh = candidate.conflict_owner_zh;
+    r.conflict_owner_en = candidate.conflict_owner_en;
     r.slot_title_zh = slot_zh;
     r.slot_title_en = slot_en;
     r.current_name_zh = current.name_zh.empty() ? "（空位）" : current.name_zh;
@@ -672,7 +682,10 @@ public:
             }
             if (in.tertiary) {
                 if (!is_arts_picker()) {
-                    sort_mode_ = (sort_mode_ + 1) % 4;
+                    const bool has_owner_sort =
+                        (mode_ == CharacterViewMode::DriverOverview && driver_accessory_slot_index(driver_slot_) >= 0) ||
+                        (mode_ == CharacterViewMode::BladeDetail && blade_aux_slot_index(blade_slot_) >= 0);
+                    sort_mode_ = (sort_mode_ + 1) % (has_owner_sort ? 5 : 4);
                     cand_cursor_ = 0;
                     cand_scroll_ = 0;
                 }

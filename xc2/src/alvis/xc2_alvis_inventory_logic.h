@@ -88,6 +88,7 @@ inline const char* sort_label(::alvis::bag::Sort s, bool en) {
     using S = ::alvis::bag::Sort;
     switch (s) {
         case S::Newest:     return en ? "Newest" : "从新到旧";
+        case S::Owner:      return en ? "By Owner" : "按占用者";
         case S::Id:         return en ? "ID" : "编号";
         case S::Name:       return en ? "Name / Pinyin" : "名称拼音";
         case S::Quantity:   return en ? "Qty" : "数量";
@@ -318,13 +319,14 @@ public:
 
     void cycle_filter() {
         const int next = (static_cast<int>(query_.filter) + 1) % static_cast<int>(::alvis::bag::Filter::Count);
-        query_.filter = static_cast<::alvis::bag::Filter>(next);
-        selected_ = 0;
-        scroll_top_ = 0;
+        set_filter(static_cast<::alvis::bag::Filter>(next));
     }
 
     void set_filter(::alvis::bag::Filter f) {
         query_.filter = f;
+        if (f == ::alvis::bag::Filter::Equipped && query_.sort == ::alvis::bag::Sort::Newest) {
+            query_.sort = ::alvis::bag::Sort::Owner;
+        }
         selected_ = 0;
         scroll_top_ = 0;
     }

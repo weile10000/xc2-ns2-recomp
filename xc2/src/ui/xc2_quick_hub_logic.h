@@ -4,6 +4,7 @@
 #pragma once
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
@@ -225,21 +226,45 @@ inline HubLayout compute_hub_layout(const Rect2D& safe_rect, float sc, float ope
     return L;
 }
 
+inline constexpr std::array<float, 3> kHubTextScales = {1.00f, 1.15f, 1.30f};
+
+inline float clamp_hub_text_scale(float s) {
+    if (!std::isfinite(s) || s <= 0.f) return 1.00f;
+    return std::clamp(s, 0.85f, 1.40f);
+}
+
+inline float next_hub_text_scale(float cur) {
+    const float c = clamp_hub_text_scale(cur);
+    for (float preset : kHubTextScales) {
+        if (preset > c + 0.02f) return preset;
+    }
+    return kHubTextScales.front();
+}
+
+inline int hub_text_scale_percent(float s) {
+    return static_cast<int>(std::lround(clamp_hub_text_scale(s) * 100.f));
+}
+
 inline Rect2D language_button(const Rect2D& bar, bool english, float sc) {
     return {bar.x + bar.w - (english ? 66.f : 136.f) * sc, bar.y, 66.f * sc, bar.h};
 }
 
-// Right-aligned Standard/Fullscreen-Expand toggle placed cleanly to the left of "[G / R3] 中文 EN".
+// Right-aligned global F2/Alvis font-size toggle placed cleanly before "[G / R3] 中文 EN".
+inline Rect2D font_scale_button(const Rect2D& bar, float sc) {
+    return {bar.x + bar.w - 294.f * sc, bar.y, 84.f * sc, bar.h};
+}
+
+// Right-aligned Standard/Fullscreen-Expand toggle placed cleanly to the left of the font-size toggle.
 inline Rect2D expand_button(const Rect2D& bar, float sc) {
-    return {bar.x + bar.w - 284.f * sc, bar.y, 74.f * sc, bar.h};
+    return {bar.x + bar.w - 376.f * sc, bar.y, 74.f * sc, bar.h};
 }
 
 inline Rect2D compute_tab_rect(const Rect2D& tab_bar, int idx, int count, float sc) {
     if (count <= 0 || idx < 0 || idx >= count) return {};
     const float gap = 8.f * sc;
     const float max_tab_w = 210.f * sc;
-    // Reserve right-hand controls ("[展开/还原]" + "[G / R3]" + "中文" + "EN") so tabs never overlap them.
-    const float right_reserve = 296.f * sc;
+    // Reserve right-hand controls ("[展开/还原]" + "[字 100%]" + "[G / R3]" + "中文" + "EN") so tabs never overlap them.
+    const float right_reserve = 388.f * sc;
     const float usable_w = (std::max)(80.f * sc, tab_bar.w - right_reserve);
     const float avail = usable_w - gap * static_cast<float>(count - 1);
     const float tab_w = (std::min)(max_tab_w, (std::max)(72.f * sc, avail / static_cast<float>(count)));

@@ -100,6 +100,8 @@ struct HubState {
     std::atomic<bool> hub_locked{false};
     std::atomic<bool> hub_expanded{false};
     bool hub_expanded_loaded = false;
+    std::atomic<float> hub_text_scale{1.0f};
+    bool hub_text_scale_loaded = false;
     std::atomic<bool> pending_open_after_cap{false};
     std::atomic<float> anim_time{0.f};
     std::atomic<float> hub_open_t{0.f};
@@ -124,6 +126,7 @@ struct HubState {
 
     std::mutex mu;
     std::vector<HubModuleDesc> modules;
+    std::vector<HubModuleDesc> bg_modules;
     int active_tab = 0;
     std::string pending_module_id;
     std::string last_shell_tab_id = "save_slots";
@@ -311,7 +314,10 @@ void draw_quick_hub(const nxrt::gfx::CanvasBuildCtx& c) {
     const float open_t = s.hub_open_t.load(std::memory_order_relaxed);
     if (open_t <= 0.005f) return;
 
-    const float sc = c.scale;
+    const float text_scale = logic::clamp_hub_text_scale(s.hub_text_scale.load(std::memory_order_relaxed));
+    nxrt::gfx::CanvasBuildCtx scaled_c = c;
+    scaled_c.scale = c.scale * text_scale;
+    const float sc = scaled_c.scale;
     const bool expanded = s.hub_expanded.load(std::memory_order_relaxed);
     const logic::HubLayout L = logic::compute_hub_layout(to_logic_rect(c.safe_rect), sc, open_t, expanded);
 
@@ -366,7 +372,7 @@ void draw_quick_hub(const nxrt::gfx::CanvasBuildCtx& c) {
     const bool locked = s.hub_locked.load(std::memory_order_acquire);
     if (active_full_bleed && locked) {
         if (active_draw) {
-            active_draw(c, c.safe_rect, open_t);
+            active_draw(scaled_c, c.safe_rect, open_t);
         }
         return;
     }
@@ -436,6 +442,26 @@ void draw_quick_hub(const nxrt::gfx::CanvasBuildCtx& c) {
                (expanded ? 0x8CF2FFFFu : 0xA8C8DA00u) | a_byte, ename);
     }
 
+    {
+        const auto fr = logic::font_scale_button(L.tab_bar, sc);
+        const int pct = logic::hub_text_scale_percent(text_scale);
+        const bool boosted = pct > 100;
+        nxrt::gfx::SdfDrawParams fb{};
+        fb.x = fr.x; fb.y = fr.y; fb.w = fr.w; fb.h = fr.h;
+        fb.mode = nxrt::gfx::SdfMode::ChamferBox;
+        fb.bevel_px = 7.f * sc; fb.border_px = 1.3f * sc; fb.alpha = open_t;
+        fb.fill_rgba0 = boosted ? 0x174462FFu : 0x0A1B2EE0u;
+        fb.fill_rgba1 = boosted ? 0x102F4AFFu : 0x071526E0u;
+        fb.border_rgba = boosted ? 0x6BE7F8FFu : 0x4A85A388u;
+        c.emit_sdf(fb);
+        char fname[24];
+        std::snprintf(fname, sizeof(fname), "%s %d%%", hub_english() ? "A" : "字", pct);
+        float fw = 0, fh = 0;
+        c.measure_text(14.5f * sc, fname, &fw, &fh);
+        c.text(fr.x + (fr.w - fw) * 0.5f, fr.y + (fr.h - fh) * 0.5f, 14.5f * sc,
+               (boosted ? 0x8CF2FFFFu : 0xA8C8DA00u) | a_byte, fname);
+    }
+
     const auto left = logic::language_button(L.tab_bar, false, sc);
     c.text(left.x - 64.f * sc, left.y + 9.f * sc, 13.f * sc, 0x94BDD500u | a_byte, "[G / R3]");
     for (bool english : {false, true}) {
@@ -492,7 +518,7 @@ void draw_quick_hub(const nxrt::gfx::CanvasBuildCtx& c) {
     }
 
     if (active_draw) {
-        active_draw(c, to_gfx_rect(L.body), open_t);
+        active_draw(scaled_c, to_gfx_rect(L.body), open_t);
     } else {
         c.text(L.body.x + 16.f * sc, L.body.y + 18.f * sc, 16.f * sc,
                0xA8C8DA00u | a_byte, xc2::ui::tr("暂无已注册模块", "No modules available"));
@@ -522,14 +548,19 @@ void register_hub_module(HubModuleDesc desc) {
     if (!desc.id || !desc.title) return;
     auto& s = st();
     std::lock_guard<std::mutex> lk(s.mu);
-    for (auto& m : s.modules) {
+    auto& dst = desc.hidden ? s.bg_modules : s.modules;
+    auto& other = desc.hidden ? s.modules : s.bg_modules;
+    other.erase(std::remove_if(other.begin(), other.end(),
+                               [&](const HubModuleDesc& m) { return m.id && std::string(m.id) == desc.id; }),
+                other.end());
+    for (auto& m : dst) {
         if (m.id && std::string(m.id) == desc.id) {
             m = std::move(desc);
             return;
         }
     }
-    s.modules.push_back(std::move(desc));
-    std::stable_sort(s.modules.begin(), s.modules.end(),
+    dst.push_back(std::move(desc));
+    std::stable_sort(dst.begin(), dst.end(),
                      [](const HubModuleDesc& a, const HubModuleDesc& b) { return a.order < b.order; });
 }
 
@@ -615,7 +646,7 @@ void init_quick_hub(nxrt::gfx::Renderer* renderer) {
     }
     s.enabled.store(true, std::memory_order_release);
     push_toast(tr("ConduitRT Quick Hub 就绪", "ConduitRT Quick Hub ready"),
-               tr("按 [F2] 打开存档管理、世界图鉴和试衣间", "Press [F2] for saves, World Codex and Fitting Room"), 0x62E2F5FFu, 4.0f, 8);
+               tr("按 [F2] 打开存档管理、世界图鉴和 Alvis 界面", "Press [F2] for saves, World Codex and Alvis UI"), 0x62E2F5FFu, 4.0f, 8);
     NXLOG_I(kTag, "ConduitRT QuickHub armed ([xc2] ui_conduit = true, press F2 to toggle)");
 }
 
@@ -909,9 +940,16 @@ void tick_quick_hub(float dt_sec) {
         s.hub_expanded_loaded = true;
         s.hub_expanded.store(nxrt::config_get_bool("xc2", "hub_expanded", false), std::memory_order_relaxed);
     }
+    if (!s.hub_text_scale_loaded) {
+        s.hub_text_scale_loaded = true;
+        const float loaded_sc = logic::clamp_hub_text_scale(
+            static_cast<float>(nxrt::config_get_double("xc2", "hub_text_scale", 1.0)));
+        s.hub_text_scale.store(loaded_sc, std::memory_order_relaxed);
+    }
     const bool expanded = s.hub_expanded.load(std::memory_order_relaxed);
     const logic::Rect2D safe_rect = to_logic_rect(safe_gfx);
-    const float sc = (safe_rect.h > 0.f) ? (safe_rect.h / 1080.0f) : 1.0f;
+    const float base_sc = (safe_rect.h > 0.f) ? (safe_rect.h / 1080.0f) : 1.0f;
+    const float sc = base_sc * logic::clamp_hub_text_scale(s.hub_text_scale.load(std::memory_order_relaxed));
     const logic::HubLayout L = logic::compute_hub_layout(safe_rect, sc, next, expanded);
 
     if (visually_open && !areas.load()) {
@@ -1080,6 +1118,18 @@ void tick_quick_hub(float dt_sec) {
                     sfx::play(sfx::Cue::Tab);
                     continue;
                 }
+                if (logic::point_in_rect(mx, my, logic::font_scale_button(L.tab_bar, sc))) {
+                    const float next_sc = logic::next_hub_text_scale(s.hub_text_scale.load(std::memory_order_relaxed));
+                    s.hub_text_scale.store(next_sc, std::memory_order_relaxed);
+                    char sbuf[16];
+                    std::snprintf(sbuf, sizeof(sbuf), "%.2f", next_sc);
+                    std::string werr;
+                    if (!nxrt::config_write_keys("xc2", {{"hub_text_scale", sbuf}}, &werr)) {
+                        nxrt::config_set("xc2", "hub_text_scale", sbuf);
+                    }
+                    sfx::play(sfx::Cue::Tab);
+                    continue;
+                }
                 if (logic::point_in_rect(mx, my, logic::language_button(L.tab_bar, false, sc))) {
                     hub_language.store(HubLanguage::Chinese);
                     sfx::play(sfx::Cue::Tab);
@@ -1191,11 +1241,14 @@ void tick_quick_hub(float dt_sec) {
         }
     }
 
-    // Tick ALL registered modules (so background features like Auto-Save run while closed) + toast queue.
+    // Tick ALL registered modules (including hidden modules integrated into Alvis) + toast queue.
     std::vector<std::function<void(float, bool)>> tick_cbs;
     {
         std::lock_guard<std::mutex> lk(s.mu);
         for (const auto& m : s.modules) {
+            if (m.on_tick) tick_cbs.push_back(m.on_tick);
+        }
+        for (const auto& m : s.bg_modules) {
             if (m.on_tick) tick_cbs.push_back(m.on_tick);
         }
         s.toasts.tick(dt);

@@ -99,9 +99,10 @@ struct CharacterViewData {
     std::vector<CandidateEntry> candidates;
     GearCompareReport compare{};
 
-    // Live transparent 3D studio texture (0 if not yet ready -> graceful portrait fallback)
+    // Live transparent 3D studio texture (0 if not yet ready)
     uint64_t studio_tex_handle = 0;
     bool studio_loading = false;
+    bool studio_failed = false;
 };
 
 struct CharacterLayout {
@@ -226,15 +227,19 @@ inline CharacterLayout compute_character_layout(const Rect2D& workspace, float s
         const bool aux_inline = (ctrl.mode() == CharacterViewMode::BladeDetail &&
                                  ctrl.active_expansion_mode() == CandidateExpansionMode::InlineSubList);
         const int active_aux = aux_inline ? blade_aux_slot_index(ctrl.blade_slot()) : -1;
-        const float inline_h = aux_inline ? (compact ? 196.f : 228.f) * sc : 0.f;
+        const float ch = (compact ? 58.f : 66.f) * sc;
+        const float ah = (compact ? 48.f : 54.f) * sc;
+        const float ag = (compact ? 5.f : 7.f) * sc;
+        const float eh = (compact ? 46.f : 52.f) * sc;
+        const float fixed_slots_h = (compact ? 36.f : 42.f) * sc + ch + (compact ? 24.f : 28.f) * sc +
+                                    3.f * (ah + ag) + (compact ? 14.f : 18.f) * sc + 2.f * eh + ag + pad;
+        const float avail_inline = (std::max)(76.f * sc, L.left_col.h - fixed_slots_h - ag);
+        const float inline_h = aux_inline ? (std::min)((compact ? 196.f : 228.f) * sc, avail_inline) : 0.f;
 
         float y = L.left_col.y + (compact ? 36.f : 42.f) * sc;
-        const float ch = (compact ? 58.f : 66.f) * sc;
         L.chip_slot = {lx, y, lw, ch};
         y += ch + (compact ? 24.f : 28.f) * sc;
 
-        const float ah = (compact ? 48.f : 54.f) * sc;
-        const float ag = (compact ? 5.f : 7.f) * sc;
         for (int i = 0; i < 3; ++i) {
             L.aux_slots[static_cast<size_t>(i)] = {lx, y, lw, ah};
             y += ah + ag;
@@ -242,13 +247,12 @@ inline CharacterLayout compute_character_layout(const Rect2D& workspace, float s
                 L.inline_box = {lx + 6.f * sc, y, lw - 6.f * sc, inline_h};
                 L.inline_list = shell::compute_list_metrics(
                     {L.inline_box.x + 8.f * sc, L.inline_box.y + 30.f * sc,
-                     L.inline_box.w - 18.f * sc, L.inline_box.h - 36.f * sc},
+                     L.inline_box.w - 18.f * sc, (std::max)(36.f * sc, L.inline_box.h - 36.f * sc)},
                     (compact ? 34.f : 38.f) * sc, 3.f * sc);
                 y += inline_h + ag;
             }
         }
         y += (compact ? 14.f : 18.f) * sc;
-        const float eh = (compact ? 46.f : 52.f) * sc;
         L.weapon_look_slot = {lx, y, lw, eh};
         y += eh + ag;
         L.affinity_slot = {lx, y, lw, eh};
@@ -308,8 +312,8 @@ inline void draw_gear_icon(const nxrt::gfx::CanvasBuildCtx& c, const ui::WilayAt
 }
 
 inline void draw_studio_subject(const nxrt::gfx::CanvasBuildCtx& c, const Rect2D& stage, uint64_t tex_handle,
-                                uint16_t fallback_char_id, uint8_t accent_elem, float sc, float alpha,
-                                const ui::WilayAtlas* face, const ui::WilayAtlas* mnu_face, bool en,
+                                bool studio_failed, uint16_t fallback_char_id, uint8_t accent_elem, float sc,
+                                float alpha, const ui::WilayAtlas* face, const ui::WilayAtlas* mnu_face, bool en,
                                 bool is_blade, const std::string& fallback_name) {
     const float cx = stage.x + stage.w * 0.5f;
     // Soft Alvis holographic pedestal ellipse/bar near the feet.
@@ -339,7 +343,13 @@ inline void draw_studio_subject(const nxrt::gfx::CanvasBuildCtx& c, const Rect2D
         return;
     }
 
-    // Graceful portrait fallback while 3D model is decoding or unavailable.
+    // While the 3D model is actively decoding/uploading, keep the stage clean on the pedestal
+    // so switching tabs never flashes a 2D portrait for a few frames. Only show the 2D portrait
+    // fallback if the 3D model actually failed or is unavailable.
+    if (!studio_failed) {
+        return;
+    }
+
     const float cy = stage.y + stage.h * 0.45f;
     const float r_out = (std::min)(stage.w, stage.h) * 0.30f;
     const theme::Color ring_col = is_blade ? blades_ui::detail::elem_col(accent_elem) : theme::kCyan;
@@ -348,7 +358,7 @@ inline void draw_studio_subject(const nxrt::gfx::CanvasBuildCtx& c, const Rect2D
     const float hsz = r_out * 1.25f;
     theme::draw_portrait(c, face, mnu_face, fallback_char_id,
                          {cx - hsz * 0.5f, cy - hsz * 0.5f, hsz, hsz}, sc, alpha, ring_col);
-    const std::string tag = fallback_name + (en ? " · 3D Model Loading" : " · 实时 3D 加载中");
+    const std::string tag = fallback_name + (en ? " · 3D Unavailable" : " · 暂缺 3D 模型");
     float tw = 0.f, th = 0.f;
     c.measure_text(13.f * sc, tag.c_str(), &tw, &th);
     c.text(cx - tw * 0.5f, ped_y - th - 8.f * sc, 13.f * sc, theme::with_alpha(theme::kMuted, alpha), tag.c_str());
@@ -685,8 +695,10 @@ inline void draw_compare_right_card(const nxrt::gfx::CanvasBuildCtx& c, const Ch
         y += 22.f * sc;
     }
     if (cmp.has_conflict) {
-        const std::string conf = (en ? "Will unequip from owner #" : "应用时将自动从原持有者卸下：#") +
-                                 std::to_string(cmp.conflict_owner);
+        const std::string& resolved_nm = en ? cmp.conflict_owner_en : cmp.conflict_owner_zh;
+        const std::string owner_txt = resolved_nm.empty() ? ("#" + std::to_string(cmp.conflict_owner)) : resolved_nm;
+        const std::string conf = en ? ("Will unequip from " + owner_txt)
+                                    : ("应用时将自动从 " + owner_txt + " 卸下");
         c.text(rx, y, 13.5f * sc, theme::with_alpha(theme::kAmber, alpha), conf.c_str());
         y += 22.f * sc;
     }
@@ -747,16 +759,22 @@ inline void draw_high_density_drawer(const nxrt::gfx::CanvasBuildCtx& c, const C
     } else {
         const bool is_pouch_drawer = (ctrl.mode() == CharacterViewMode::DriverOverview &&
                                       driver_pouch_slot_index(ctrl.driver_slot()) >= 0);
+        const bool is_acc_drawer = (ctrl.mode() == CharacterViewMode::DriverOverview &&
+                                    driver_accessory_slot_index(ctrl.driver_slot()) >= 0);
         theme::draw_pill(c, L.drawer_filter_pill, sc, alpha,
                          ctrl.spare_only() ? (en ? "Spare [X]" : "仅闲置 [X]") : (en ? "Owned [X]" : "全部持有 [X]"),
                          ctrl.spare_only(), false);
-        const char* sort_lbls_gear[] = {en ? "Newest [Y]" : "从新到旧 [Y]", en ? "Effect [Y]" : "按效果 [Y]",
-                                        en ? "Rarity [Y]" : "按稀有 [Y]", en ? "Name [Y]" : "按名称 [Y]"};
+        const char* sort_lbls_acc[] = {en ? "Newest [Y]" : "从新到旧 [Y]", en ? "Owner [Y]" : "按占用者 [Y]",
+                                       en ? "Effect [Y]" : "按效果 [Y]", en ? "Rarity [Y]" : "按稀有 [Y]",
+                                       en ? "Name [Y]" : "按名称 [Y]"};
+        const char* sort_lbls_chip[] = {en ? "Newest [Y]" : "从新到旧 [Y]", en ? "ATK [Y]" : "按攻击 [Y]",
+                                        en ? "ATK [Y]" : "按攻击 [Y]", en ? "Name [Y]" : "按名称 [Y]"};
         const char* sort_lbls_pouch[] = {en ? "Favorite [Y]" : "喜爱优先 [Y]", en ? "Newest [Y]" : "从新到旧 [Y]",
                                          en ? "Trust [Y]" : "按信赖 [Y]", en ? "Name [Y]" : "按名称 [Y]"};
         const char* slbl = is_pouch_drawer ? sort_lbls_pouch[ctrl.sort_mode() % 4]
-                                           : sort_lbls_gear[ctrl.sort_mode() % 4];
-        theme::draw_pill(c, L.drawer_sort_pill, sc, alpha, slbl, false, false);
+                           : is_acc_drawer ? sort_lbls_acc[ctrl.sort_mode() % 5]
+                                           : sort_lbls_chip[ctrl.sort_mode() % 4];
+        theme::draw_pill(c, L.drawer_sort_pill, sc, alpha, slbl, is_acc_drawer && (ctrl.sort_mode() % 5 == 1), false);
     }
 
     const int total = static_cast<int>(data.candidates.size());
@@ -810,20 +828,25 @@ inline void draw_high_density_drawer(const nxrt::gfx::CanvasBuildCtx& c, const C
         }
 
         const float tx = rr.x + isz + 18.f * sc;
-        char qbuf[32]{};
+        const bool all_occ_other = (item.conflict_owner != 0u && !item.is_current);
+        char qbuf[40]{};
         if (item.kind == CandidateActionKind::EquipOrUpgradeArt) {
             std::snprintf(qbuf, sizeof(qbuf), "Lv.%u", item.art_rank);
         } else if (item.is_current) std::snprintf(qbuf, sizeof(qbuf), "%s", en ? "EQP" : "已装");
         else if (item.item_id == 0) std::snprintf(qbuf, sizeof(qbuf), "%s", en ? "CLR" : "卸下");
-        else std::snprintf(qbuf, sizeof(qbuf), "x%u", item.count);
+        else if (all_occ_other) std::snprintf(qbuf, sizeof(qbuf), "x%u %s", item.count, en ? "EQ" : "占");
+        else if (item.equipped > 0 && item.count > item.equipped) {
+            std::snprintf(qbuf, sizeof(qbuf), "x%u (%s%u)", item.count, en ? "Sp" : "闲", item.count - item.equipped);
+        } else std::snprintf(qbuf, sizeof(qbuf), "x%u", item.count);
         float qw = 0.f, qh = 0.f;
         c.measure_text(13.5f * sc, qbuf, &qw, &qh);
-        c.text(rr.x + rr.w - 10.f * sc - qw, rr.y + 8.f * sc, 13.5f * sc,
-               theme::with_alpha((item.kind == CandidateActionKind::EquipOrUpgradeArt && item.art_rank >= 5)
-                                     ? theme::kGoldBright
-                                     : item.is_current ? theme::kCyan : is_gold ? theme::kGoldBright : theme::kMuted,
-                                 alpha),
-               qbuf);
+        const theme::Color qcol =
+            (item.kind == CandidateActionKind::EquipOrUpgradeArt && item.art_rank >= 5) ? theme::kGoldBright
+            : item.is_current ? theme::kCyan
+            : all_occ_other   ? theme::kAmber
+            : is_gold         ? theme::kGoldBright
+                              : theme::kMuted;
+        c.text(rr.x + rr.w - 10.f * sc - qw, rr.y + 8.f * sc, 13.5f * sc, theme::with_alpha(qcol, alpha), qbuf);
 
         const std::string& pfav = item.pouch_fav(en);
         const std::string& pcat = item.pouch_cat(en);
@@ -836,8 +859,12 @@ inline void draw_high_density_drawer(const nxrt::gfx::CanvasBuildCtx& c, const C
                                     : theme::kWhite;
         c.text(tx, rr.y + 6.f * sc, 15.f * sc, theme::with_alpha(nm_col, alpha), nm.c_str());
 
+        const std::string& own_lbl = item.owners_label(en);
         std::string sub_raw = item.effect(en);
-        if (!pfav.empty() || !pcat.empty()) {
+        if (!own_lbl.empty()) {
+            const std::string own_tag = (en ? "[Eq: " : "[占: ") + own_lbl + "]";
+            sub_raw = sub_raw.empty() ? own_tag : (own_tag + " · " + sub_raw);
+        } else if (!pfav.empty() || !pcat.empty()) {
             std::string pref_tag;
             if (!pfav.empty()) pref_tag += (en ? "Fav: " : "最爱：") + pfav;
             if (!pcat.empty()) {
@@ -850,6 +877,8 @@ inline void draw_high_density_drawer(const nxrt::gfx::CanvasBuildCtx& c, const C
                                                        [&](const std::string& s) { return ui::sdf::text_width(c, 12.f * sc, s.c_str()); });
         if (!eff.empty()) {
             const theme::Color sub_col = is_gold ? theme::kGold
+                                         : all_occ_other ? theme::kAmber
+                                         : !own_lbl.empty() ? theme::kCyan
                                          : !pfav.empty() ? theme::kGold
                                          : !pcat.empty() ? theme::kCyan
                                          : theme::kMuted;
@@ -870,9 +899,14 @@ inline void draw_inline_aux_sublist(const nxrt::gfx::CanvasBuildCtx& c, const Ch
                                     float alpha, const CharacterController& ctrl, const CharacterViewData& data,
                                     bool en, const ui::WilayAtlas* item_atlas = nullptr) {
     theme::fill_rect(c, L.inline_box, 0x091A30E8u, 0x051020F0u, alpha, theme::kCyanSoft, 8.f * sc, 1.2f * sc);
+    const char* aux_sorts[] = {en ? "Newest" : "从新到旧", en ? "Owner" : "按占用者", en ? "Effect" : "按效果",
+                               en ? "Rarity" : "按稀有", en ? "Name" : "按名称"};
+    const std::string aux_hdr =
+        (en ? "Aux Core · [X] " : "辅助核心 · [X]") +
+        std::string(ctrl.spare_only() ? (en ? "Spare" : "仅闲置") : (en ? "All" : "全部")) +
+        " · [Y]" + aux_sorts[ctrl.sort_mode() % 5];
     c.text(L.inline_box.x + 10.f * sc, L.inline_box.y + 6.f * sc, 12.5f * sc,
-           theme::with_alpha(theme::kCyan, alpha),
-           en ? "Select Aux Core (Scrollable · [X] Spare)" : "选择辅助核心（轻量下挂 · 可滚动 · [X] 仅闲置）");
+           theme::with_alpha(theme::kCyan, alpha), aux_hdr.c_str());
 
     const int total = static_cast<int>(data.candidates.size());
     if (total == 0) {
@@ -911,6 +945,7 @@ inline void draw_inline_aux_sublist(const nxrt::gfx::CanvasBuildCtx& c, const Ch
                            alpha, is_gold ? theme::kGoldBright : item.is_current ? theme::kCyan : 0x70DEEDFFu);
         }
 
+        const bool all_occ_other = (item.conflict_owner != 0u && !item.is_current);
         char qbuf[24]{};
         if (item.is_current) std::snprintf(qbuf, sizeof(qbuf), "%s", en ? "EQP" : "已装");
         else if (item.item_id == 0) std::snprintf(qbuf, sizeof(qbuf), "%s", en ? "CLR" : "卸下");
@@ -918,11 +953,28 @@ inline void draw_inline_aux_sublist(const nxrt::gfx::CanvasBuildCtx& c, const Ch
         float qw = 0.f, qh = 0.f;
         c.measure_text(12.5f * sc, qbuf, &qw, &qh);
         c.text(rr.x + rr.w - 8.f * sc - qw, rr.y + (rr.h - qh) * 0.5f, 12.5f * sc,
-               theme::with_alpha(is_gold ? theme::kGoldBright : theme::kMuted, alpha), qbuf);
+               theme::with_alpha(all_occ_other ? theme::kAmber : is_gold ? theme::kGoldBright : theme::kMuted, alpha),
+               qbuf);
+
+        float right_edge = rr.x + rr.w - 8.f * sc - qw - 6.f * sc;
+        const std::string& own_lbl = item.owners_label(en);
+        if (!own_lbl.empty()) {
+            const float max_own_w = (std::max)(40.f * sc, rr.w * 0.42f);
+            const std::string otag = ui::sdf::truncate_text(
+                "[" + own_lbl + "]", max_own_w,
+                [&](const std::string& s) { return ui::sdf::text_width(c, 11.5f * sc, s.c_str()); });
+            float ow = 0.f, oh = 0.f;
+            c.measure_text(11.5f * sc, otag.c_str(), &ow, &oh);
+            right_edge -= ow;
+            c.text(right_edge, rr.y + (rr.h - oh) * 0.5f, 11.5f * sc,
+                   theme::with_alpha(all_occ_other ? theme::kAmber : theme::kCyan, alpha), otag.c_str());
+            right_edge -= 6.f * sc;
+        }
 
         const float tx = ir.x + isz + 8.f * sc;
-        const std::string nm = ui::sdf::truncate_text(item.name(en), rr.x + rr.w - tx - qw - 14.f * sc,
-                                                      [&](const std::string& s) { return ui::sdf::text_width(c, 13.5f * sc, s.c_str()); });
+        const std::string nm = ui::sdf::truncate_text(
+            item.name(en), (std::max)(40.f * sc, right_edge - tx),
+            [&](const std::string& s) { return ui::sdf::text_width(c, 13.5f * sc, s.c_str()); });
         c.text(tx, rr.y + (rr.h - 14.f * sc) * 0.5f, 13.5f * sc,
                theme::with_alpha(is_gold ? theme::kGoldBright : item.is_current ? theme::kCyan : theme::kWhite, alpha),
                nm.c_str());
@@ -1121,8 +1173,8 @@ inline void draw_character_workspace(const nxrt::gfx::CanvasBuildCtx& c, const R
     if (ctrl.mode() == CharacterViewMode::DriverOverview) {
         const Rect2D model_area{L.center_stage.x, L.center_stage.y, L.center_stage.w,
                                 (std::max)(140.f * sc, L.blade_cards[0].y - L.center_stage.y - 10.f * sc)};
-        detail::draw_studio_subject(c, model_area, data.studio_tex_handle, data.driver_id, 0, sc, alpha,
-                                    face, mnu_face, en, false,
+        detail::draw_studio_subject(c, model_area, data.studio_tex_handle, data.studio_failed, data.driver_id, 0, sc,
+                                    alpha, face, mnu_face, en, false,
                                     blades_ui::detail::resolve_driver_name(data.driver_id, en));
 
         // Bottom 3 Engaged Blade Cards (distinct [A] Blade Detail vs [X] Swap Blade)
@@ -1186,8 +1238,8 @@ inline void draw_character_workspace(const nxrt::gfx::CanvasBuildCtx& c, const R
     } else {
         const Rect2D model_area{L.center_stage.x, L.center_stage.y, L.center_stage.w,
                                 (std::max)(140.f * sc, L.linked_driver_card.y - L.center_stage.y - 10.f * sc)};
-        detail::draw_studio_subject(c, model_area, data.studio_tex_handle, data.blade_id, data.blade_element,
-                                    sc, alpha, face, mnu_face, en, true,
+        detail::draw_studio_subject(c, model_area, data.studio_tex_handle, data.studio_failed, data.blade_id,
+                                    data.blade_element, sc, alpha, face, mnu_face, en, true,
                                     blades_ui::detail::resolve_blade_name(db, snap, data.blade_id, en));
 
         // Linked Driver Card (returns to Driver Overview with preserved context)

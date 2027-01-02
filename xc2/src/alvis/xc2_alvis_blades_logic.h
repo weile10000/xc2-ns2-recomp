@@ -72,11 +72,11 @@ class ModelRequestGate {
 public:
     static constexpr double kSettleSec = 0.18;
 
-    void on_selection_changed(uint16_t blade_id, bool locked, double now_sec) {
+    void on_selection_changed(uint16_t blade_id, bool locked, double now_sec, bool immediate = false) {
         if (blade_id == desired_blade_ && locked == desired_locked_) return;
         desired_blade_ = blade_id;
         desired_locked_ = locked;
-        settle_until_sec_ = now_sec + kSettleSec;
+        settle_until_sec_ = immediate ? now_sec : (now_sec + kSettleSec);
         ++generation_;
         // Immediately invalidate any previously matching ready model so an old Blade never impersonates the new one.
         if (active_.blade_id != desired_blade_ || desired_locked_) {

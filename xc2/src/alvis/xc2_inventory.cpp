@@ -409,10 +409,21 @@ Snapshot inspect(const uint8_t *bytes, const uint8_t *ira = nullptr) {
         const uint32_t wear_n = (std::min<uint32_t>)(s.copies ? s.copies : s.count, static_cast<uint32_t>(ows.size()));
         if (s.equipped < wear_n) s.equipped = wear_n;
         if (s.owners.size() < ows.size()) {
+            std::unordered_map<uint32_t, size_t> have, want;
+            for (uint32_t ow : s.owners) ++have[ow];
+            for (uint32_t ow : ows) ++want[ow];
             for (uint32_t ow : ows) {
-                if (std::find(s.owners.begin(), s.owners.end(), ow) == s.owners.end())
+                if (have[ow] < want[ow]) {
                     s.owners.push_back(ow);
+                    ++have[ow];
+                }
             }
+        }
+    }
+    // Always order equipment owners by ascending Driver ID (< 1001) then Blade ID (>= 1001).
+    for (auto &[iid, s] : out.stock) {
+        if (s.owners.size() > 1) {
+            std::sort(s.owners.begin(), s.owners.end());
         }
     }
     // Record active party Drivers and their engaged Blades so loadout displays can prioritize active party.
@@ -2196,10 +2207,11 @@ struct Browser {
                                  tr("未持有", "Missing"),        tr("装备中", "Equipped"),
                                  tr("有闲置装备", "Spare gear"), tr("我的收藏", "Favorites"),
                                  tr("已勾选", "Selected")};
-        const char *sorts[] = {tr("从新到旧", "Newest"),     tr("物品编号", "Item ID"),
-                               tr("名称 A-Z", "Name A-Z"),  tr("数量降序", "Quantity"),
-                               tr("稀有度", "Rarity"),       tr("基础价格", "Base price"),
-                               tr("效果 低→高", "Effect ↑"), tr("效果 高→低", "Effect ↓")};
+        const char *sorts[] = {tr("从新到旧", "Newest"),     tr("按占用者", "By Owner"),
+                               tr("物品编号", "Item ID"),    tr("名称 A-Z", "Name A-Z"),
+                               tr("数量降序", "Quantity"),   tr("稀有度", "Rarity"),
+                               tr("基础价格", "Base price"), tr("效果 低→高", "Effect ↑"),
+                               tr("效果 高→低", "Effect ↓")};
         std::string searchLabel = bridge.typing    ? "> " + q.text + "_"
                                   : q.text.empty() ? tr("搜索  [H]", "Search  [H]")
                                                    : q.text;
@@ -3181,6 +3193,7 @@ void init(std::function<bool()> backup, std::function<std::filesystem::path()> p
     d.title = "物品管理";
     d.title_en = "Inventory";
     d.order = 91;
+    d.hidden = true;  // P5-7: integrated into full-bleed Alvis workspace; keep background tick active.
     d.subtitle = "Alvis   /   背包与装备";
     d.subtitle_en = "Alvis   /   Inventory & equipment";
     d.footer_hint =
