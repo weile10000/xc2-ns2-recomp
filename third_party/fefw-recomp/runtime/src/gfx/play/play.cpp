@@ -1875,6 +1875,13 @@ void stop() {
     st.started = false;
 }
 
+void release_overlay() {
+    G& st = g();
+    if (st.started || !st.overlay) return;
+    st.renderer->set_overlay_hook({});
+    st.overlay.reset();
+}
+
 bool overlay_blocks_game() {
     const G& st = g();
     return st.started && st.overlay && st.overlay->blocks_game();

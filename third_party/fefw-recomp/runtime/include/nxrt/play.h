@@ -54,6 +54,8 @@ struct StartOptions {
 };
 bool start(const StartOptions& opt);        // after nxrt::init, the renderer and the NVN back end; installs the hid input source and the hooks
 void stop();                                // saves changed settings, removes the hooks and the input source
+// After stop(), before destroying a caller-owned renderer/device. No frames may be in progress.
+void release_overlay();
 // Run only the frame-boundary pacing and low-latency markers (no SDL event pump, settings, or input drain).
 // Used by games without GamePlay::frame_update (e.g. XC2 3.0.1 ml::DevGraphNx::renderSyncSys).
 void frame_boundary_tick();

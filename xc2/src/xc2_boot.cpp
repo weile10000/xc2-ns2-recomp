@@ -96,6 +96,9 @@ struct Xc2PgoFlushArm {
 #include "pbr/xc2_pbr_lighting.h"
 #include "physics/xc2_bone_probe.h"
 #include "play/xc2_play_defaults.h"
+#ifdef XC2_ALVIS_PREVIEW
+#include "alvis/xc2_render_sample.h"
+#endif
 
 // The build the log reports. Both build paths fill this in: tools\build\build-boot.ps1 and xc2\release\CMakeLists.txt
 // run `git describe --tags --always --dirty`, so a player's log says which build ran (tag, commit, and whether the
@@ -346,8 +349,21 @@ int main(int argc, char **argv) {
         if (!gfx_device) die("graphics device: %s", err.c_str());
         nxrt::gfx::RendererDesc rd;
         rd.headless_width = 1280; rd.headless_height = 720;
+#ifdef XC2_ALVIS_PREVIEW
+        const bool sample = headless && !prepare_only && std::getenv("XC2_ALVIS_RENDER_SAMPLE");
+        if (sample) { rd.headless_width = 1920; rd.headless_height = 1080; }
+#endif
         gfx_renderer = nxrt::gfx::Renderer::create(*gfx_device, rd, &err);
         if (!gfx_renderer) die("renderer: %s", err.c_str());
+#ifdef XC2_ALVIS_PREVIEW
+        if (sample) {
+            const int result = xc2::alvis::render_sample(*gfx_device, *gfx_renderer);
+            gfx_renderer.reset();
+            gfx_device.reset();
+            nxrt::shutdown();
+            return result;
+        }
+#endif
         // Enter borderless/exclusive fullscreen only after the Vulkan device and initial swapchain exist so Windows
         // display/driver hooks cannot deadlock on an un-pumped borderless HWND before Vulkan enumeration (issue #18).
         if (!headless) {

@@ -1669,6 +1669,10 @@ public:
         }
     }
 
+    void set_subject_only(bool enabled) {
+        if (subject_only_.exchange(enabled) != enabled) dirty_.store(true, std::memory_order_release);
+    }
+
     void set_camera_preset(CameraPreset preset) {
         std::lock_guard<std::mutex> lk(mu_);
         motion_.preset_ = preset;
@@ -1922,9 +1926,20 @@ public:
         }
     }
 
-    bool request_screenshot(const std::string& output_path) {
-        if (output_path.empty() || !active_.load(std::memory_order_acquire)) return false;
+    bool take_subject_frame(std::vector<uint8_t>& rgba, uint32_t& w, uint32_t& h) {
         std::lock_guard<std::mutex> lk(mu_);
+        if (subject_frame_.empty()) return false;
+        w = kViewportW;
+        h = kViewportH;
+        rgba = std::move(subject_frame_);
+        subject_frame_.clear();
+        return true;
+    }
+
+    bool request_screenshot(const std::string& output_path, bool subject = false) {
+        if ((!subject && output_path.empty()) || !active_.load(std::memory_order_acquire)) return false;
+        std::lock_guard<std::mutex> lk(mu_);
+        if (subject && (!subject_only_.load() || !subject_frame_.empty())) return false;
         if (!gpu_.gpu_ready_ || gpu_.gpu_cache_.find(active_gpu_key_) == gpu_.gpu_cache_.end()) return false;
         if (shot_busy_) return false;
         shot_req_path_ = output_path;
@@ -2144,7 +2159,7 @@ private:
             out_path = shot_active_path_;
             shot_active_path_.clear();
         }
-        if (!gpu_.shot_readback_ || !gpu_.shot_readback_.mapped || out_path.empty()) {
+        if (!gpu_.shot_readback_ || !gpu_.shot_readback_.mapped) {
             std::lock_guard<std::mutex> lk(mu_);
             shot_busy_ = false;
             return;
@@ -2157,7 +2172,15 @@ private:
             rgba[i * 4u + 0u] = xc2::ui::studio_logic::fp16_srgb_to_u8(src[i * 4u + 0u]);
             rgba[i * 4u + 1u] = xc2::ui::studio_logic::fp16_srgb_to_u8(src[i * 4u + 1u]);
             rgba[i * 4u + 2u] = xc2::ui::studio_logic::fp16_srgb_to_u8(src[i * 4u + 2u]);
-            rgba[i * 4u + 3u] = 255u;
+            rgba[i * 4u + 3u] = out_path.empty() ?
+                xc2::ui::studio_logic::fp16_srgb_to_u8(src[i * 4u + 3u]) : 255u;
+        }
+        // Empty paths are reserved for in-memory subject snapshots. No file writer involved.
+        if (out_path.empty()) {
+            std::lock_guard<std::mutex> lk(mu_);
+            subject_frame_ = std::move(rgba);
+            shot_busy_ = false;
+            return;
         }
         if (shot_writer_.joinable()) shot_writer_.join();
         shot_writer_ = std::thread([this, path = std::move(out_path), pixels_rgba = std::move(rgba)]() mutable {
@@ -2201,8 +2224,10 @@ private:
                 NXLOG_W(kTag, "could not allocate studio screenshot readback buffer");
                 {
                     std::lock_guard<std::mutex> rlk(shot_result_mu_);
-                    shot_result_ = {false, req_path};
-                    shot_result_ready_ = true;
+                    if (!req_path.empty()) {
+                        shot_result_ = {false, req_path};
+                        shot_result_ready_ = true;
+                    }
                 }
                 std::lock_guard<std::mutex> lk(mu_);
                 shot_active_path_.clear();
@@ -2535,7 +2560,8 @@ private:
             }
         }
 
-        gpu_.record_passes(cb, ubo_slot, ubo_off, active, main_xform, attach_xforms, attach_visible, foot_delta);
+        gpu_.record_passes(cb, ubo_slot, ubo_off, active, main_xform, attach_xforms, attach_visible, foot_delta,
+                           subject_only_.load());
         record_screenshot_copy_if_pending(dev, cb);
     }
 
@@ -2548,6 +2574,7 @@ private:
 
     std::atomic<bool> active_{false};
     std::atomic<bool> dirty_{false};
+    std::atomic<bool> subject_only_{false};
     std::atomic<uint64_t> req_gen_{0};
 
     ModelRequest pending_req_;
@@ -2565,6 +2592,7 @@ private:
     StudioRenderer gpu_;
 
     bool shot_req_pending_ = false;
+    std::vector<uint8_t> subject_frame_;
     bool shot_busy_ = false;
     bool shot_copy_in_flight_ = false;
     uint32_t shot_wait_frames_ = 0;
@@ -2592,6 +2620,7 @@ void set_viewport_aspect(float aspect) { studio().set_viewport_aspect(aspect); }
 void set_external_camera(const ExternalCamera& cam) { studio().set_external_camera(cam); }
 void clear_external_camera() { studio().clear_external_camera(); }
 void set_camera_preset(CameraPreset preset) { studio().set_camera_preset(preset); }
+void set_subject_only(bool enabled) { studio().set_subject_only(enabled); }
 void set_camera_mode(CameraMode mode) { studio().set_camera_mode(mode); }
 void set_root_lock(bool locked) { studio().set_root_lock(locked); }
 void toggle_root_lock() { studio().toggle_root_lock(); }
@@ -2622,6 +2651,10 @@ std::string make_key(const std::string& model_path, const std::string& attach_mo
 }
 
 bool request_screenshot(const std::string& output_path) { return studio().request_screenshot(output_path); }
+bool request_subject_frame() { return studio().request_screenshot({}, true); }
+bool take_subject_frame(std::vector<uint8_t>& rgba, uint32_t& w, uint32_t& h) {
+    return studio().take_subject_frame(rgba, w, h);
+}
 bool take_screenshot_result(ScreenshotResult& out) { return studio().take_screenshot_result(out); }
 
 }  // namespace xc2::studio

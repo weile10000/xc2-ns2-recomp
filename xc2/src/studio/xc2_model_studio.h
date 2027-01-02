@@ -5,6 +5,7 @@
 
 #include <cstdint>
 #include <string>
+#include <vector>
 
 namespace xc2::studio {
 
@@ -151,6 +152,8 @@ void set_camera_mode(CameraMode mode);
 void set_root_lock(bool locked);
 void toggle_root_lock();
 void set_studio_theme(StudioTheme theme);
+// Composite the subject over the caller's backdrop instead of drawing the studio stage.
+void set_subject_only(bool enabled);
 void cycle_studio_theme(int delta = 1);
 void set_expression_mode(ExpressionMode mode);
 void cycle_expression_mode(int delta = 1);
@@ -197,5 +200,8 @@ struct ScreenshotResult {
 // Returns false if no model is loaded or a capture is already in flight.
 bool request_screenshot(const std::string& output_path);
 bool take_screenshot_result(ScreenshotResult& out);
+// For a single owner of the offscreen viewport. Keep the subject selected until readback.
+bool request_subject_frame();
+bool take_subject_frame(std::vector<uint8_t>& rgba, uint32_t& width, uint32_t& height);
 
 }  // namespace xc2::studio

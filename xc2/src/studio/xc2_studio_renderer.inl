@@ -1414,7 +1414,7 @@ struct StudioRenderer {
 
     void record_passes(VkCommandBuffer cb, uint32_t ubo_slot, uint32_t ubo_off, GpuBundle* active,
                        const Mat4& main_xform, const std::array<Mat4, 2>& attach_xforms,
-                       const std::array<bool, 2>& attach_visible, Vec3 foot_delta) {
+                       const std::array<bool, 2>& attach_visible, Vec3 foot_delta, bool subject_only) {
         // Shadow Pass: lightweight 1024x1024 key-light depth map (only runs on dirty frames -> 0.00 ms when static)
         if (active && shadow_depth_) {
             img_barrier(cb, shadow_depth_.image, VK_IMAGE_ASPECT_DEPTH_BIT,
@@ -1482,6 +1482,7 @@ struct StudioRenderer {
             ca.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
         }
         ca.clearValue.color = {{0.03f, 0.06f, 0.09f, 1.0f}};
+        if (subject_only) ca.clearValue.color = {{0.f, 0.f, 0.f, 0.f}};
 
         VkRenderingAttachmentInfo da = {VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO};
         da.imageView = rt_depth_.view;
@@ -1504,7 +1505,7 @@ struct StudioRenderer {
         vkCmdSetScissor(cb, 0, 1, &sc);
 
         // Pass 0: Theme-aware procedural studio backdrop
-        if (pipe_bg_ && stage_ds_) {
+        if (!subject_only && pipe_bg_ && stage_ds_) {
             vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, pipe_bg_);
             vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, bg_pipe_layout_, 0, 1,
                                     &stage_ds_, 1, &ubo_off);
@@ -1524,7 +1525,7 @@ struct StudioRenderer {
             // Pass 1: Opaque + Alpha-Test geometry (GGX PBR + SPM + GLO)
             draw_pass(0);
             // Pass 1.5: Theme-aware 3D Studio Pedestal + Live Contact Shadow (depth-tested against opaque feet)
-            draw_studio_stage(cb, *active, ubo_off, foot_delta);
+            if (!subject_only) draw_studio_stage(cb, *active, ubo_off, foot_delta);
             // Pass 2: Standard translucent geometry
             draw_pass(1);
             // Pass 3: Additive VFX / aura geometry
