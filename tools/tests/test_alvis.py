@@ -37,6 +37,15 @@ class AlvisTests(unittest.TestCase):
     def test_character_logic(self):
         self.build_and_run("test_alvis_character_logic")
 
+    def test_presets_logic(self):
+        self.build_and_run("test_alvis_presets_logic")
+
+    def test_inventory_logic(self):
+        self.build_and_run("test_alvis_inventory_logic")
+
+    def test_logos_logic(self):
+        self.build_and_run("test_alvis_logos_logic")
+
     def build_and_run(self, name):
         if os.name == "nt":
             ensure_msvc_env()

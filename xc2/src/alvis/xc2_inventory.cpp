@@ -3209,4 +3209,225 @@ bool submit_single_gear_slot(uint32_t owner_id, bool is_driver, uint8_t slot_idx
     browser.tick();
     return browser.submit_single_slot_swap(owner_id, is_driver, slot_idx, target_item_id);
 }
+
+void shell_bag_open(bool active) {
+    std::lock_guard lock(browser_mutex);
+    if (active) {
+        if (browser.preferences) {
+            const auto pref = browser.preferences();
+            if (pref != browser.file) {
+                browser.file = pref;
+                browser.stars.clear();
+                std::ifstream in(browser.file);
+                for (uint32_t v; in >> v;) browser.stars.insert(v);
+                browser.load_presets();
+            }
+        }
+        browser.ensure_drawer_loaded();
+    } else {
+        std::lock_guard bl(bridge.mu);
+        bridge.gear_open = false;
+        bridge.typing = false;
+        bridge.input.clear();
+    }
+}
+
+ShellBagSnapshot shell_bag_snapshot() {
+    std::lock_guard lock(browser_mutex);
+    if (browser.preferences) {
+        const auto pref = browser.preferences();
+        if (pref != browser.file) {
+            browser.file = pref;
+            browser.stars.clear();
+            std::ifstream in(browser.file);
+            for (uint32_t v; in >> v;) browser.stars.insert(v);
+            browser.load_presets();
+        }
+    }
+    if (!bridge.gear_open.load() && !bridge.open.load()) {
+        browser.ensure_drawer_loaded();
+    }
+    browser.tick();
+
+    ShellBagSnapshot out{};
+    out.ready = (browser.gate == Gate::Ready);
+    out.catalog_ready = !browser.db.items.empty();
+    {
+        std::lock_guard bl(bridge.mu);
+        out.pending = bridge.sell_request.has_value() || bridge.loadout_request.has_value() || bridge.request.has_value();
+    }
+    out.epoch = browser.epoch;
+    out.gold = browser.gold;
+    if (browser.msg == Message::Sold || browser.msg == Message::Saved || browser.msg == Message::SnapApplied) {
+        out.last_result = 1;
+        browser.msg = Message::None;
+    } else if (browser.msg == Message::Undone || browser.msg == Message::SnapUndone) {
+        out.last_result = 2;
+        browser.msg = Message::None;
+    } else if (browser.msg == Message::Failed || browser.msg == Message::Stale || browser.msg == Message::NoBackup ||
+               browser.msg == Message::Partial) {
+        out.last_result = 3;
+        browser.msg = Message::None;
+    }
+    if (out.catalog_ready) {
+        out.catalog = std::make_shared<const alvis::bag::Catalog>(browser.db.items);
+    }
+    out.stock = browser.stock;
+    out.equipped_slots = browser.equipped_slots;
+    out.owner_names = browser.db.owner_names;
+    out.favorites = browser.stars;
+    out.presets = browser.presets;
+    out.undo_loadout = browser.undo_loadout;
+    out.limits = browser.limits;
+    return out;
+}
+
+void shell_bag_set_typing(bool typing) {
+    std::lock_guard bl(bridge.mu);
+    bridge.typing = typing;
+    if (typing) bridge.rearm = true;
+    else bridge.input.clear();
+}
+
+std::string shell_bag_take_keys() {
+    std::string raw;
+    {
+        std::lock_guard bl(bridge.mu);
+        raw.swap(bridge.input);
+    }
+    std::string out;
+    for (char ch : raw) {
+        if (ch == 22) {
+            auto s = paste();
+            if (!s.empty()) out += clean(s);
+        } else {
+            out.push_back(ch);
+        }
+    }
+    return out;
+}
+
+void shell_bag_set_interest(const ::alvis::bag::Selection &ids) {
+    std::lock_guard bl(bridge.mu);
+    if (bridge.interest != ids) {
+        bridge.interest = ids;
+        bridge.next = {};
+    }
+}
+
+void shell_bag_toggle_favorite(uint32_t item_id) {
+    if (!item_id) return;
+    std::lock_guard lock(browser_mutex);
+    if (!browser.stars.erase(item_id)) {
+        browser.stars.insert(item_id);
+        browser.sell_marked.erase(item_id);
+    }
+    if (!browser.file.empty()) {
+        std::error_code ec;
+        std::filesystem::create_directories(browser.file.parent_path(), ec);
+        std::ofstream f(browser.file);
+        for (auto v : browser.stars) f << v << '\n';
+    }
+}
+
+bool shell_bag_submit_sell(const ::alvis::bag::SellPlan &plan) {
+    std::lock_guard lock(browser_mutex);
+    if (browser.gate != Gate::Ready || !browser.stock ||
+        !plan.valid(alvis::Title::XC2, browser.epoch, browser.db.items, *browser.stock, browser.stars)) {
+        return false;
+    }
+    if (!browser.backup || !browser.backup()) return false;
+    std::lock_guard bl(bridge.mu);
+    if (bridge.gate != Gate::Ready || bridge.epoch != plan.epoch || bridge.sell_request || bridge.request ||
+        bridge.loadout_request || bridge.lineup || bridge.restore) {
+        return false;
+    }
+    bridge.sell_request = plan;
+    bridge.expires = Clock::now() + std::chrono::seconds(3);
+    bridge.result = Message::None;
+    bridge.next = {};
+    return true;
+}
+
+bool shell_bag_save_loadout(bool overwrite, int idx) {
+    std::lock_guard lock(browser_mutex);
+    if (!browser.equipped_slots || browser.equipped_slots->empty()) return false;
+    if (overwrite) {
+        if (idx < 0 || idx >= int(browser.presets.size())) return false;
+        browser.preset_idx = idx;
+        browser.capture_preset(true);
+        return browser.msg == Message::SnapSaved;
+    }
+    if (browser.presets.size() >= 12) return false;
+    browser.capture_preset(false);
+    return browser.msg == Message::SnapSaved;
+}
+
+bool shell_bag_delete_loadout(int idx) {
+    std::lock_guard lock(browser_mutex);
+    if (idx < 0 || idx >= int(browser.presets.size())) return false;
+    browser.preset_idx = idx;
+    browser.delete_preset();
+    return browser.msg == Message::SnapDeleted;
+}
+
+bool shell_bag_submit_loadout(const ::alvis::loadout::ApplyPlan &plan, bool is_undo,
+                              std::optional<::alvis::loadout::Preset> undo_snap) {
+    std::lock_guard lock(browser_mutex);
+    if (browser.gate != Gate::Ready || !plan.valid(alvis::Title::XC2, browser.epoch)) return false;
+    if (!browser.backup || !browser.backup()) return false;
+    std::lock_guard bl(bridge.mu);
+    if (bridge.gate != Gate::Ready || bridge.epoch != plan.epoch || bridge.loadout_request || bridge.sell_request ||
+        bridge.request || bridge.lineup || bridge.restore) {
+        return false;
+    }
+    browser.pending_undo_loadout = std::move(undo_snap);
+    browser.loadout_reverting = is_undo;
+    bridge.loadout_request = plan;
+    bridge.loadout_undo = is_undo;
+    bridge.expires = Clock::now() + std::chrono::seconds(3);
+    bridge.result = Message::None;
+    bridge.next = {};
+    return true;
+}
+
+bool shell_bag_submit_stack_edit(const ::alvis::bag::Plan &plan, bool is_undo) {
+    std::lock_guard lock(browser_mutex);
+    if (!browser.edits_allowed() || browser.gate != Gate::Ready || !browser.stock ||
+        !plan.valid(alvis::Title::XC2, browser.epoch, *browser.stock)) {
+        return false;
+    }
+    if (!browser.backup || !browser.backup()) return false;
+    std::lock_guard bl(bridge.mu);
+    if (bridge.gate != Gate::Ready || bridge.epoch != plan.epoch || bridge.request || bridge.sell_request ||
+        bridge.loadout_request || bridge.lineup || bridge.restore) {
+        return false;
+    }
+    bridge.request = plan;
+    bridge.undo = is_undo;
+    bridge.expires = Clock::now() + std::chrono::seconds(3);
+    bridge.result = Message::None;
+    bridge.next = {};
+    return true;
+}
+
+bool shell_run_backup() {
+    std::function<bool()> fn;
+    {
+        std::lock_guard lock(browser_mutex);
+        fn = browser.backup;
+    }
+    return fn ? fn() : false;
+}
+
+std::filesystem::path shell_save_codex_dir() {
+    std::function<std::filesystem::path()> fn;
+    {
+        std::lock_guard lock(browser_mutex);
+        fn = browser.preferences;
+    }
+    if (!fn) return {};
+    const auto p = fn();
+    return p.empty() ? std::filesystem::path{} : p.parent_path();
+}
 } // namespace xc2::inventory

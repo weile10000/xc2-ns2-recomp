@@ -2,13 +2,24 @@
 // Full-bleed Alvis P5 workspace module registration, lifecycle, and shared frame renderer.
 #pragma once
 
+#pragma push_macro("min")
+#pragma push_macro("max")
+#undef min
+#undef max
 #include "alvis/xc2_alvis_blades_logic.h"
 #include "alvis/xc2_alvis_character_view.h"
+#include "alvis/xc2_alvis_inventory_view.h"
+#include "alvis/xc2_alvis_logos_view.h"
 #include "alvis/xc2_alvis_party_logic.h"
+#include "alvis/xc2_alvis_presets_view.h"
 #include "alvis/xc2_alvis_shell_logic.h"
 #include "nxrt/overlay_canvas.h"
+#include "ui/xc2_fitting_room.h"
 #include "ui/xc2_guide.h"
+#pragma pop_macro("max")
+#pragma pop_macro("min")
 
+#include <functional>
 #include <vector>
 
 namespace xc2::alvis {
@@ -30,6 +41,12 @@ struct ShellRenderBundle {
     const std::vector<guide::FieldLink>* field_links = nullptr;
     const character_ui::CharacterController* char_ctrl = nullptr;
     const character_ui::CharacterViewData* char_data = nullptr;
+    const presets_ui::PresetsViewData* presets_data = nullptr;
+    const inventory_ui::InventoryViewData* inventory_data = nullptr;
+    const logos_ui::LogosViewData* logos_data = nullptr;
+    bool fitting_embedded = false;
+    bool fitting_pure_view = false;
+    std::function<void(const nxrt::gfx::CanvasBuildCtx&, const nxrt::gfx::RectF&, float)> draw_fitting_override;
     uint64_t blade_studio_tex = 0;
     double now_sec = 0.0;
 };

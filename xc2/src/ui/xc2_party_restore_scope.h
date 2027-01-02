@@ -44,7 +44,7 @@ inline bool present(const Preset &p, const codex::LiveProgressSnapshot &live, un
 // Only exchange items inside the selected changes. Removing an unavailable target also
 // removes its old slot from the pool, so repeat until every surviving change is funded.
 inline void add_gear(Restore &out, const Preset &p, const codex::LiveProgressSnapshot &live) {
-    using K=alvis::loadout::SlotKind;
+    using K=::alvis::loadout::SlotKind;
     for (auto &to : p.equipment) {
         auto *from=slot_at(live.equipment,to);
         if (from && from->item_id==to.item_id) continue;

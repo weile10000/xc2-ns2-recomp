@@ -1051,12 +1051,334 @@ inline int render_p54_sample(nxrt::gfx::Device& device, nxrt::gfx::Renderer& ren
     return ok ? 0 : 4;
 }
 
+inline int render_p55_sample(nxrt::gfx::Device& device, nxrt::gfx::Renderer& renderer) {
+    const char* root = std::getenv("NXRT_FS_ROMFS");
+    if (!root || !*root) return 2;
+    nxrt::play::StartOptions opts{};
+    opts.device = &device;
+    opts.renderer = &renderer;
+    if (!nxrt::play::start(opts)) return 3;
+    nav::mesh_init(root);
+    studio::init();
+    studio::set_active(true);
+    studio::set_subject_only(true);
+    studio::set_studio_theme(studio::StudioTheme::CloudSea);
+    studio::set_viewport_aspect(1.f);
+
+    std::vector<uint8_t> common;
+    nav::ArchiveTable dr;
+    const bool has_dr = nav::read_archive_file("/bdat/common.bdat", common) && dr.load(common, "CHR_Dr");
+
+    codex::LiveProgressSnapshot snap{};
+    snap.valid = true;
+    snap.in_game = true;
+    snap.chapter = 8;
+    snap.unlocked_slots = 3;
+    snap.roster.unlocked = 3;
+    snap.roster.scenario = 8000;
+    snap.roster.leader_kind = 3;
+    snap.roster.leader_id = 1;
+    snap.roster.control = {1, 2, 3};
+    snap.roster.members = {1, 2, 4, 6, 3, 0, 0, 0, 0, 0};
+    snap.roster.gear[1].blades = {1001, 1008, 1024, 0, 0};
+    snap.roster.gear[2].blades = {1004, 1029, 0, 0, 0};
+    snap.roster.gear[4].blades = {1005, 1006, 1007, 0, 0};
+    snap.roster.gear[6].blades = {1009, 1014, 0, 0, 0};
+    snap.roster.gear[3].blades = {1010, 0, 0, 0, 0};
+    snap.driver_status[1].level = 84; snap.driver_status[1].blades = {1001, 1008, 1024}; snap.driver_status[1].lead_blade = 1001;
+    snap.driver_status[2].level = 83; snap.driver_status[2].blades = {1004, 1029, 0}; snap.driver_status[2].lead_blade = 1004;
+    snap.driver_status[4].level = 82; snap.driver_status[4].blades = {1005, 1006, 1007}; snap.driver_status[4].lead_blade = 1005;
+    snap.driver_status[6].level = 84; snap.driver_status[6].blades = {1009, 1014, 0}; snap.driver_status[6].lead_blade = 1009;
+    snap.driver_status[3].level = 83; snap.driver_status[3].blades = {1010, 0, 0}; snap.driver_status[3].lead_blade = 1010;
+    snap.driver_status[1].pouch[0] = {40001, true};
+    snap.owned_pouch[40001] = 8;
+    snap.owned_pouch[40002] = 5;
+
+    guide::world::Index db{};
+    auto add_bn = [&](uint16_t id, const char* zh, const char* en) {
+        guide::world::BladeEntry e{}; e.id = id; e.name = {zh, en}; db.showcase.blades.push_back(std::move(e));
+    };
+    add_bn(1001, "焰", "Pyra"); add_bn(1004, "白虎", "Dromarch"); add_bn(1005, "花JS", "Poppi alpha");
+    add_bn(1006, "花JK", "Poppi QT"); add_bn(1007, "花JD", "Poppi QTpi"); add_bn(1008, "朱雀", "Roc");
+    add_bn(1009, "迦具土", "Brighid"); add_bn(1010, "彩歌", "Pandoria"); add_bn(1014, "绵津见", "Aegaeon");
+    add_bn(1024, "水分", "Praxis"); add_bn(1029, "七冰", "Ursula");
+    db.shops.pouch_items[40001].name = {"纳尔佩亚果冻", "Narcipear Jelly"};
+    db.shops.pouch_items[40002].name = {"维多利亚奶油蛋糕", "Victoria Sponge"};
+
+    const auto vm = shell::build_party_view_model_with_names(snap, [&](uint16_t bid, bool en) {
+        return blades_ui::detail::resolve_blade_name(&db, snap, bid, en);
+    });
+
+    // Shared sample catalog & stock for Presets (Loadouts), Inventory (Bulk Sell), and Logos (Stacks)
+    ::alvis::bag::Catalog catalog{};
+    auto add_it = [&](uint32_t id, uint32_t cat, uint32_t rar, uint32_t price, const char* cn, const char* en,
+                      const char* eff_cn, bool gear, bool stack, bool no_sell = false) {
+        ::alvis::bag::Item it{};
+        it.id = id; it.category = cat; it.rarity = rar; it.price = price;
+        it.name = {cn, en}; it.effect = {eff_cn, eff_cn};
+        it.gear = gear; it.stack = stack; it.no_sell = no_sell;
+        it.keywords = ::alvis::bag::fold(std::string(cn) + " " + en);
+        catalog.emplace(id, std::move(it));
+    };
+    add_it(2001, 2, 2, 4200, "肌肉腰带", "Brawny Belt", "力量 +32%", true, false);
+    add_it(2002, 2, 2, 3800, "深红头带", "Crimson Headband", "暴击伤害提升 60%", true, false);
+    add_it(2003, 2, 2, 4600, "前卫勋章", "Avant-Garde Medal", "暴击时回复伤害 22% HP", true, false);
+    add_it(2004, 2, 1, 2400, "力量腰带", "Power Belt", "力量 +24%", true, false);
+    add_it(2005, 2, 2, 5000, "超频手环", "Overclocking Bangle", "切换异刃冷却缩短", true, false, true);
+    add_it(17005, 3, 2, 3600, "会心提升 V", "Affinity MAX Atk V", "最高牵绊时伤害提升 50%", true, false);
+    add_it(17006, 3, 2, 3400, "室内攻击提升 V", "Indoor Attack Up V", "室内战斗伤害提升 40%", true, false);
+    add_it(10040, 1, 2, 6200, "月物质晶片", "Moon Matter Chip", "高暴击核心晶片", false, true);
+    add_it(40001, 10, 2, 1200, "纳尔佩亚果冻", "Narcipear Jelly", "武技自动回复 +0.4/s", false, true);
+    add_it(30001, 7, 1, 900, "云海蟹", "Cloud Sea Crab", "古拉水域收藏道具", false, true);
+    add_it(45001, 11, 2, 2000, "史诗核心水晶", "Legendary Core Crystal", "不可清仓卖出", false, true);
+
+    ::alvis::bag::Holdings stock{};
+    stock[2001] = {3, 1, 3, {1}, {10, 11, 12}};
+    stock[2002] = {2, 1, 2, {1}, {20, 21}};
+    stock[2003] = {1, 1, 1, {2}, {30}};
+    stock[2004] = {4, 0, 4, {}, {40, 41, 42, 43}};
+    stock[2005] = {1, 0, 1, {}, {50}};
+    stock[17005] = {2, 1, 2, {1001}, {60, 61}};
+    stock[17006] = {3, 0, 3, {}, {70, 71, 72}};
+    stock[10040] = {18, 0, 1, {}, {}};
+    stock[40001] = {24, 0, 1, {}, {}};
+    stock[30001] = {12, 0, 1, {}, {}};
+    stock[45001] = {35, 0, 1, {}, {}};
+    ::alvis::bag::Selection favs{2001};
+    std::map<uint32_t, std::string> owner_names{{1, "莱克斯 rex"}, {2, "尼娅 nia"}, {1001, "焰 pyra"}};
+    std::map<uint32_t, uint32_t> limits{{10040, 99}, {40001, 40}, {30001, 99}, {45001, 99}};
+
+    // 1) Presets: Dynamic Party Presets (interrupted non-rollback truthful report + saved presets) & Team Loadouts
+    presets_ui::PartyPresetsController party_pctrl{};
+    presets_ui::PartyPresetLiveGate pgate{true, false, false, 88, true, false, true};
+    auto cap1 = party_presets::capture(snap, {{"rex", "master_driver"}}, "第8章 · 暴击回血主力队");
+    auto snap2 = snap;
+    std::swap(snap2.roster.members[0], snap2.roster.members[3]);
+    snap2.roster.leader_id = 6;
+    auto cap2 = party_presets::capture(snap2, {}, "梅勒芙回避坦克队");
+    party_presets::Book pbook{};
+    if (cap1) pbook.push_back(*cap1);
+    if (cap2) pbook.push_back(*cap2);
+    party_pctrl.set_sample_book(pbook);
+    {
+        party_presets::Restore rep_plan{};
+        rep_plan.epoch = 88;
+        rep_plan.edits.resize(2);
+        rep_plan.gear.push_back({{1, ::alvis::loadout::SlotKind::Accessory, 0, 2001, 10},
+                                 {1, ::alvis::loadout::SlotKind::Accessory, 0, 2003, 30}});
+        rep_plan.skipped.push_back({party_presets::Issue::Dispatch, 2, 1029});
+        party_pctrl.set_sample_interrupted_report(
+            std::move(rep_plan), 2, formation::Result::Mismatch, false,
+            {"莱克斯 槽位 1 · 实际 #2001 / 目标 #2003（前序编成步骤已保留，绝不回滚）"});
+    }
+
+    presets_ui::LoadoutPresetsController lctrl{};
+    std::vector<::alvis::loadout::EquippedSlot> cur_eq = {
+        {1, ::alvis::loadout::SlotKind::Accessory, 0, 2001, 10},
+        {1, ::alvis::loadout::SlotKind::Accessory, 1, 2002, 20},
+        {2, ::alvis::loadout::SlotKind::Accessory, 0, 2003, 30},
+        {1001, ::alvis::loadout::SlotKind::AuxCore, 0, 17005, 60},
+    };
+    std::vector<::alvis::loadout::Preset> loadouts = {
+        {"高暴击爆发配装", ::alvis::Title::XC2, {
+            {1, ::alvis::loadout::SlotKind::Accessory, 0, 2003, 30},
+            {1, ::alvis::loadout::SlotKind::Accessory, 1, 2002, 20},
+            {2, ::alvis::loadout::SlotKind::Accessory, 0, 2001, 10},
+            {1001, ::alvis::loadout::SlotKind::AuxCore, 0, 17006, 70},
+        }},
+        {"日常跑图防御配装", ::alvis::Title::XC2, cur_eq},
+    };
+    std::optional<::alvis::loadout::Preset> undo_lo = loadouts[1];
+    lctrl.stage_apply(88, true, loadouts, cur_eq, stock, 10.0);
+
+    presets_ui::PresetsViewData pdata{};
+    pdata.subtab = presets_ui::PresetsSubTab::PartyPresets;
+    pdata.party_ctrl = &party_pctrl;
+    pdata.party_gate = &pgate;
+    pdata.loadout_ctrl = &lctrl;
+    pdata.loadouts = &loadouts;
+    pdata.equipped_slots = &cur_eq;
+    pdata.catalog = &catalog;
+    pdata.stock = &stock;
+    pdata.undo_loadout = &undo_lo;
+    pdata.loadout_ready = true;
+    pdata.loadout_epoch = 88;
+
+    // 2) Inventory: High-density list + P4.3 Bulk Clearance Sell Review (50% native payout)
+    inventory_ui::InventoryController ictrl{};
+    ictrl.rebuild(catalog, stock, favs, owner_names, false, 14, false);
+    ictrl.toggle_sell_mark(2004, catalog, stock, favs);   // 4 spare Power Belts @ 1200G = 4800G
+    ictrl.toggle_sell_mark(17006, catalog, stock, favs);  // 3 spare Aux Cores @ 1700G = 5100G
+    ictrl.toggle_sell_mark(30001, catalog, stock, favs);  // 12 collectibles @ 450G = 5400G
+    ictrl.begin_sell_review(88, true, 1428500u, catalog, stock, favs, 10.0);
+
+    inventory_ui::InventoryViewData idata{};
+    idata.ctrl = &ictrl;
+    idata.catalog = &catalog;
+    idata.stock = &stock;
+    idata.favorites = &favs;
+    idata.gold = 1428500u;
+    idata.ready = true;
+    idata.catalog_ready = true;
+    idata.epoch = 88;
+
+    // 3) Logos: Locked by default -> Unlocked Stacks + GP
+    logos_ui::LogosController logos_ctrl{};
+    logos_ctrl.rebuild_stack_rows(catalog, stock, false, 12);
+    logos_ui::GoldSnapshotView gview{};
+    gview.gate = logos_ui::LogosGateState::Ready;
+    gview.live_epoch = 88;
+    gview.live_gold = 1428500u;
+    gview.live_writable = true;
+    gview.disk_valid = true;
+    gview.disk_gold = 1420000u;
+    gview.disk_chapter = 8;
+    gview.disk_lead_level = 84;
+    gview.progress_valid = true;
+    gview.chapter = 8;
+    gview.party_count = 3;
+    gview.chips_count = 14;
+    gview.pouch_count = 29;
+    gview.target = 1428500u;
+    gview.digit = 3;
+
+    logos_ui::LogosViewData ldata{};
+    ldata.ctrl = &logos_ctrl;
+    ldata.gold = gview;
+    ldata.catalog = &catalog;
+    ldata.stock = &stock;
+    ldata.limits = &limits;
+    ldata.bag_ready = true;
+    ldata.bag_epoch = 88;
+
+    // 4) Zero-hop embedded live 3D Fitting Room inside Alvis workspace
+    bool fitting_embedded = false;
+
+    shell::ShellController ctrl{};
+    ctrl.set_focus_zone(shell::FocusZone::Content);
+    double now_sec = 13.0;
+
+    const auto token = nxrt::gfx::register_canvas(
+        nxrt::gfx::CanvasLayerId::ModalHub, {}, [&](const nxrt::gfx::CanvasBuildCtx& c) {
+            ShellRenderBundle bundle{};
+            bundle.live_snap = &snap;
+            bundle.codex_db = &db;
+            bundle.presets_data = &pdata;
+            bundle.inventory_data = &idata;
+            bundle.logos_data = &ldata;
+            bundle.fitting_embedded = fitting_embedded;
+            bundle.fitting_pure_view = fitting_embedded && guide::embedded_fitting_room_pure_view();
+            bundle.now_sec = now_sec;
+            draw_shell_frame(c, c.safe_rect, 1.0f, ctrl, vm, false, &bundle);
+        });
+
+    auto capture_static = [&](const char* file) -> bool {
+        for (int f = 0; f < 4; ++f) {
+            nxrt::gfx::FrameInfo frame{};
+            if (!renderer.begin_frame(&frame)) return false;
+            std::vector<uint8_t> pixels;
+            uint32_t w = 0, h = 0;
+            const bool want = (f == 3);
+            if (want) renderer.capture_next_frame(&pixels, &w, &h);
+            renderer.end_frame();
+            if (want) {
+                if (w != 1920 || h != 1080 || pixels.size() != size_t(w) * h * 4 ||
+                    !nxrt::gfx::save_png_rgba(file, pixels.data(), w, h))
+                    return false;
+                NXLOG_I("alvis", "p55 %s %ux%u", file, w, h);
+            }
+        }
+        return true;
+    };
+
+    bool ok = token != 0;
+    if (ok) {
+        ctrl.select_section(shell::Section::Presets);
+        pdata.subtab = presets_ui::PresetsSubTab::PartyPresets;
+        ok = capture_static("p55-presets-party-zh.png");
+    }
+    if (ok) {
+        ctrl.select_section(shell::Section::Presets);
+        pdata.subtab = presets_ui::PresetsSubTab::TeamLoadouts;
+        ok = capture_static("p55-presets-loadout-zh.png");
+    }
+    if (ok) {
+        ctrl.select_section(shell::Section::Inventory);
+        ok = capture_static("p55-inventory-sell-zh.png");
+    }
+    if (ok) {
+        ctrl.select_section(shell::Section::Logos);
+        logos_ctrl.set_edits_unlocked(false);
+        logos_ctrl.set_subtab(logos_ui::LogosSubTab::Gold);
+        ok = capture_static("p55-logos-locked-zh.png");
+    }
+    if (ok) {
+        ctrl.select_section(shell::Section::Logos);
+        logos_ctrl.set_edits_unlocked(true);
+        logos_ctrl.set_subtab(logos_ui::LogosSubTab::Stacks);
+        logos_ctrl.select_stack_row(0, 12, stock);
+        logos_ctrl.fill_to_native_cap(99);
+        logos_ctrl.stage_stack_preview(88, true, catalog, stock, 99, 10.0);
+        ok = capture_static("p55-logos-stacks-zh.png");
+    }
+    if (ok && has_dr) {
+        ctrl.select_section(shell::Section::FittingRoom);
+        guide::register_fitting_room_module();
+        auto& store = guide::shared_codex_store();
+        store.set_free_view(true);
+        guide::open_embedded_fitting_room(true, 1, true, false);
+        fitting_embedded = true;
+        bool focused_rex = false;
+        int ready = 0;
+        bool shot = false;
+        for (int i = 0; i < 600 && !shot; ++i) {
+            guide::tick_embedded_fitting_room(1.f / 60.f);
+            if (store.loaded && !focused_rex) {
+                focused_rex = true;
+                guide::open_embedded_fitting_room(true, 1, true, false);
+            }
+            auto st = studio::status();
+            if (st.failed) break;
+            if (focused_rex && !st.loading && st.has_model && st.tex_handle) ++ready;
+            else ready = 0;
+            nxrt::gfx::FrameInfo frame{};
+            if (!renderer.begin_frame(&frame)) break;
+            std::vector<uint8_t> pixels;
+            uint32_t w = 0, h = 0;
+            const bool want = (ready == 24);
+            if (want) renderer.capture_next_frame(&pixels, &w, &h);
+            renderer.end_frame();
+            if (want) {
+                shot = (w == 1920 && h == 1080 && pixels.size() == size_t(w) * h * 4 &&
+                        nxrt::gfx::save_png_rgba("p55-fitting-embedded-zh.png", pixels.data(), w, h));
+                NXLOG_I("alvis", "p55 p55-fitting-embedded-zh.png %ux%u model=%s", w, h, st.active_key.c_str());
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        }
+        fitting_embedded = false;
+        guide::open_embedded_fitting_room(false, 0, true, true);
+        ok = shot;
+    }
+
+    renderer.wait_idle();
+    nxrt::gfx::unregister_canvas(token);
+    studio::set_subject_only(false);
+    studio::shutdown();
+    shutdown_shell();
+    ui::reset_atlas_cache();
+    nav::mesh_shutdown();
+    nxrt::play::stop();
+    nxrt::play::release_overlay();
+    return ok ? 0 : 4;
+}
+
 inline int render_sample(nxrt::gfx::Device &device, nxrt::gfx::Renderer &renderer) {
     if (const char* mode = std::getenv("XC2_ALVIS_RENDER_SAMPLE")) {
         if (std::string(mode) == "p52b") return render_shell_sample(device, renderer);
         if (std::string(mode) == "p53a") return render_party_p53a_sample(device, renderer);
         if (std::string(mode) == "p53b") return render_p53b_sample(device, renderer);
         if (std::string(mode) == "p54") return render_p54_sample(device, renderer);
+        if (std::string(mode) == "p55") return render_p55_sample(device, renderer);
     }
     const char *root = std::getenv("NXRT_FS_ROMFS");
     if (!root || !*root)

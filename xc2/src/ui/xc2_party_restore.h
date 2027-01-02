@@ -38,8 +38,8 @@ struct Restore {
     std::map<uint32_t,unsigned> required;
     size_t gear_index() const { return edits.size()+assignments.size(); }
     size_t size() const { return gear_index()+!gear.empty()+uses.size(); }
-    alvis::loadout::ApplyPlan loadout() const {
-        alvis::loadout::ApplyPlan batch{alvis::Title::XC2,epoch,{}, {},0};
+    ::alvis::loadout::ApplyPlan loadout() const {
+        ::alvis::loadout::ApplyPlan batch{::alvis::Title::XC2,epoch,{}, {},0};
         for (auto &[from,to] : gear) {
             if (from.item_id) batch.unequip_steps.push_back({from.owner_id,from.kind,from.slot_index,0,0});
             if (to.item_id) batch.equip_steps.push_back({to.owner_id,to.kind,to.slot_index,to.item_id,to.serial});

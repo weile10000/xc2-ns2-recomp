@@ -14,7 +14,7 @@
 #include <mutex>
 
 namespace xc2::logos {
-inline constexpr alvis::Spec gold{alvis::Title::XC2, alvis::Field::Currency, 999999999u};
+inline constexpr ::alvis::Spec gold{::alvis::Title::XC2, ::alvis::Field::Currency, 999999999u};
 
 inline bool supported_main(const std::string& file) {
     constexpr unsigned char expected[] = {0x8b,0xef,0x68,0xed,0x1e,0xeb,0xc2,0x4b,0xf7,0x27,
@@ -27,18 +27,18 @@ inline bool supported_main(const std::string& file) {
 
 using Clock = std::chrono::steady_clock;
 using Rect = nxrt::gfx::RectF;
-using alvis::Result;
+using ::alvis::Result;
 using ui::tr;
 enum class Gate { Unsupported, NoField, Busy, Cheats, Ready };
 struct View {
-    alvis::Sample live{gold,0,0,false};
+    ::alvis::Sample live{gold,0,0,false};
     uint32_t chapter = 0, party = 0, chips = 0, pouch = 0;
     bool progress = false;
     saves::logic::SavePreview disk{};
     Gate gate = Gate::Unsupported;
     uint32_t target = 0;
     int digit = 5;
-    alvis::Editor editor;
+    ::alvis::Editor editor;
     Clock::time_point deadline{};
     bool backup_failed = false;
 };
@@ -51,6 +51,113 @@ public:
     std::atomic<bool> active{false};
     std::atomic<bool> supported{false}; // set before the applet hook is installed
     std::atomic<bool> inventory_edits{false}; // session toggle: unlocks Logos editing inside Inventory tab
+
+    struct Snapshot {
+        ::alvis::Sample live{gold, 0, 0, false};
+        uint32_t chapter = 0, party = 0, chips = 0, pouch = 0;
+        bool progress = false;
+        saves::logic::SavePreview disk{};
+        Gate gate = Gate::Unsupported;
+        uint32_t target = 0;
+        int digit = 5;
+        ::alvis::Result status = ::alvis::Result::Idle;
+        bool has_plan = false;
+        uint32_t plan_target = 0;
+        bool plan_undo = false;
+        bool has_inverse = false;
+        bool backup_failed = false;
+        double remaining_sec = 0.0;
+    };
+
+    Snapshot snapshot() {
+        std::lock_guard lock(mu);
+        Snapshot out{};
+        out.live = v.live;
+        out.chapter = v.chapter;
+        out.party = v.party;
+        out.chips = v.chips;
+        out.pouch = v.pouch;
+        out.progress = v.progress;
+        out.disk = v.disk;
+        out.gate = v.gate;
+        out.target = v.target;
+        out.digit = v.digit;
+        out.status = v.editor.status();
+        if (const auto& p = v.editor.plan()) {
+            out.has_plan = true;
+            out.plan_target = p->target;
+            out.plan_undo = p->undo;
+            const auto rem = std::chrono::duration<double>(v.deadline - Clock::now()).count();
+            out.remaining_sec = rem > 0.0 ? rem : 0.0;
+        }
+        out.has_inverse = v.editor.inverse().has_value();
+        out.backup_failed = v.backup_failed;
+        return out;
+    }
+
+    void step_digit(int delta) {
+        std::lock_guard lock(mu);
+        if (!active || v.editor.plan() || v.editor.status() == Result::Pending || !v.live.writable) return;
+        v.digit = ((v.digit + delta) % 9 + 9) % 9;
+    }
+
+    void adjust_digit(int delta) {
+        std::lock_guard lock(mu);
+        if (!active || v.editor.plan() || v.editor.status() == Result::Pending || !v.live.writable || !delta) return;
+        uint32_t step = 1;
+        for (int i = v.digit; i < 8; ++i) step *= 10;
+        if (delta > 0) {
+            v.target = (std::min)(gold.maximum, v.target + step);
+        } else {
+            v.target = v.target - (std::min)(step, v.target);
+        }
+        v.editor.cancel();
+        v.backup_failed = false;
+    }
+
+    bool preview_edit(bool undo) {
+        std::lock_guard lock(mu);
+        if (!active || v.editor.plan() || v.editor.status() == Result::Pending || !v.live.writable) return false;
+        const auto& inv = v.editor.inverse();
+        if (undo && !inv) return false;
+        const uint32_t desired = undo ? inv->target : v.target;
+        if (v.editor.preview(v.live, desired, undo)) {
+            v.backup_failed = false;
+            v.deadline = Clock::now() + std::chrono::seconds(15);
+            return true;
+        }
+        return false;
+    }
+
+    template <class Backup>
+    bool confirm_edit(Backup backup) {
+        std::unique_lock lock(mu);
+        if (!active || !v.editor.plan() || v.editor.status() == Result::Pending) return false;
+        if (Clock::now() > v.deadline) {
+            v.editor.cancel();
+            return false;
+        }
+        const bool undo = v.editor.plan()->undo;
+        lock.unlock();
+        const bool ok = undo || backup();
+        lock.lock();
+        if (!ok) {
+            v.editor.cancel();
+            v.backup_failed = true;
+            return false;
+        }
+        if (v.editor.plan() && Clock::now() <= v.deadline) {
+            v.editor.confirm();
+            v.deadline = Clock::now() + std::chrono::seconds(1);
+            return true;
+        }
+        return false;
+    }
+
+    void cancel_edit() {
+        std::lock_guard lock(mu);
+        v.editor.cancel();
+    }
 
     void open(const saves::logic::SavePreview& disk) {
         std::lock_guard lock(mu);

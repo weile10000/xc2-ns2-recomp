@@ -7,7 +7,7 @@
 #include <type_traits>
 
 namespace xc2::party_presets {
-using Slot = alvis::loadout::EquippedSlot;
+using Slot = ::alvis::loadout::EquippedSlot;
 struct ArtSet {
     uint8_t weapon{};
     arts::Slots slots{};
@@ -158,7 +158,7 @@ template<class A, class T> bool value(A &a, T &v) {
         auto kind = uint8_t(v.kind);
         if (!row(a, v.owner_id, kind, v.slot_index, v.item_id, v.serial) ||
             (kind != 2 && kind != 3) || v.slot_index >= 3) return false;
-        if constexpr (reading) v.kind = alvis::loadout::SlotKind(kind);
+        if constexpr (reading) v.kind = ::alvis::loadout::SlotKind(kind);
         return true;
     } else if constexpr (std::is_same_v<U, ArtSet>) return row(a, v.weapon, v.slots);
     else if constexpr (std::is_same_v<U, Driver>) return row(a, v.id, v.lead, v.blades, v.pouch, v.sets);

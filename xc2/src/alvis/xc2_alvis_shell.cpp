@@ -1,12 +1,20 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-// Full-bleed Alvis P5 workspace module (P5-2B framework + P5-3A Party + P5-3B Blades/Synergy/Field + P5-4 Scheme A Character & 3D Viewport).
+// Full-bleed Alvis P5 workspace module (P5-2B framework + P5-3A/3B Party/Blades/Synergy/Field +
+// P5-4 Scheme A Character & Live 3D + P5-5 Presets/Inventory/Logos/FittingRoom coordination).
 #include "alvis/xc2_alvis_shell.h"
 #include "alvis/xc2_alvis_blades_view.h"
 #include "alvis/xc2_alvis_character_view.h"
+#include "alvis/xc2_alvis_inventory_view.h"
+#include "alvis/xc2_alvis_logos_view.h"
 #include "alvis/xc2_alvis_party_view.h"
+#include "alvis/xc2_alvis_presets_view.h"
 #include "alvis/xc2_alvis_theme.h"
 #include "alvis/xc2_inventory.h"
+#include "alvis/xc2_panel.h"
+#include "nxrt/config.h"
+#include "nxrt/services.h"
 #include "saves/xc2_save_slots.h"
+#include "saves/xc2_save_slots_logic.h"
 #include "studio/xc2_model_studio.h"
 #include "ui/xc2_atlas_cache.h"
 #include "ui/xc2_codex_shared.h"
@@ -15,6 +23,7 @@
 #include "ui/xc2_quick_hub.h"
 #include "ui/xc2_sdf_widgets.h"
 #include "ui/xc2_studio_viewport.h"
+#include "xc2_game_actions.h"
 
 #include <algorithm>
 #include <cstdio>
@@ -62,6 +71,33 @@ struct ShellModuleState {
     std::string active_studio_key;
     uint64_t blade_studio_tex = 0;
 
+    // P5-5 Presets (Dynamic Party + Team Loadouts), Inventory (+ Bulk Sell), Logos & Fitting Coordination
+    presets_ui::PresetsSubTab presets_subtab = presets_ui::PresetsSubTab::PartyPresets;
+    presets_ui::PartyPresetsController party_presets_ctrl{};
+    presets_ui::PartyPresetLiveGate party_presets_gate{};
+    presets_ui::LoadoutPresetsController loadout_ctrl{};
+    std::optional<guide::fitting::TeamDraft> preset_look_draft{};
+
+    inventory_ui::InventoryController inv_ctrl{};
+
+    logos_ui::LogosController logos_ctrl{};
+    logos_ui::GoldSnapshotView logos_gold_view{};
+    std::optional<::alvis::bag::Plan> pending_stack_plan{};
+    bool pending_stack_is_undo = false;
+    bool logos_panel_opened = false;
+
+    xc2::inventory::ShellBagSnapshot bag_snap{};
+    bool embedded_fitting_open = false;
+    bool fitting_draft_dirty = false;
+    uint16_t fitting_target_char_id = 1;
+    bool fitting_target_is_driver = true;
+
+    // Scheme 2: lightweight 3D camera orbit / pan / zoom right inside Character Overview & Blade Detail
+    bool char_vp_dragging = false;
+    bool char_vp_panning = false;
+    float char_vp_x = 0.f;
+    float char_vp_y = 0.f;
+
     uint64_t last_progress_rev = UINT64_MAX;
     uint64_t last_impact_sig = 0;
     double last_now_sec = 0.0;
@@ -74,9 +110,62 @@ ShellModuleState& mod() {
 }
 
 shell::Rect2D to_r2(const Rect& r) { return {r.x, r.y, r.w, r.h}; }
+Rect to_gfx(const shell::Rect2D& r) { return {r.x, r.y, r.w, r.h}; }
 
-void sync_status_bridge(bool active) {
-    xc2::inventory::status_active(active, false);
+void sync_status_bridge(bool active, bool presets = false) {
+    xc2::inventory::status_active(active, presets);
+}
+
+std::filesystem::path current_save_root_path() {
+    std::string root = nxrt::services::save_dir();
+    if (root.empty()) root = nxrt::config_get_str("fs", "save_dir", "work/save");
+    return root.empty() ? std::filesystem::path{} : saves::logic::u8_to_path(root);
+}
+
+std::filesystem::path current_party_presets_path() {
+    const auto codex_dir = xc2::inventory::shell_save_codex_dir();
+    if (!codex_dir.empty()) return codex_dir / "alvis_party_presets.json";
+    const auto root = current_save_root_path();
+    return root.empty() ? std::filesystem::path{} : (codex::codex_root_for(root) / "alvis_party_presets.json");
+}
+
+logos_ui::LogosGateState map_logos_gate(logos::Gate g) {
+    switch (g) {
+        case logos::Gate::Unsupported: return logos_ui::LogosGateState::Unsupported;
+        case logos::Gate::NoField:     return logos_ui::LogosGateState::NoField;
+        case logos::Gate::Busy:        return logos_ui::LogosGateState::Busy;
+        case logos::Gate::Cheats:      return logos_ui::LogosGateState::Cheats;
+        case logos::Gate::Ready:       return logos_ui::LogosGateState::Ready;
+    }
+    return logos_ui::LogosGateState::Unsupported;
+}
+
+logos_ui::GoldSnapshotView build_gold_snapshot_view() {
+    const auto snap = logos::panel.snapshot();
+    logos_ui::GoldSnapshotView out{};
+    out.gate = map_logos_gate(snap.gate);
+    out.live_epoch = snap.live.epoch;
+    out.live_gold = snap.live.value;
+    out.live_writable = snap.live.writable;
+    out.disk_valid = snap.disk.base_header_valid;
+    out.disk_gold = snap.disk.gold;
+    out.disk_chapter = snap.disk.chapter;
+    out.disk_lead_level = snap.disk.lead_level;
+    out.progress_valid = snap.progress;
+    out.chapter = snap.chapter;
+    out.party_count = snap.party;
+    out.chips_count = snap.chips;
+    out.pouch_count = snap.pouch;
+    out.target = snap.target;
+    out.digit = snap.digit;
+    out.status = snap.status;
+    out.has_plan = snap.has_plan;
+    out.plan_target = snap.plan_target;
+    out.plan_undo = snap.plan_undo;
+    out.has_inverse = snap.has_inverse;
+    out.backup_failed = snap.backup_failed;
+    out.remaining_sec = snap.remaining_sec;
+    return out;
 }
 
 uint64_t plan_signature(const std::optional<formation::Plan>& p, bool db_loaded) {
@@ -501,6 +590,8 @@ void release_alvis_studio_locked(ShellModuleState& s) {
     s.blade_studio_tex = 0;
     s.char_data.studio_tex_handle = 0;
     s.char_data.studio_loading = false;
+    s.char_vp_dragging = false;
+    s.char_vp_panning = false;
 }
 
 void sync_alvis_studio_locked(ShellModuleState& s, const guide::CodexStore& store, float dt) {
@@ -586,6 +677,25 @@ void sync_alvis_studio_locked(ShellModuleState& s, const guide::CodexStore& stor
     }
 }
 
+void finish_preset_look_locked(ShellModuleState& s, const guide::CodexStore& store) {
+    if (!s.preset_look_draft || s.party_presets_ctrl.run_result() != formation::Result::Applied) return;
+    auto draft = std::move(*s.preset_look_draft);
+    s.preset_look_draft.reset();
+    bool failed = true;
+    const auto fit_sum = guide::fitting_room_summary();
+    if (s.party_presets_ctrl.plan().epoch == xc2::inventory::status_epoch() &&
+        !xc2::inventory::formation_menu_open() && !fit_sum.draft_dirty &&
+        s.studio_fit.capture_team(store) == draft.applied &&
+        s.studio_fit.valid_team(store, guide::fitting::active_look(draft.desired))) {
+        std::string error;
+        if (actions::apply_appearance(draft.build_apply_changes(), &error)) {
+            s.studio_fit.team_draft.reset_from_applied(s.studio_fit.capture_team(store));
+            failed = (guide::fitting::active_look(s.studio_fit.team_draft.applied) != guide::fitting::active_look(draft.desired));
+        }
+    }
+    s.party_presets_ctrl.mark_look_result(failed);
+}
+
 void refresh_party_locked(ShellModuleState& s, bool force = false) {
     auto& store = guide::shared_codex_store();
     store.ensure_loading();
@@ -633,8 +743,10 @@ void refresh_party_locked(ShellModuleState& s, bool force = false) {
         rebuild_blades_and_field_locked(s, store);
     }
 
-    if (s.ctrl.active_section() == shell::Section::Character || prog_changed) {
-        if (s.ctrl.active_section() == shell::Section::Character) {
+    const auto sec = s.ctrl.active_section();
+
+    if (sec == shell::Section::Character || prog_changed) {
+        if (sec == shell::Section::Character) {
             s.gear_snap = xc2::inventory::gear_snapshot();
         }
         s.char_gate.in_game = s.live_gate.in_game;
@@ -644,6 +756,95 @@ void refresh_party_locked(ShellModuleState& s, bool force = false) {
         s.char_gate.epoch = s.gear_snap.epoch ? s.gear_snap.epoch : epoch;
         s.char_ctrl.sync_live(s.char_gate, s.last_now_sec);
         rebuild_character_data_locked(s, store);
+    }
+
+    // Track Fitting Room draft status & latest Character target for seamless zero-hop handoff
+    if (sec == shell::Section::FittingRoom || sec == shell::Section::Presets) {
+        s.fitting_draft_dirty = guide::fitting_room_summary().draft_dirty;
+    }
+    if (s.char_ctrl.mode() == character_ui::CharacterViewMode::BladeDetail && s.char_data.blade_id) {
+        s.fitting_target_char_id = s.char_data.blade_id;
+        s.fitting_target_is_driver = false;
+    } else if (s.char_data.driver_id) {
+        s.fitting_target_char_id = s.char_data.driver_id;
+        s.fitting_target_is_driver = true;
+    }
+
+    // Shared Inventory/Loadouts/Stacks bag snapshot (consume search keys BEFORE tick!)
+    const bool need_bag = (sec == shell::Section::Inventory || sec == shell::Section::Presets ||
+                           sec == shell::Section::Logos);
+    if (need_bag) {
+        if (sec == shell::Section::Inventory && s.inv_ctrl.search_typing()) {
+            const std::string typed = xc2::inventory::shell_bag_take_keys();
+            if (!typed.empty()) {
+                s.inv_ctrl.apply_search_keys(typed);
+            }
+        }
+        s.bag_snap = xc2::inventory::shell_bag_snapshot();
+    }
+
+    // P5-5 Presets (Dynamic Party + Team Loadouts)
+    if (sec == shell::Section::Presets || s.party_presets_ctrl.is_running()) {
+        s.party_presets_ctrl.sync_library_path(current_party_presets_path());
+        s.party_presets_gate.in_game = s.live_gate.in_game;
+        s.party_presets_gate.is_torna = s.live_gate.is_torna;
+        s.party_presets_gate.menu_open = menu_open;
+        s.party_presets_gate.epoch = epoch;
+        s.party_presets_gate.relaxed = relaxed;
+        s.party_presets_gate.fitting_draft_dirty = s.fitting_draft_dirty;
+        s.party_presets_gate.mods_added = store.mods_added;
+        if (s.party_presets_ctrl.is_running()) {
+            const auto prog = xc2::inventory::restore_progress();
+            s.party_presets_ctrl.sync_running(prog.result, prog.completed, s.live_snap);
+            if (!s.party_presets_ctrl.is_running()) {
+                finish_preset_look_locked(s, store);
+            }
+        }
+        s.loadout_ctrl.sync_live(s.bag_snap.epoch, s.bag_snap.ready, s.bag_snap.pending, s.last_now_sec);
+        if (s.bag_snap.last_result == 1 && s.presets_subtab == presets_ui::PresetsSubTab::TeamLoadouts) {
+            s.loadout_ctrl.set_notice("全队装备快照已应用并回读确认 · 保留单步撤销",
+                                      "Team loadout applied & verified · Single-step undo ready.", false);
+        } else if (s.bag_snap.last_result == 2 && s.presets_subtab == presets_ui::PresetsSubTab::TeamLoadouts) {
+            s.loadout_ctrl.set_notice("已单步撤销上一次全队装备换装", "Undid last team loadout swap.", false);
+        } else if (s.bag_snap.last_result == 3 && s.presets_subtab == presets_ui::PresetsSubTab::TeamLoadouts) {
+            s.loadout_ctrl.set_notice("装备快照应用未完成或备份失败，请核对装备栏",
+                                      "Loadout apply failed or backup declined; check equipment.", true);
+        }
+    }
+
+    // P5-5 Inventory (+ default-enabled P4.3 Bulk Sell)
+    if (sec == shell::Section::Inventory && s.bag_snap.catalog && s.bag_snap.stock) {
+        s.inv_ctrl.sync_live(s.bag_snap.epoch, s.bag_snap.ready, s.bag_snap.pending, *s.bag_snap.catalog,
+                             *s.bag_snap.stock, s.bag_snap.favorites, s.last_now_sec);
+        s.inv_ctrl.rebuild(*s.bag_snap.catalog, *s.bag_snap.stock, s.bag_snap.favorites, s.bag_snap.owner_names,
+                           ui::hub_english(), 14, true);
+        if (s.bag_snap.last_result == 1) {
+            s.inv_ctrl.set_notice("批量清仓卖出已完成并回读最新金币", "Bulk clearance sell completed & Gold verified.",
+                                  false);
+        } else if (s.bag_snap.last_result == 3) {
+            s.inv_ctrl.set_notice("清仓卖出未完成、状态漂移或备份失败，请核对背包",
+                                  "Bulk sell failed, drifted, or backup declined; check bag.", true);
+        }
+    }
+
+    // P5-5 Logos (Explicit standalone edit boundary, OFF by default)
+    if (sec == shell::Section::Logos) {
+        s.logos_gold_view = build_gold_snapshot_view();
+        if (s.bag_snap.catalog && s.bag_snap.stock) {
+            s.logos_ctrl.rebuild_stack_rows(*s.bag_snap.catalog, *s.bag_snap.stock, ui::hub_english(), 12);
+            s.logos_ctrl.sync_live(s.bag_snap.epoch, s.bag_snap.ready, s.bag_snap.pending, *s.bag_snap.stock,
+                                   s.last_now_sec);
+            ::alvis::bag::Selection interest{};
+            if (const uint32_t sid = s.logos_ctrl.selected_item_id()) interest.insert(sid);
+            for (const auto& l : s.logos_ctrl.staged_stack_plan().lines) interest.insert(l.id);
+            xc2::inventory::shell_bag_set_interest(interest);
+            if (s.pending_stack_plan && !s.bag_snap.pending && s.bag_snap.last_result != 0) {
+                const bool ok = (s.bag_snap.last_result == 1 || s.bag_snap.last_result == 2);
+                s.logos_ctrl.note_stack_result(ok, s.pending_stack_is_undo, *s.pending_stack_plan);
+                s.pending_stack_plan.reset();
+                s.logos_ctrl.sync_target_to_selected(*s.bag_snap.stock);
+            }
+        }
     }
 
     const uint64_t sig = plan_signature(s.swap.staged_plan(), store.loaded);
@@ -692,78 +893,18 @@ void draw_section_icon(const Canvas& c, shell::Section sec, float cx, float cy, 
     }
 }
 
-void draw_migration_bridge(const Canvas& c, const shell::ShellLayout& L, const shell::PartyPanelGeometry& G,
-                           float sc, float alpha, const shell::ShellController& ctrl, bool english) {
-    const auto sec = ctrl.active_section();
-    const auto& meta = shell::section_meta(sec);
-    const float pad = (L.compact ? 16.f : 24.f) * sc;
-
-    theme::draw_card(c, G.left_card, sc, alpha, true);
-    theme::draw_card(c, G.right_card, sc, alpha, true);
-
-    const char* stage_zh = "后续迁移阶段";
-    const char* stage_en = "Scheduled Migration";
-    const char* body_zh = "保留现有 P1–P4 全部能力与安全门控，按依赖分阶段迁入全幅 Alvis 框架。";
-    const char* body_en = "All P1-P4 features and safety gates remain active and will migrate incrementally.";
-
-    switch (sec) {
-        case shell::Section::Character:
-            stage_zh = "P5-4 · 方案 A 环绕式角色管理（已定案）";
-            stage_en = "P5-4 · Scheme A Ring Layout (Approved)";
-            body_zh = "实时 3D 人物居中，饰品/晶片高密度抽屉、辅助核心轻量下挂、异刃槽拆分查看与更换，顶栏保留 LB/RB 头像快切条。";
-            body_en = "Centered 3D model, high-density drawers for Accessories/Chips, lightweight inline list for Aux Cores, dual Blade actions, and LB/RB Driver switcher.";
-            break;
-        case shell::Section::FittingRoom:
-            stage_zh = "P5-4 · 试衣间与共享 3D 视口";
-            stage_en = "P5-4 · Fitting Room & Shared 3D Viewport";
-            body_zh = "保留多人外观草稿、幻化、姿态、语音、纯享与截图，与角色管理共享实时模型能力。";
-            body_en = "Preserves multi-character drafts, transmog, poses, voice studio, pure view and PNG capture.";
-            break;
-        case shell::Section::Inventory:
-            stage_zh = "P5-5 · 物品管理与占用查询";
-            stage_en = "P5-5 · Inventory & Occupancy";
-            body_zh = "沿用现有搜索、收藏、排序、配装快照与清仓保护，与角色页共用库存与差异模型。";
-            body_en = "Keeps search, favorites, sorting, loadout snapshots and bulk-sell guards.";
-            break;
-        case shell::Section::Presets:
-            stage_zh = "P5-5 · 独立队伍预设中心";
-            stage_en = "P5-5 · Party Presets Center";
-            body_zh = "保持三库隔离、可选外观与形态、消耗品独立确认、部分恢复与中断报告。";
-            body_en = "Preserves isolated preset stores, optional looks/forms, consumable confirmation and partial restore.";
-            break;
-        case shell::Section::Logos:
-            stage_zh = "P5-5 · Logos 独立编辑边界";
-            stage_en = "P5-5 · Logos Editor Boundary";
-            body_zh = "保留会话授权开关、修改前自动备份与撤销边界，普通浏览不自动开启写入。";
-            body_en = "Preserves session edit gate, pre-edit disk backup and undo scope.";
-            break;
-        default:
-            break;
+void sync_logos_boundary(bool want_open, bool edits_unlocked) {
+    auto& st = mod();
+    if (want_open && !st.logos_panel_opened) {
+        const auto root = current_save_root_path();
+        logos::panel.open(root.empty() ? saves::logic::SavePreview{} : saves::logic::inspect_save_tree(root));
+        st.logos_panel_opened = true;
+    } else if (!want_open && st.logos_panel_opened) {
+        logos::panel.inventory_edits.store(false);
+        logos::panel.close();
+        st.logos_panel_opened = false;
     }
-
-    c.text(G.left_card.x + pad, G.left_card.y + pad, 20.f * sc, theme::with_alpha(theme::kCyan, alpha),
-           english ? stage_en : stage_zh);
-    const auto lines = ui::sdf::wrap_two_lines_measured(
-        english ? body_en : body_zh, G.left_card.w - pad * 2.f, english,
-        [&](const std::string& s) { return ui::sdf::text_width(c, 16.f * sc, s.c_str()); });
-    c.text(G.left_card.x + pad, G.left_card.y + pad + 42.f * sc, 16.f * sc,
-           theme::with_alpha(theme::kWhite, alpha), lines.first.c_str());
-    if (!lines.second.empty()) {
-        c.text(G.left_card.x + pad, G.left_card.y + pad + 68.f * sc, 16.f * sc,
-               theme::with_alpha(theme::kWhite, alpha), lines.second.c_str());
-    }
-
-    c.text(G.right_card.x + pad, G.right_card.y + pad, 19.f * sc, theme::with_alpha(theme::kWhite, alpha),
-           english ? "/ Live Module Shortcut" : "/ 现有可用入口");
-    c.text(G.right_card.x + pad, G.right_card.y + pad + 40.f * sc, 15.f * sc,
-           theme::with_alpha(theme::kMuted, alpha),
-           english ? "Open the current P1-P4 implementation directly without losing any feature:"
-                   : "当前阶段可直接跳转至已完成的 P1–P4 实装页面，功能零中断：");
-
-    const bool btn_gold = ctrl.focus_zone() == shell::FocusZone::Content;
-    const std::string btn_label =
-        (english ? "Open " : "前往现有 · ") + std::string(english ? meta.title_en : meta.title_zh);
-    theme::draw_pill(c, G.shortcut_btn, sc, alpha, btn_label.c_str(), false, btn_gold);
+    logos::panel.inventory_edits.store(want_open && edits_unlocked);
 }
 
 }  // namespace
@@ -802,8 +943,26 @@ void draw_shell_frame(const Canvas& c, const Rect& safe_rect, float alpha,
     const auto& field_links = (bundle && bundle->field_links) ? *bundle->field_links : kDefFieldLinks;
     const auto& char_ctrl = (bundle && bundle->char_ctrl) ? *bundle->char_ctrl : kDefCharCtrl;
     const auto& char_data = (bundle && bundle->char_data) ? *bundle->char_data : kDefCharData;
+    static const presets_ui::PresetsViewData kDefPresets{};
+    static const inventory_ui::InventoryViewData kDefInv{};
+    static const logos_ui::LogosViewData kDefLogos{};
+    const auto& presets_data = (bundle && bundle->presets_data) ? *bundle->presets_data : kDefPresets;
+    const auto& inv_data = (bundle && bundle->inventory_data) ? *bundle->inventory_data : kDefInv;
+    const auto& logos_data = (bundle && bundle->logos_data) ? *bundle->logos_data : kDefLogos;
+    const bool fitting_embedded = bundle && bundle->fitting_embedded;
+    const bool fitting_pure_view = bundle && bundle->fitting_pure_view;
     const uint64_t blade_studio_tex = bundle ? bundle->blade_studio_tex : 0u;
     const double now_sec = bundle ? bundle->now_sec : 0.0;
+
+    // Pure-View full-16:9 3D appreciation inside embedded Fitting Room: temporarily yields the left rail & chrome!
+    if (ctrl.active_section() == shell::Section::FittingRoom && fitting_pure_view) {
+        if (bundle && bundle->draw_fitting_override) {
+            bundle->draw_fitting_override(c, safe_rect, alpha);
+        } else if (fitting_embedded) {
+            guide::draw_embedded_fitting_room(c, safe_rect, alpha);
+        }
+        return;
+    }
 
     const float sc = safe_rect.h > 0.f ? (safe_rect.h / 1080.f) : c.scale;
     const shell::Rect2D safe = to_r2(safe_rect);
@@ -812,7 +971,6 @@ void draw_shell_frame(const Canvas& c, const Rect& safe_rect, float alpha,
     shell::ShellLayout L_body = L;
     L_body.workspace = party_body;
     const shell::PartyPanelGeometry G_party = shell::compute_party_geometry(L_body, sc);
-    const shell::PartyPanelGeometry G_full = shell::compute_party_geometry(L, sc);
 
     // 1. Backdrop.
     mod().backdrop.draw(c, safe, alpha);
@@ -832,7 +990,15 @@ void draw_shell_frame(const Canvas& c, const Rect& safe_rect, float alpha,
         (ctrl.active_section() == shell::Section::Party &&
          ((subtab == blades_ui::PartySubTab::Formation && swap.phase() == party_ui::SwapPhase::Review) ||
           (subtab == blades_ui::PartySubTab::Blades && blade_edit.phase() == blades_ui::BladeEditPhase::Review))) ||
-        (ctrl.active_section() == shell::Section::Character && char_ctrl.is_confirming());
+        (ctrl.active_section() == shell::Section::Character && char_ctrl.is_confirming()) ||
+        (ctrl.active_section() == shell::Section::Presets &&
+         ((presets_data.subtab == presets_ui::PresetsSubTab::PartyPresets && presets_data.party_ctrl &&
+           presets_data.party_ctrl->is_modal()) ||
+          (presets_data.subtab == presets_ui::PresetsSubTab::TeamLoadouts && presets_data.loadout_ctrl &&
+           presets_data.loadout_ctrl->is_modal()))) ||
+        (ctrl.active_section() == shell::Section::Inventory && inv_data.ctrl && inv_data.ctrl->is_modal()) ||
+        (ctrl.active_section() == shell::Section::Logos &&
+         ((logos_data.ctrl && logos_data.ctrl->is_modal()) || logos_data.gold.has_plan));
 
     for (int i = 0; i < shell::kSectionCount; ++i) {
         const auto sec = static_cast<shell::Section>(i);
@@ -880,27 +1046,45 @@ void draw_shell_frame(const Canvas& c, const Rect& safe_rect, float alpha,
             ? (char_ctrl.mode() == character_ui::CharacterViewMode::BladeDetail
                    ? std::string(english ? "/ Blade Detail" : "/ 异刃独立管理")
                    : std::string(english ? "/ Driver Overview" : "/ 御刃者总览"))
-            : std::string(english ? "/ Framework Ready" : "/ 框架就绪");
+        : ctrl.active_section() == shell::Section::Presets
+            ? (std::string("/ ") + presets_ui::presets_subtab_label(presets_data.subtab, english))
+        : ctrl.active_section() == shell::Section::Inventory
+            ? ((inv_data.ctrl && inv_data.ctrl->in_sell_flow())
+                   ? std::string(english ? "/ Bulk Clearance Sell (50%)" : "/ 批量清仓卖出（原生 50%）")
+                   : std::string(english ? "/ High-Density Bag & Search" : "/ 高密度库存与拼音检索"))
+        : ctrl.active_section() == shell::Section::Logos
+            ? ((logos_data.ctrl && logos_data.ctrl->edits_unlocked())
+                   ? std::string(english ? "/ Edit Boundary UNLOCKED" : "/ 修改边界已开启")
+                   : std::string(english ? "/ Read-Only Boundary" : "/ 默认只读保护"))
+            : std::string(english ? "/ Live 3D Transmog · Pose · Voice · Pure View"
+                                  : "/ 实时 3D 幻化 · 姿态 · 语音 · 自由欣赏");
     c.text(hdr_x + tw + 16.f * sc, L.header.y + (L.compact ? 26.f : 32.f) * sc, (L.compact ? 16.f : 18.f) * sc,
            theme::with_alpha(theme::kMuted, alpha), sub.c_str());
 
+    const bool logos_live_unlocked =
+        (ctrl.active_section() == shell::Section::Logos && logos_data.ctrl && logos_data.ctrl->edits_unlocked());
     const bool unapplied =
+        modal_review ||
         (ctrl.active_section() == shell::Section::Party &&
-         ((subtab == blades_ui::PartySubTab::Formation &&
-           (swap.phase() == party_ui::SwapPhase::Review || swap.phase() == party_ui::SwapPhase::SelectTarget)) ||
+         ((subtab == blades_ui::PartySubTab::Formation && swap.phase() == party_ui::SwapPhase::SelectTarget) ||
           (subtab == blades_ui::PartySubTab::Blades && blade_edit.is_modal()))) ||
         (ctrl.active_section() == shell::Section::Character && char_ctrl.is_modal());
-    const char* badge = unapplied ? (english ? "UNAPPLIED" : "未应用") : "P5-4 · ALVIS";
+    const char* badge = logos_live_unlocked ? (english ? "LOGOS UNLOCKED" : "LOGOS 已解锁")
+                        : unapplied         ? (english ? "UNAPPLIED" : "未应用")
+                                            : "P5-5 · ALVIS";
     float bw = 0.f, bh = 0.f;
     c.measure_text(13.5f * sc, badge, &bw, &bh);
     const shell::Rect2D hdr_pill{L.workspace.x + L.workspace.w - bw - 26.f * sc,
                                  L.header.y + (L.compact ? 24.f : 28.f) * sc, bw + 26.f * sc, 28.f * sc};
-    theme::fill_rect(c, hdr_pill, unapplied ? 0x3D2E14D8u : 0x0C233ED0u, unapplied ? 0x241B0CE0u : 0x07152AD8u,
-                     alpha, unapplied ? theme::kGold : theme::kCyanSoft, 6.f * sc, 1.1f * sc);
+    const uint32_t pill_top = logos_live_unlocked ? 0x5A2418E4u : unapplied ? 0x3D2E14D8u : 0x0C233ED0u;
+    const uint32_t pill_bot = logos_live_unlocked ? 0x34120CECu : unapplied ? 0x241B0CE0u : 0x07152AD8u;
+    const uint32_t pill_brd = logos_live_unlocked ? theme::kCoral : unapplied ? theme::kGold : theme::kCyanSoft;
+    const uint32_t pill_txt = logos_live_unlocked ? theme::kCoral : unapplied ? theme::kGoldBright : theme::kCyan;
+    theme::fill_rect(c, hdr_pill, pill_top, pill_bot, alpha, pill_brd, 6.f * sc, 1.1f * sc);
     c.text(hdr_pill.x + 13.f * sc, hdr_pill.y + (hdr_pill.h - bh) * 0.5f, 13.5f * sc,
-           theme::with_alpha(unapplied ? theme::kGoldBright : theme::kCyan, alpha), badge);
+           theme::with_alpha(pill_txt, alpha), badge);
 
-    // 4. Main Workspace Content.
+    // 4. Main Workspace Content (All 6 sections live in full-bleed Alvis!)
     const ui::WilayAtlas* face = ui::acquire_wilay("/menu/image/face.wilay");
     const ui::WilayAtlas* mnu_face = ui::acquire_wilay("/menu/image/mnu_face.wilay");
     const ui::WilayAtlas* acc_atlas = ui::acquire_wilay("/menu/image/accessory.wilay");
@@ -930,8 +1114,21 @@ void draw_shell_frame(const Canvas& c, const Rect& safe_rect, float alpha,
     } else if (ctrl.active_section() == shell::Section::Character) {
         character_ui::draw_character_workspace(c, L.workspace, sc, L.compact, alpha, ctrl, char_ctrl, char_data,
                                                live_snap, db, now_sec, english, face, mnu_face, acc_atlas);
+    } else if (ctrl.active_section() == shell::Section::FittingRoom) {
+        const Rect ws_gfx = to_gfx(L.workspace);
+        if (bundle && bundle->draw_fitting_override) {
+            bundle->draw_fitting_override(c, ws_gfx, alpha);
+        } else if (fitting_embedded) {
+            guide::draw_embedded_fitting_room(c, ws_gfx, alpha);
+        }
+    } else if (ctrl.active_section() == shell::Section::Inventory) {
+        inventory_ui::draw_inventory_workspace(c, L.workspace, sc, L.compact, alpha, ctrl, inv_data, live_snap, db,
+                                               now_sec, english);
+    } else if (ctrl.active_section() == shell::Section::Presets) {
+        presets_ui::draw_presets_workspace(c, L.workspace, sc, L.compact, alpha, ctrl, presets_data, live_snap, db,
+                                           now_sec, english, face, mnu_face);
     } else {
-        draw_migration_bridge(c, L, G_full, sc, alpha, ctrl, english);
+        logos_ui::draw_logos_workspace(c, L.workspace, sc, L.compact, alpha, ctrl, logos_data, now_sec, english);
     }
 
     // 5. Fixed Bottom Action Bar.
@@ -973,17 +1170,37 @@ void draw_shell_frame(const Canvas& c, const Rect& safe_rect, float alpha,
             theme::draw_footer_hint(c, rx, fy, sc, alpha, "B", english ? "Back" : "返回槽位", theme::kMuted);
         } else if (char_ctrl.mode() == character_ui::CharacterViewMode::BladeDetail) {
             rx = theme::draw_footer_hint(c, rx, fy, sc, alpha, "A", english ? "Edit / Open" : "展开/进入", theme::kGold);
+            rx = theme::draw_footer_hint(c, rx, fy, sc, alpha, "Drag/R", english ? "3D Orbit/Reset" : "拖拽旋转/复位", theme::kCyan);
             theme::draw_footer_hint(c, rx, fy, sc, alpha, "B", english ? "Back to Driver" : "返回御刃者", theme::kMuted);
         } else {
             rx = theme::draw_footer_hint(c, rx, fy, sc, alpha, "A", english ? "Slot / Detail" : "配置/异刃详情", theme::kGold);
             rx = theme::draw_footer_hint(c, rx, fy, sc, alpha, "X", english ? "Swap Blade" : "更换异刃", theme::kCyan);
-            rx = theme::draw_footer_hint(c, rx, fy, sc, alpha, "LB/RB", english ? "Driver" : "切御刃者", theme::kCyan);
+            rx = theme::draw_footer_hint(c, rx, fy, sc, alpha, "Drag/R", english ? "3D Orbit" : "3D旋转/复位", theme::kCyan);
             theme::draw_footer_hint(c, rx, fy, sc, alpha, "B", english ? "Nav Rail" : "导航栏", theme::kMuted);
         }
     } else if (ctrl.active_section() == shell::Section::Party && subtab == blades_ui::PartySubTab::Formation) {
         rx = theme::draw_footer_hint(c, rx, fy, sc, alpha, "A", english ? "Swap" : "换位", theme::kGold);
         rx = theme::draw_footer_hint(c, rx, fy, sc, alpha, "Y", english ? "Leader" : "设为队长", theme::kCyan);
         rx = theme::draw_footer_hint(c, rx, fy, sc, alpha, "X", english ? "Filter" : "筛选", theme::kCyan);
+        theme::draw_footer_hint(c, rx, fy, sc, alpha, "B", english ? "Nav Rail" : "导航栏", theme::kMuted);
+    } else if (ctrl.active_section() == shell::Section::Presets) {
+        rx = theme::draw_footer_hint(c, rx, fy, sc, alpha, "A", english ? "Review / Apply" : "预检/应用", theme::kGold);
+        rx = theme::draw_footer_hint(c, rx, fy, sc, alpha, "Y", english ? "Undo / Save" : "撤销/保存", theme::kCyan);
+        theme::draw_footer_hint(c, rx, fy, sc, alpha, "B", english ? "Back / Rail" : "返回/导航", theme::kMuted);
+    } else if (ctrl.active_section() == shell::Section::Inventory) {
+        rx = theme::draw_footer_hint(c, rx, fy, sc, alpha, "A", english ? "Mark Sell" : "标记清仓", theme::kGold);
+        rx = theme::draw_footer_hint(c, rx, fy, sc, alpha, "X", english ? "Favorite" : "收藏", theme::kCyan);
+        rx = theme::draw_footer_hint(c, rx, fy, sc, alpha, "H", english ? "Search" : "拼音搜索", theme::kCyan);
+        theme::draw_footer_hint(c, rx, fy, sc, alpha, "B", english ? "Nav Rail" : "导航栏", theme::kMuted);
+    } else if (ctrl.active_section() == shell::Section::Logos) {
+        rx = theme::draw_footer_hint(c, rx, fy, sc, alpha, "Y", english ? "Lock/Unlock" : "开关边界", theme::kCoral);
+        rx = theme::draw_footer_hint(c, rx, fy, sc, alpha, "A", english ? "Preview/Confirm" : "预览/确认", theme::kGold);
+        rx = theme::draw_footer_hint(c, rx, fy, sc, alpha, "X", english ? "Undo" : "单步撤销", theme::kCyan);
+        theme::draw_footer_hint(c, rx, fy, sc, alpha, "B", english ? "Nav Rail" : "导航栏", theme::kMuted);
+    } else if (ctrl.active_section() == shell::Section::FittingRoom) {
+        rx = theme::draw_footer_hint(c, rx, fy, sc, alpha, "Drag", english ? "Orbit 3D" : "旋转/缩放", theme::kCyan);
+        rx = theme::draw_footer_hint(c, rx, fy, sc, alpha, "H", english ? "Full Pure" : "全屏纯享", theme::kGold);
+        rx = theme::draw_footer_hint(c, rx, fy, sc, alpha, "V/P", english ? "Voice/PNG" : "语音/截图", theme::kCyan);
         theme::draw_footer_hint(c, rx, fy, sc, alpha, "B", english ? "Nav Rail" : "导航栏", theme::kMuted);
     } else {
         rx = theme::draw_footer_hint(c, rx, fy, sc, alpha, "<-", english ? "Nav Rail" : "切回导航", theme::kCyan);
@@ -1001,12 +1218,18 @@ void register_shell_module() {
     d.id = "alvis_shell";
     d.title = "Alvis 界面";
     d.title_en = "Alvis UI";
-    d.subtitle = "全幅融合界面 · 队伍 / 角色环绕配装 / 实时 3D 视口（P5-4）";
-    d.subtitle_en = "Full-bleed Alvis workspace · Party / Scheme A Character / Live 3D (P5-4)";
+    d.subtitle = "全幅融合界面 · 队伍 / 角色 / 预设 / 物品 / Logos / 试衣间（P5-5）";
+    d.subtitle_en = "Full-bleed Alvis workspace · Party / Character / Presets / Items / Logos / Fitting (P5-5)";
     d.order = 25;
     d.full_bleed = true;
     d.on_open = [] {
         bool need_bridge = false;
+        bool need_presets = false;
+        bool need_bag = false;
+        bool need_logos = false;
+        bool need_fitting = false;
+        uint16_t fit_id = 1;
+        bool fit_drv = true;
         {
             auto& st = mod();
             std::lock_guard<std::mutex> lock(st.mu);
@@ -1015,11 +1238,37 @@ void register_shell_module() {
             st.swap.on_leave_page();
             st.blade_edit.on_leave_page();
             st.char_ctrl.on_leave_section();
-            need_bridge = (st.ctrl.active_section() == shell::Section::Party ||
-                           st.ctrl.active_section() == shell::Section::Character) ||
-                          st.swap.is_pending() || st.blade_edit.is_pending();
+            st.party_presets_ctrl.on_leave_section();
+            st.loadout_ctrl.cancel();
+            st.inv_ctrl.on_leave_section();
+            st.logos_ctrl.set_edits_unlocked(false);  // ALWAYS default OFF on open!
+            st.logos_ctrl.on_leave_section();
+            st.char_vp_dragging = false;
+            st.char_vp_panning = false;
+            const auto sec = st.ctrl.active_section();
+            need_presets = (sec == shell::Section::Presets && st.presets_subtab == presets_ui::PresetsSubTab::PartyPresets) ||
+                           st.party_presets_ctrl.is_running();
+            need_bridge = (sec == shell::Section::Party || sec == shell::Section::Character ||
+                           sec == shell::Section::Presets) ||
+                          st.swap.is_pending() || st.blade_edit.is_pending() || st.party_presets_ctrl.is_running();
+            need_bag = (sec == shell::Section::Character || sec == shell::Section::Presets ||
+                        sec == shell::Section::Inventory || sec == shell::Section::Logos);
+            need_logos = (sec == shell::Section::Logos);
+            need_fitting = (sec == shell::Section::FittingRoom);
+            fit_id = st.fitting_target_char_id;
+            fit_drv = st.fitting_target_is_driver;
+            if (need_fitting) {
+                release_alvis_studio_locked(st);
+                st.embedded_fitting_open = true;
+            }
         }
-        sync_status_bridge(need_bridge);
+        sync_status_bridge(need_bridge, need_presets);
+        xc2::inventory::shell_bag_open(need_bag);
+        xc2::inventory::shell_bag_set_typing(false);
+        sync_logos_boundary(need_logos, false);
+        if (need_fitting) {
+            guide::open_embedded_fitting_room(true, fit_id, fit_drv, false);
+        }
         {
             auto& st = mod();
             std::lock_guard<std::mutex> lock(st.mu);
@@ -1029,6 +1278,8 @@ void register_shell_module() {
     };
     d.on_close = [] {
         bool keep_bridge = false;
+        bool keep_presets = false;
+        bool close_fitting = false;
         {
             auto& st = mod();
             std::lock_guard<std::mutex> lock(st.mu);
@@ -1037,37 +1288,123 @@ void register_shell_module() {
             st.swap.on_leave_page();
             st.blade_edit.on_leave_page();
             st.char_ctrl.on_leave_section();
+            st.party_presets_ctrl.on_leave_section();
+            st.loadout_ctrl.cancel();
+            st.inv_ctrl.on_leave_section();
+            st.logos_ctrl.set_edits_unlocked(false);
+            st.logos_ctrl.on_leave_section();
             release_alvis_studio_locked(st);
-            keep_bridge = st.swap.is_pending() || st.blade_edit.is_pending();
+            close_fitting = st.embedded_fitting_open;
+            st.embedded_fitting_open = false;
+            keep_presets = st.party_presets_ctrl.is_running();
+            keep_bridge = st.swap.is_pending() || st.blade_edit.is_pending() || keep_presets;
         }
-        if (!keep_bridge) sync_status_bridge(false);
+        if (close_fitting) {
+            guide::open_embedded_fitting_room(false, 0, true, /*discard_draft_on_close=*/true);
+        }
+        xc2::inventory::shell_bag_set_typing(false);
+        xc2::inventory::shell_bag_open(false);
+        sync_logos_boundary(false, false);
+        if (!keep_bridge) sync_status_bridge(false, false);
     };
     d.on_tick = [](float dt, bool hub_open) {
         bool stop_bridge = false;
+        bool tick_fitting = false;
+        const float clamped_dt = std::clamp(dt, 0.f, 0.1f);
         {
             auto& st = mod();
             std::lock_guard<std::mutex> lock(st.mu);
-            const float clamped_dt = std::clamp(dt, 0.f, 0.1f);
             st.last_now_sec += static_cast<double>(clamped_dt);
             st.ctrl.tick_expiry(st.last_now_sec);
-            if (hub_open || st.swap.is_pending() || st.blade_edit.is_pending()) {
-                const bool was_pending = st.swap.is_pending() || st.blade_edit.is_pending();
+            tick_fitting = hub_open && st.open && st.embedded_fitting_open;
+            const bool any_pending = st.swap.is_pending() || st.blade_edit.is_pending() || st.party_presets_ctrl.is_running();
+            if (hub_open || any_pending) {
                 refresh_party_locked(st, false);
                 sync_alvis_studio_locked(st, guide::shared_codex_store(), clamped_dt);
-                const bool still_pending = st.swap.is_pending() || st.blade_edit.is_pending();
-                if (was_pending && !still_pending && !st.open) stop_bridge = true;
+                const bool still_pending = st.swap.is_pending() || st.blade_edit.is_pending() || st.party_presets_ctrl.is_running();
+                if (any_pending && !still_pending && !st.open) stop_bridge = true;
             }
         }
-        if (stop_bridge) sync_status_bridge(false);
+        if (tick_fitting) guide::tick_embedded_fitting_room(clamped_dt);
+        if (stop_bridge) sync_status_bridge(false, false);
     };
     d.on_input = [](const ui::HubInputEvent& e, const Rect& safe_rect, float scale) -> bool {
+        // 0. Pure-View full-16:9 3D appreciation inside embedded Fitting Room owns all input until exited!
+        {
+            bool pure_fitting = false;
+            {
+                auto& st = mod();
+                std::lock_guard<std::mutex> lock(st.mu);
+                pure_fitting = st.embedded_fitting_open && st.ctrl.active_section() == shell::Section::FittingRoom;
+            }
+            if (pure_fitting && guide::embedded_fitting_room_pure_view()) {
+                const float sc = safe_rect.h > 0.f ? (safe_rect.h / 1080.f) : scale;
+                guide::input_embedded_fitting_room(e, safe_rect, sc);
+                return true;
+            }
+        }
+
+        // 0b. Zero-hop embedded Fitting Room input (when not clicking the left navigation rail)
+        {
+            bool route_embedded_fitting = false;
+            Rect ws_rect{};
+            float sc = safe_rect.h > 0.f ? (safe_rect.h / 1080.f) : scale;
+            {
+                auto& st = mod();
+                std::lock_guard<std::mutex> lock(st.mu);
+                if (st.embedded_fitting_open && st.ctrl.active_section() == shell::Section::FittingRoom) {
+                    const shell::ShellLayout L = shell::compute_shell_layout(to_r2(safe_rect), sc);
+                    ws_rect = to_gfx(L.workspace);
+                    const bool click_in_rail =
+                        e.mouse_click && e.mouse_in_safe &&
+                        ui::logic::point_in_rect(e.mouse_x, e.mouse_y, L.left_rail);
+                    const bool click_in_ws =
+                        (e.mouse_click || e.mouse_down || e.mouse_pan_click || e.mouse_pan_down ||
+                         std::fabs(e.mouse_wheel_y) > 0.001f) &&
+                        e.mouse_in_safe && ui::logic::point_in_rect(e.mouse_x, e.mouse_y, L.workspace);
+                    if (!click_in_rail && (st.ctrl.focus_zone() == shell::FocusZone::Content || click_in_ws)) {
+                        if (click_in_ws) st.ctrl.set_focus_zone(shell::FocusZone::Content);
+                        route_embedded_fitting = true;
+                    }
+                }
+            }
+            if (route_embedded_fitting) {
+                bool consumed_cancel = false;
+                guide::input_embedded_fitting_room(e, ws_rect, sc, &consumed_cancel);
+                if (e.cancel && !consumed_cancel) {
+                    // Hand focus cleanly back to the left navigation rail on B when no Fitting drawer/pure-view was open.
+                    auto& st = mod();
+                    std::lock_guard<std::mutex> lock(st.mu);
+                    st.ctrl.set_focus_zone(shell::FocusZone::LeftRail);
+                }
+                return true;
+            }
+        }
+
         shell::ShellCommand cmd{};
         std::optional<formation::Plan> submit_plan;
         bool submit_is_blade = false;
         std::optional<guide::FieldLink> codex_jump;
         std::optional<character_ui::CharacterCommand> char_action;
-        bool bridge_active = false;
+        std::optional<presets_ui::PartyPresetCommand> preset_cmd;
+        std::optional<presets_ui::LoadoutCommand> loadout_cmd;
+        std::optional<inventory_ui::InventoryCommand> inv_cmd;
+        std::optional<logos_ui::StackEditCommand> stack_cmd;
+        bool toggle_embedded_fitting = false;
+        bool embedded_fitting_want_open = false;
+        uint16_t fitting_target_id = 0;
+        bool fitting_target_driver = true;
+        bool logos_gold_confirm = false;
         bool update_bridge = false;
+        bool bridge_active = false;
+        bool bridge_presets = false;
+        bool update_bag = false;
+        bool bag_active = false;
+        bool update_typing = false;
+        bool typing_active = false;
+        bool update_logos = false;
+        bool logos_open_want = false;
+        bool logos_edits_want = false;
 
         {
             auto& st = mod();
@@ -1299,7 +1636,74 @@ void register_shell_module() {
             }
 
             // Route P5-4 Scheme A Character Management (Driver Overview <-> Blade Detail + Ring Slots & Candidate Pickers).
+            // Scheme 2: Also enables direct lightweight 3D orbit/pan/zoom/reset right on the central Character stage!
             const bool in_char = (st.ctrl.active_section() == shell::Section::Character);
+            if (cmd.kind == shell::CommandKind::None && in_char) {
+                const auto CL = character_ui::compute_character_layout(
+                    L.workspace, sc, L.compact, st.char_ctrl, static_cast<int>(st.char_data.party_drivers.size()));
+
+                // Compute central 3D model interaction area (above the bottom Blade/Driver cards so clicks never collide).
+                shell::Rect2D stage_vp = CL.center_stage;
+                if (st.char_ctrl.mode() == character_ui::CharacterViewMode::DriverOverview && CL.blade_cards[0].h > 0.f) {
+                    stage_vp.h = (std::max)(80.f * sc, CL.blade_cards[0].y - stage_vp.y - 6.f * sc);
+                } else if (st.char_ctrl.mode() == character_ui::CharacterViewMode::BladeDetail && CL.linked_driver_card.h > 0.f) {
+                    stage_vp.h = (std::max)(80.f * sc, CL.linked_driver_card.y - stage_vp.y - 6.f * sc);
+                }
+
+                if (st.studio_owned) {
+                    const bool in_stage = in.mouse_in_safe && ui::logic::point_in_rect(in.mouse_x, in.mouse_y, stage_vp);
+                    if (e.reset_view) {
+                        studio::set_camera_preset(studio::CameraPreset::Full);
+                        cmd.kind = shell::CommandKind::Consumed;
+                    }
+                    // Left-drag orbit on 3D character
+                    if (e.mouse_click && in_stage) {
+                        st.char_vp_dragging = true;
+                        st.char_vp_x = in.mouse_x;
+                        st.char_vp_y = in.mouse_y;
+                    }
+                    if (!e.mouse_down) st.char_vp_dragging = false;
+                    if (st.char_vp_dragging && e.mouse_down && in.mouse_in_safe) {
+                        const float dx = in.mouse_x - st.char_vp_x;
+                        const float dy = in.mouse_y - st.char_vp_y;
+                        if (std::fabs(dx) > 0.5f || std::fabs(dy) > 0.5f) {
+                            studio::orbit(dx * 0.008f, dy * 0.006f);
+                            st.char_vp_x = in.mouse_x;
+                            st.char_vp_y = in.mouse_y;
+                            cmd.kind = shell::CommandKind::Consumed;
+                        }
+                    }
+                    // Right/middle-drag pan on 3D character
+                    if (e.mouse_pan_click && in_stage) {
+                        st.char_vp_panning = true;
+                        st.char_vp_x = in.mouse_x;
+                        st.char_vp_y = in.mouse_y;
+                    }
+                    if (!e.mouse_pan_down) st.char_vp_panning = false;
+                    if (st.char_vp_panning && e.mouse_pan_down && in.mouse_in_safe) {
+                        const float dx = in.mouse_x - st.char_vp_x;
+                        const float dy = in.mouse_y - st.char_vp_y;
+                        if (std::fabs(dx) > 0.5f || std::fabs(dy) > 0.5f) {
+                            studio::pan(-dx * 0.002f, dy * 0.002f);
+                            st.char_vp_x = in.mouse_x;
+                            st.char_vp_y = in.mouse_y;
+                            cmd.kind = shell::CommandKind::Consumed;
+                        }
+                    }
+                    // Mouse wheel zoom when pointer is over the central 3D model
+                    if (cmd.kind == shell::CommandKind::None && !st.char_ctrl.is_modal() && in_stage &&
+                        std::fabs(in.mouse_wheel_y) > 0.001f) {
+                        studio::zoom(in.mouse_wheel_y * 0.35f);
+                        cmd.kind = shell::CommandKind::Consumed;
+                    }
+                    // Gamepad right stick smooth orbit
+                    if (!st.char_ctrl.is_modal() &&
+                        (std::fabs(e.stick_rx) > 0.12f || std::fabs(e.stick_ry) > 0.12f)) {
+                        const float step_dt = std::clamp(e.dt_sec, 0.001f, 0.05f);
+                        studio::orbit(e.stick_rx * step_dt * 2.2f, e.stick_ry * step_dt * 1.5f);
+                    }
+                }
+            }
             if (cmd.kind == shell::CommandKind::None && in_char &&
                 (st.ctrl.focus_zone() == shell::FocusZone::Content || st.char_ctrl.is_modal())) {
                 const auto CL = character_ui::compute_character_layout(
@@ -1486,6 +1890,550 @@ void register_shell_module() {
                 }
             }
 
+            // Route P5-5 Presets Center (Dynamic Party Presets + Team Equipment Loadouts)
+            if (cmd.kind == shell::CommandKind::None && st.ctrl.active_section() == shell::Section::Presets &&
+                (st.ctrl.focus_zone() == shell::FocusZone::Content || st.party_presets_ctrl.is_modal() ||
+                 st.loadout_ctrl.is_modal())) {
+                const bool p_modal = st.party_presets_ctrl.is_modal() || st.loadout_ctrl.is_modal();
+                const auto P = presets_ui::compute_presets_layout(
+                    presets_ui::presets_subtab_body(L.workspace, sc, L.compact), sc, L.compact);
+
+                if (!p_modal && in.mouse_click && in.mouse_in_safe) {
+                    for (int i = 0; i < presets_ui::kPresetsSubTabCount; ++i) {
+                        if (ui::logic::point_in_rect(in.mouse_x, in.mouse_y,
+                                                     presets_ui::compute_presets_subtab_pill(L.workspace, i, sc, L.compact))) {
+                            const auto next_st = static_cast<presets_ui::PresetsSubTab>(i);
+                            if (next_st != st.presets_subtab) {
+                                st.presets_subtab = next_st;
+                                update_bridge = true;
+                                bridge_active = true;
+                                bridge_presets = (next_st == presets_ui::PresetsSubTab::PartyPresets) ||
+                                                 st.party_presets_ctrl.is_running();
+                            }
+                            st.ctrl.set_focus_zone(shell::FocusZone::Content);
+                            cmd.kind = shell::CommandKind::Consumed;
+                            break;
+                        }
+                    }
+                }
+                if (cmd.kind == shell::CommandKind::None && !p_modal && (e.zoom_in || e.zoom_out)) {
+                    st.presets_subtab = (st.presets_subtab == presets_ui::PresetsSubTab::PartyPresets)
+                                            ? presets_ui::PresetsSubTab::TeamLoadouts
+                                            : presets_ui::PresetsSubTab::PartyPresets;
+                    update_bridge = true;
+                    bridge_active = true;
+                    bridge_presets = (st.presets_subtab == presets_ui::PresetsSubTab::PartyPresets) ||
+                                     st.party_presets_ctrl.is_running();
+                    cmd.kind = shell::CommandKind::Consumed;
+                }
+
+                if (cmd.kind == shell::CommandKind::None &&
+                    st.presets_subtab == presets_ui::PresetsSubTab::PartyPresets) {
+                    auto& pc = st.party_presets_ctrl;
+                    const auto& store = guide::shared_codex_store();
+                    auto begin_scoped = [&]() {
+                        if (pc.book().empty() || !store.loaded) return;
+                        const auto& chosen = pc.book()[static_cast<size_t>(pc.selected())];
+                        st.preset_look_draft.reset();
+                        bool look_valid_dirty = false;
+                        bool look_blocked = false;
+                        if (pc.scope().appearance) {
+                            auto look = chosen.look;
+                            look["name"] = "";
+                            guide::fitting::TeamDraft draft;
+                            draft.reset_from_applied(st.studio_fit.capture_team(store));
+                            const bool valid = store.mods_added && !st.fitting_draft_dirty &&
+                                               st.studio_fit.valid_team(store, look);
+                            if (valid) {
+                                draft.load_preset(look, -1);
+                                if (draft.dirty()) {
+                                    look_valid_dirty = true;
+                                    st.preset_look_draft = std::move(draft);
+                                }
+                            } else {
+                                look_blocked = true;
+                            }
+                        }
+                        pc.begin_scoped_review(st.live_snap, store.index, st.party_presets_gate, look_valid_dirty,
+                                               in.now_sec);
+                        if (look_blocked && pc.plan().issue == party_presets::Issue::None) {
+                            pc.mark_appearance_skipped();
+                        }
+                    };
+
+                    if (in.mouse_click && in.mouse_in_safe) {
+                        bool handled = false;
+                        if (!pc.is_modal()) {
+                            if (ui::logic::point_in_rect(in.mouse_x, in.mouse_y, P.save_new_btn)) {
+                                pc.save_current(st.live_snap,
+                                                guide::fitting::active_look(st.studio_fit.capture_team(store)), false);
+                                handled = true;
+                            } else if (ui::logic::point_in_rect(in.mouse_x, in.mouse_y, P.overwrite_btn)) {
+                                pc.begin_confirm_overwrite();
+                                handled = true;
+                            } else if (ui::logic::point_in_rect(in.mouse_x, in.mouse_y, P.dup_or_undo_btn)) {
+                                pc.duplicate_selected();
+                                handled = true;
+                            } else if (ui::logic::point_in_rect(in.mouse_x, in.mouse_y, P.del_btn)) {
+                                pc.begin_confirm_delete();
+                                handled = true;
+                            } else if (ui::logic::point_in_rect(in.mouse_x, in.mouse_y, P.primary_btn)) {
+                                begin_scoped();
+                                handled = true;
+                            } else if (ui::logic::point_in_rect(in.mouse_x, in.mouse_y, P.pouch_btn)) {
+                                if (store.loaded) pc.begin_consumables_review(st.live_snap, store.index, st.party_presets_gate, true, false, in.now_sec);
+                                handled = true;
+                            } else if (ui::logic::point_in_rect(in.mouse_x, in.mouse_y, P.chip_btn)) {
+                                if (store.loaded) pc.begin_consumables_review(st.live_snap, store.index, st.party_presets_gate, false, true, in.now_sec);
+                                handled = true;
+                            } else {
+                                for (int i = 0; i < 4; ++i) {
+                                    if (ui::logic::point_in_rect(in.mouse_x, in.mouse_y, P.scope_pills[static_cast<size_t>(i)])) {
+                                        pc.toggle_scope(i);
+                                        handled = true;
+                                        break;
+                                    }
+                                }
+                                if (!handled) {
+                                    const int hit = P.list.hit_row(in.mouse_x, in.mouse_y, pc.scroll_top(),
+                                                                   static_cast<int>(pc.book().size()));
+                                    if (hit >= 0) {
+                                        pc.select_index(hit, P.list.visible_rows);
+                                        handled = true;
+                                    }
+                                }
+                            }
+                        } else if (pc.phase() == presets_ui::PartyPresetPhase::ConfirmOverwrite) {
+                            if (ui::logic::point_in_rect(in.mouse_x, in.mouse_y, P.primary_btn)) {
+                                pc.save_current(st.live_snap,
+                                                guide::fitting::active_look(st.studio_fit.capture_team(store)), true);
+                                handled = true;
+                            } else if (ui::logic::point_in_rect(in.mouse_x, in.mouse_y, P.cancel_btn)) {
+                                pc.cancel_or_back(st.live_snap);
+                                handled = true;
+                            }
+                        } else if (pc.phase() == presets_ui::PartyPresetPhase::ConfirmDelete) {
+                            if (ui::logic::point_in_rect(in.mouse_x, in.mouse_y, P.primary_btn)) {
+                                pc.delete_selected();
+                                handled = true;
+                            } else if (ui::logic::point_in_rect(in.mouse_x, in.mouse_y, P.cancel_btn)) {
+                                pc.cancel_or_back(st.live_snap);
+                                handled = true;
+                            }
+                        } else if (pc.phase() == presets_ui::PartyPresetPhase::Review ||
+                                   pc.phase() == presets_ui::PartyPresetPhase::SpendConfirm) {
+                            if (ui::logic::point_in_rect(in.mouse_x, in.mouse_y, P.primary_btn)) {
+                                preset_cmd = pc.confirm_review(st.live_snap, st.party_presets_gate, in.now_sec);
+                                handled = true;
+                            } else if (ui::logic::point_in_rect(in.mouse_x, in.mouse_y, P.cancel_btn)) {
+                                preset_cmd = pc.cancel_or_back(st.live_snap);
+                                handled = true;
+                            }
+                        } else if (pc.phase() == presets_ui::PartyPresetPhase::Running) {
+                            if (ui::logic::point_in_rect(in.mouse_x, in.mouse_y, P.cancel_btn)) {
+                                preset_cmd = pc.cancel_or_back(st.live_snap);
+                                handled = true;
+                            }
+                        } else if (pc.phase() == presets_ui::PartyPresetPhase::Report) {
+                            if (ui::logic::point_in_rect(in.mouse_x, in.mouse_y, P.primary_btn)) {
+                                pc.cancel_or_back(st.live_snap);
+                                handled = true;
+                            }
+                        }
+                        if (handled) {
+                            st.ctrl.set_focus_zone(shell::FocusZone::Content);
+                            cmd.kind = shell::CommandKind::Consumed;
+                        }
+                    } else if (pc.is_modal()) {
+                        if (in.cancel) {
+                            preset_cmd = pc.cancel_or_back(st.live_snap);
+                        } else if (in.confirm) {
+                            if (pc.phase() == presets_ui::PartyPresetPhase::ConfirmOverwrite) {
+                                pc.save_current(st.live_snap,
+                                                guide::fitting::active_look(st.studio_fit.capture_team(store)), true);
+                            } else if (pc.phase() == presets_ui::PartyPresetPhase::ConfirmDelete) {
+                                pc.delete_selected();
+                            } else if (pc.phase() == presets_ui::PartyPresetPhase::Review ||
+                                       pc.phase() == presets_ui::PartyPresetPhase::SpendConfirm) {
+                                preset_cmd = pc.confirm_review(st.live_snap, st.party_presets_gate, in.now_sec);
+                            } else if (pc.phase() == presets_ui::PartyPresetPhase::Report) {
+                                pc.cancel_or_back(st.live_snap);
+                            }
+                        } else if (in.up || in.down || std::fabs(in.mouse_wheel_y) > 0.001f) {
+                            const int step = (in.down || in.mouse_wheel_y < 0.f) ? 1 : -1;
+                            pc.scroll_detail(step, 64, P.detail_list.visible_rows);
+                        }
+                        cmd.kind = shell::CommandKind::Consumed;
+                    } else {
+                        if (in.up || in.down || std::fabs(in.mouse_wheel_y) > 0.001f) {
+                            const int step = (in.down || in.mouse_wheel_y < 0.f) ? 1 : -1;
+                            pc.select_index(pc.selected() + step, P.list.visible_rows);
+                            cmd.kind = shell::CommandKind::Consumed;
+                        } else if (in.confirm && !pc.book().empty()) {
+                            begin_scoped();
+                            cmd.kind = shell::CommandKind::Consumed;
+                        } else if (in.action_y) {
+                            pc.save_current(st.live_snap,
+                                            guide::fitting::active_look(st.studio_fit.capture_team(store)), false);
+                            cmd.kind = shell::CommandKind::Consumed;
+                        }
+                    }
+                } else if (cmd.kind == shell::CommandKind::None &&
+                           st.presets_subtab == presets_ui::PresetsSubTab::TeamLoadouts) {
+                    auto& lc = st.loadout_ctrl;
+                    static const std::vector<::alvis::loadout::EquippedSlot> kEmptyEq{};
+                    static const ::alvis::bag::Holdings kEmptyStock{};
+                    const auto& eq = st.bag_snap.equipped_slots ? *st.bag_snap.equipped_slots : kEmptyEq;
+                    const auto& stk = st.bag_snap.stock ? *st.bag_snap.stock : kEmptyStock;
+                    const int n_presets = static_cast<int>(st.bag_snap.presets.size());
+                    lc.select_index(lc.selected(), n_presets, P.list.visible_rows);
+
+                    if (in.mouse_click && in.mouse_in_safe) {
+                        bool handled = false;
+                        if (!lc.is_modal()) {
+                            if (ui::logic::point_in_rect(in.mouse_x, in.mouse_y, P.save_new_btn)) {
+                                loadout_cmd = presets_ui::LoadoutCommand{presets_ui::LoadoutCommand::Kind::SaveNew, lc.selected(), {}, {}};
+                                handled = true;
+                            } else if (ui::logic::point_in_rect(in.mouse_x, in.mouse_y, P.overwrite_btn)) {
+                                loadout_cmd = presets_ui::LoadoutCommand{presets_ui::LoadoutCommand::Kind::OverwriteSelected, lc.selected(), {}, {}};
+                                handled = true;
+                            } else if (ui::logic::point_in_rect(in.mouse_x, in.mouse_y, P.del_btn)) {
+                                loadout_cmd = presets_ui::LoadoutCommand{presets_ui::LoadoutCommand::Kind::DeleteSelected, lc.selected(), {}, {}};
+                                handled = true;
+                            } else if (ui::logic::point_in_rect(in.mouse_x, in.mouse_y, P.dup_or_undo_btn) ||
+                                       ui::logic::point_in_rect(in.mouse_x, in.mouse_y, P.cancel_btn)) {
+                                lc.stage_undo(st.bag_snap.epoch, st.bag_snap.ready, st.bag_snap.undo_loadout, eq, stk, in.now_sec);
+                                handled = true;
+                            } else if (ui::logic::point_in_rect(in.mouse_x, in.mouse_y, P.primary_btn)) {
+                                lc.stage_apply(st.bag_snap.epoch, st.bag_snap.ready, st.bag_snap.presets, eq, stk, in.now_sec);
+                                handled = true;
+                            } else {
+                                const int hit = P.list.hit_row(in.mouse_x, in.mouse_y, lc.scroll_top(), n_presets);
+                                if (hit >= 0) {
+                                    lc.select_index(hit, n_presets, P.list.visible_rows);
+                                    handled = true;
+                                }
+                            }
+                        } else {
+                            if (ui::logic::point_in_rect(in.mouse_x, in.mouse_y, P.primary_btn)) {
+                                loadout_cmd = lc.confirm_staged(st.bag_snap.epoch, st.bag_snap.ready, in.now_sec);
+                                handled = true;
+                            } else if (ui::logic::point_in_rect(in.mouse_x, in.mouse_y, P.cancel_btn)) {
+                                lc.cancel();
+                                handled = true;
+                            }
+                        }
+                        if (handled) {
+                            st.ctrl.set_focus_zone(shell::FocusZone::Content);
+                            cmd.kind = shell::CommandKind::Consumed;
+                        }
+                    } else if (lc.is_modal()) {
+                        if (in.cancel) lc.cancel();
+                        else if (in.confirm) loadout_cmd = lc.confirm_staged(st.bag_snap.epoch, st.bag_snap.ready, in.now_sec);
+                        cmd.kind = shell::CommandKind::Consumed;
+                    } else {
+                        if (in.up || in.down || std::fabs(in.mouse_wheel_y) > 0.001f) {
+                            const int step = (in.down || in.mouse_wheel_y < 0.f) ? 1 : -1;
+                            if (in.mouse_in_safe && ui::logic::point_in_rect(in.mouse_x, in.mouse_y, P.detail_list.viewport)) {
+                                lc.scroll_diff(step, 128, P.detail_list.visible_rows);
+                            } else {
+                                lc.select_index(lc.selected() + step, n_presets, P.list.visible_rows);
+                            }
+                            cmd.kind = shell::CommandKind::Consumed;
+                        } else if (in.confirm) {
+                            lc.stage_apply(st.bag_snap.epoch, st.bag_snap.ready, st.bag_snap.presets, eq, stk, in.now_sec);
+                            cmd.kind = shell::CommandKind::Consumed;
+                        } else if (in.action_y) {
+                            lc.stage_undo(st.bag_snap.epoch, st.bag_snap.ready, st.bag_snap.undo_loadout, eq, stk, in.now_sec);
+                            cmd.kind = shell::CommandKind::Consumed;
+                        }
+                    }
+                }
+            }
+
+            // Route P5-5 Inventory Management (+ default-enabled P4.3 Bulk Clearance Sell)
+            if (cmd.kind == shell::CommandKind::None && st.ctrl.active_section() == shell::Section::Inventory &&
+                (st.ctrl.focus_zone() == shell::FocusZone::Content || st.inv_ctrl.is_modal() || st.inv_ctrl.search_typing())) {
+                const auto IL = inventory_ui::compute_inventory_layout(L.workspace, sc, L.compact);
+                static const ::alvis::bag::Catalog kEmptyCat{};
+                static const ::alvis::bag::Holdings kEmptyStk{};
+                const auto& cat = st.bag_snap.catalog ? *st.bag_snap.catalog : kEmptyCat;
+                const auto& stk = st.bag_snap.stock ? *st.bag_snap.stock : kEmptyStk;
+                auto& ic = st.inv_ctrl;
+
+                if (e.toggle_pure_view) {  // [H] toggles Pinyin/text search typing
+                    ic.set_search_typing(!ic.search_typing());
+                    update_typing = true;
+                    typing_active = ic.search_typing();
+                    cmd.kind = shell::CommandKind::Consumed;
+                } else if (ic.search_typing() && (in.cancel || in.confirm)) {
+                    ic.set_search_typing(false);
+                    update_typing = true;
+                    typing_active = false;
+                    cmd.kind = shell::CommandKind::Consumed;
+                } else if (in.mouse_click && in.mouse_in_safe) {
+                    bool handled = false;
+                    if (ic.phase() == inventory_ui::InventoryPhase::SellReview) {
+                        if (ui::logic::point_in_rect(in.mouse_x, in.mouse_y, IL.review_sell_btn)) {
+                            inv_cmd = ic.confirm_sell(st.bag_snap.epoch, st.bag_snap.ready, cat, stk,
+                                                      st.bag_snap.favorites, in.now_sec);
+                            handled = true;
+                        } else if (ui::logic::point_in_rect(in.mouse_x, in.mouse_y, IL.cancel_sell_btn)) {
+                            ic.exit_sell_mode();
+                            handled = true;
+                        }
+                    } else if (ic.phase() != inventory_ui::InventoryPhase::Pending) {
+                        if (ui::logic::point_in_rect(in.mouse_x, in.mouse_y, IL.cat_pill)) {
+                            ic.cycle_category(1);
+                            handled = true;
+                        } else if (ui::logic::point_in_rect(in.mouse_x, in.mouse_y, IL.filter_pill)) {
+                            ic.cycle_filter();
+                            handled = true;
+                        } else if (ui::logic::point_in_rect(in.mouse_x, in.mouse_y, IL.sort_pill)) {
+                            ic.cycle_sort();
+                            handled = true;
+                        } else if (ui::logic::point_in_rect(in.mouse_x, in.mouse_y, IL.search_box)) {
+                            ic.set_search_typing(!ic.search_typing());
+                            update_typing = true;
+                            typing_active = ic.search_typing();
+                            handled = true;
+                        } else if (ui::logic::point_in_rect(in.mouse_x, in.mouse_y, IL.clear_search_btn)) {
+                            ic.set_search_text({});
+                            ic.set_search_typing(false);
+                            update_typing = true;
+                            typing_active = false;
+                            handled = true;
+                        } else if (ui::logic::point_in_rect(in.mouse_x, in.mouse_y, IL.sell_mode_btn)) {
+                            if (ic.in_sell_flow()) ic.exit_sell_mode();
+                            else ic.enter_sell_mode(cat, stk, st.bag_snap.favorites, st.bag_snap.owner_names,
+                                                    ui::hub_english(), IL.list.visible_rows);
+                            handled = true;
+                        } else if (ui::logic::point_in_rect(in.mouse_x, in.mouse_y, IL.fav_btn)) {
+                            if (const uint32_t sid = ic.selected_item_id()) {
+                                inv_cmd = inventory_ui::InventoryCommand{inventory_ui::InventoryCommandKind::ToggleFavorite, sid, {}};
+                            }
+                            handled = true;
+                        } else if (ui::logic::point_in_rect(in.mouse_x, in.mouse_y, IL.mark_sell_btn)) {
+                            ic.toggle_sell_mark(ic.selected_item_id(), cat, stk, st.bag_snap.favorites);
+                            handled = true;
+                        } else if (ui::logic::point_in_rect(in.mouse_x, in.mouse_y, IL.select_all_btn)) {
+                            ic.select_all_visible_sellable(cat, stk, st.bag_snap.favorites);
+                            handled = true;
+                        } else if (ui::logic::point_in_rect(in.mouse_x, in.mouse_y, IL.review_sell_btn)) {
+                            ic.begin_sell_review(st.bag_snap.epoch, st.bag_snap.ready, st.bag_snap.gold, cat, stk,
+                                                 st.bag_snap.favorites, in.now_sec);
+                            handled = true;
+                        } else {
+                            const int hit = IL.list.hit_row(in.mouse_x, in.mouse_y, ic.scroll_top(),
+                                                            static_cast<int>(ic.rows().size()));
+                            if (hit >= 0) {
+                                ic.select_row(hit, IL.list.visible_rows);
+                                handled = true;
+                            }
+                        }
+                    }
+                    if (handled) {
+                        st.ctrl.set_focus_zone(shell::FocusZone::Content);
+                        ic.rebuild(cat, stk, st.bag_snap.favorites, st.bag_snap.owner_names, ui::hub_english(),
+                                   IL.list.visible_rows, true);
+                        cmd.kind = shell::CommandKind::Consumed;
+                    }
+                } else if (ic.is_modal()) {
+                    if (ic.phase() == inventory_ui::InventoryPhase::SellReview) {
+                        if (in.cancel) ic.exit_sell_mode();
+                        else if (in.confirm) inv_cmd = ic.confirm_sell(st.bag_snap.epoch, st.bag_snap.ready, cat, stk,
+                                                                       st.bag_snap.favorites, in.now_sec);
+                        else if (in.up || in.down || std::fabs(in.mouse_wheel_y) > 0.001f) {
+                            ic.scroll_review((in.down || in.mouse_wheel_y < 0.f) ? 1 : -1, IL.review_list.visible_rows);
+                        }
+                    }
+                    cmd.kind = shell::CommandKind::Consumed;
+                } else {
+                    if (in.up || in.down || std::fabs(in.mouse_wheel_y) > 0.001f) {
+                        ic.select_row(ic.selected() + ((in.down || in.mouse_wheel_y < 0.f) ? 1 : -1), IL.list.visible_rows);
+                        cmd.kind = shell::CommandKind::Consumed;
+                    } else if (in.right || e.zoom_in) {
+                        ic.cycle_category(1);
+                        ic.rebuild(cat, stk, st.bag_snap.favorites, st.bag_snap.owner_names, ui::hub_english(),
+                                   IL.list.visible_rows, false);
+                        cmd.kind = shell::CommandKind::Consumed;
+                    } else if (e.zoom_out) {
+                        ic.cycle_category(-1);
+                        ic.rebuild(cat, stk, st.bag_snap.favorites, st.bag_snap.owner_names, ui::hub_english(),
+                                   IL.list.visible_rows, false);
+                        cmd.kind = shell::CommandKind::Consumed;
+                    } else if (in.action_y) {
+                        ic.cycle_filter();
+                        ic.rebuild(cat, stk, st.bag_snap.favorites, st.bag_snap.owner_names, ui::hub_english(),
+                                   IL.list.visible_rows, false);
+                        cmd.kind = shell::CommandKind::Consumed;
+                    } else if (e.toggle_hud_hide) {  // [U] cycles sort (same hotkey as legacy inventory)
+                        ic.cycle_sort();
+                        ic.rebuild(cat, stk, st.bag_snap.favorites, st.bag_snap.owner_names, ui::hub_english(),
+                                   IL.list.visible_rows, true);
+                        cmd.kind = shell::CommandKind::Consumed;
+                    } else if (in.action_x) {
+                        if (const uint32_t sid = ic.selected_item_id()) {
+                            inv_cmd = inventory_ui::InventoryCommand{inventory_ui::InventoryCommandKind::ToggleFavorite, sid, {}};
+                        }
+                        cmd.kind = shell::CommandKind::Consumed;
+                    } else if (in.confirm) {
+                        ic.toggle_sell_mark(ic.selected_item_id(), cat, stk, st.bag_snap.favorites);
+                        cmd.kind = shell::CommandKind::Consumed;
+                    } else if (in.cancel && ic.in_sell_flow()) {
+                        ic.exit_sell_mode();
+                        cmd.kind = shell::CommandKind::Consumed;
+                    }
+                }
+            }
+
+            // Route P5-5 Standalone Logos Section (Explicit edit boundary, OFF by default)
+            if (cmd.kind == shell::CommandKind::None && st.ctrl.active_section() == shell::Section::Logos &&
+                (st.ctrl.focus_zone() == shell::FocusZone::Content || st.logos_ctrl.is_modal() ||
+                 st.logos_gold_view.has_plan)) {
+                const auto LL = logos_ui::compute_logos_layout(L.workspace, sc, L.compact);
+                static const ::alvis::bag::Catalog kEmptyCat{};
+                static const ::alvis::bag::Holdings kEmptyStk{};
+                const auto& cat = st.bag_snap.catalog ? *st.bag_snap.catalog : kEmptyCat;
+                const auto& stk = st.bag_snap.stock ? *st.bag_snap.stock : kEmptyStk;
+                auto& lc = st.logos_ctrl;
+
+                auto toggle_boundary = [&]() {
+                    const bool next = !lc.edits_unlocked();
+                    lc.set_edits_unlocked(next);
+                    if (!next) logos::panel.cancel_edit();
+                    update_logos = true;
+                    logos_open_want = true;
+                    logos_edits_want = next;
+                };
+
+                if (in.action_y || (in.mouse_click && in.mouse_in_safe &&
+                                    ui::logic::point_in_rect(in.mouse_x, in.mouse_y, LL.boundary_toggle_btn))) {
+                    toggle_boundary();
+                    st.ctrl.set_focus_zone(shell::FocusZone::Content);
+                    cmd.kind = shell::CommandKind::Consumed;
+                } else if (!lc.is_modal() && !st.logos_gold_view.has_plan && in.mouse_click && in.mouse_in_safe) {
+                    for (int i = 0; i < logos_ui::kLogosSubTabCount; ++i) {
+                        if (ui::logic::point_in_rect(in.mouse_x, in.mouse_y, LL.subtab_pills[static_cast<size_t>(i)])) {
+                            lc.set_subtab(static_cast<logos_ui::LogosSubTab>(i));
+                            st.ctrl.set_focus_zone(shell::FocusZone::Content);
+                            cmd.kind = shell::CommandKind::Consumed;
+                            break;
+                        }
+                    }
+                }
+                if (cmd.kind == shell::CommandKind::None && !lc.is_modal() && !st.logos_gold_view.has_plan &&
+                    (e.zoom_in || e.zoom_out)) {
+                    lc.set_subtab(lc.subtab() == logos_ui::LogosSubTab::Gold ? logos_ui::LogosSubTab::Stacks
+                                                                             : logos_ui::LogosSubTab::Gold);
+                    cmd.kind = shell::CommandKind::Consumed;
+                }
+
+                if (cmd.kind == shell::CommandKind::None && lc.subtab() == logos_ui::LogosSubTab::Gold) {
+                    if (!lc.edits_unlocked()) {
+                        // Read-only boundary locked: consume attempts to edit safely without mutating anything.
+                        if (in.confirm) {
+                            lc.set_notice("Logos 修改边界已关闭，按 [Y] 显式开启后方可修改金币",
+                                          "Logos edit boundary is locked. Press [Y] to unlock.", true);
+                            cmd.kind = shell::CommandKind::Consumed;
+                        }
+                    } else {
+                        int hit = -1;
+                        if (in.mouse_click && in.mouse_in_safe) {
+                            for (int i = 0; i < 6; ++i) {
+                                if (ui::logic::point_in_rect(in.mouse_x, in.mouse_y, LL.gold_btns[static_cast<size_t>(i)])) {
+                                    hit = i;
+                                    break;
+                                }
+                            }
+                        }
+                        if (st.logos_gold_view.has_plan) {
+                            if (in.cancel || hit == 5) {
+                                logos::panel.cancel_edit();
+                            } else if (in.confirm || hit == 4) {
+                                logos_gold_confirm = true;
+                            }
+                            cmd.kind = shell::CommandKind::Consumed;
+                        } else {
+                            if (hit == 0) { logos::panel.step_digit(-1); cmd.kind = shell::CommandKind::Consumed; }
+                            else if (hit == 1 || in.right) { logos::panel.step_digit(1); cmd.kind = shell::CommandKind::Consumed; }
+                            else if (hit == 2 || in.down || in.mouse_wheel_y < -0.001f) { logos::panel.adjust_digit(-1); cmd.kind = shell::CommandKind::Consumed; }
+                            else if (hit == 3 || in.up || in.mouse_wheel_y > 0.001f) { logos::panel.adjust_digit(1); cmd.kind = shell::CommandKind::Consumed; }
+                            else if (hit == 4 || in.confirm) { logos::panel.preview_edit(false); cmd.kind = shell::CommandKind::Consumed; }
+                            else if (hit == 5 || in.action_x) { logos::panel.preview_edit(true); cmd.kind = shell::CommandKind::Consumed; }
+                        }
+                    }
+                } else if (cmd.kind == shell::CommandKind::None && lc.subtab() == logos_ui::LogosSubTab::Stacks) {
+                    const uint32_t sid = lc.selected_item_id();
+                    const uint32_t before = sid ? ::alvis::bag::lookup(stk, sid).count : 0u;
+                    const uint32_t cap = (sid && st.bag_snap.limits.contains(sid)) ? st.bag_snap.limits.at(sid) : 0u;
+
+                    if (in.mouse_click && in.mouse_in_safe) {
+                        bool handled = false;
+                        if (lc.stack_phase() == logos_ui::StackEditPhase::Review) {
+                            if (ui::logic::point_in_rect(in.mouse_x, in.mouse_y, LL.stack_confirm_btn)) {
+                                stack_cmd = lc.confirm_stack_plan(st.bag_snap.epoch, st.bag_snap.ready, stk, in.now_sec);
+                                handled = true;
+                            } else if (ui::logic::point_in_rect(in.mouse_x, in.mouse_y, LL.stack_undo_btn)) {
+                                lc.cancel_stack_review();
+                                handled = true;
+                            }
+                        } else if (lc.stack_phase() == logos_ui::StackEditPhase::Browse) {
+                            const int hit = LL.stacks_list.hit_row(in.mouse_x, in.mouse_y, lc.scroll_top(),
+                                                                   static_cast<int>(lc.stack_rows().size()));
+                            if (hit >= 0) {
+                                lc.select_stack_row(hit, LL.stacks_list.visible_rows, stk);
+                                handled = true;
+                            } else if (ui::logic::point_in_rect(in.mouse_x, in.mouse_y, LL.minus_btn)) {
+                                lc.adjust_target(-1, before, cap);
+                                handled = true;
+                            } else if (ui::logic::point_in_rect(in.mouse_x, in.mouse_y, LL.plus_btn)) {
+                                lc.adjust_target(1, before, cap);
+                                handled = true;
+                            } else if (ui::logic::point_in_rect(in.mouse_x, in.mouse_y, LL.step_btn)) {
+                                lc.cycle_step();
+                                handled = true;
+                            } else if (ui::logic::point_in_rect(in.mouse_x, in.mouse_y, LL.fill_cap_btn)) {
+                                lc.fill_to_native_cap(cap);
+                                handled = true;
+                            } else if (ui::logic::point_in_rect(in.mouse_x, in.mouse_y, LL.override_cap_btn)) {
+                                lc.toggle_override_cap(before, cap);
+                                handled = true;
+                            } else if (ui::logic::point_in_rect(in.mouse_x, in.mouse_y, LL.stack_confirm_btn)) {
+                                lc.stage_stack_preview(st.bag_snap.epoch, st.bag_snap.ready, cat, stk, cap, in.now_sec);
+                                handled = true;
+                            } else if (ui::logic::point_in_rect(in.mouse_x, in.mouse_y, LL.stack_undo_btn)) {
+                                lc.stage_stack_undo(st.bag_snap.epoch, st.bag_snap.ready, stk, in.now_sec);
+                                handled = true;
+                            }
+                        }
+                        if (handled) {
+                            st.ctrl.set_focus_zone(shell::FocusZone::Content);
+                            cmd.kind = shell::CommandKind::Consumed;
+                        }
+                    } else if (lc.stack_phase() == logos_ui::StackEditPhase::Review) {
+                        if (in.cancel) lc.cancel_stack_review();
+                        else if (in.confirm) stack_cmd = lc.confirm_stack_plan(st.bag_snap.epoch, st.bag_snap.ready, stk, in.now_sec);
+                        cmd.kind = shell::CommandKind::Consumed;
+                    } else {
+                        if (in.up || in.down || std::fabs(in.mouse_wheel_y) > 0.001f) {
+                            lc.select_stack_row(lc.selected_stack_row() + ((in.down || in.mouse_wheel_y < 0.f) ? 1 : -1),
+                                                LL.stacks_list.visible_rows, stk);
+                            cmd.kind = shell::CommandKind::Consumed;
+                        } else if (in.right) {
+                            lc.adjust_target(1, before, cap);
+                            cmd.kind = shell::CommandKind::Consumed;
+                        } else if (in.confirm) {
+                            lc.stage_stack_preview(st.bag_snap.epoch, st.bag_snap.ready, cat, stk, cap, in.now_sec);
+                            cmd.kind = shell::CommandKind::Consumed;
+                        } else if (in.action_x) {
+                            lc.stage_stack_undo(st.bag_snap.epoch, st.bag_snap.ready, stk, in.now_sec);
+                            cmd.kind = shell::CommandKind::Consumed;
+                        }
+                    }
+                }
+            }
+
             // Fall back to shared ShellController (left rail, F2 return, language, Formation list scroll/filter).
             if (cmd.kind == shell::CommandKind::None) {
                 const auto filter = static_cast<shell::PartyFilter>(
@@ -1496,19 +2444,73 @@ void register_shell_module() {
                         : 0;
                 const auto prev_sec = st.ctrl.active_section();
                 cmd = st.ctrl.handle_input(in, L, in_party ? G_party : G_full, sc, total_rows, shell::kPartyFilterCount);
+                // Migrated sections no longer jump to legacy F2 tabs on accidental Confirm.
+                if (cmd.kind == shell::CommandKind::JumpLegacyModule) {
+                    cmd.kind = shell::CommandKind::Consumed;
+                    cmd.module_id = nullptr;
+                }
                 if (st.ctrl.active_section() != prev_sec) {
                     st.swap.on_leave_page();
                     st.blade_edit.on_leave_page();
                     st.char_ctrl.on_leave_section();
+                    st.party_presets_ctrl.on_leave_section();
+                    st.loadout_ctrl.cancel();
+                    st.inv_ctrl.on_leave_section();
+                    if (prev_sec == shell::Section::Logos) {
+                        st.logos_ctrl.set_edits_unlocked(false);
+                        st.logos_ctrl.on_leave_section();
+                    }
+                    const auto next_sec = st.ctrl.active_section();
+                    if (prev_sec == shell::Section::FittingRoom && st.embedded_fitting_open) {
+                        st.embedded_fitting_open = false;
+                        toggle_embedded_fitting = true;
+                        embedded_fitting_want_open = false;
+                    } else if (next_sec == shell::Section::FittingRoom) {
+                        release_alvis_studio_locked(st);
+                        st.embedded_fitting_open = true;
+                        toggle_embedded_fitting = true;
+                        embedded_fitting_want_open = true;
+                        fitting_target_id = st.fitting_target_char_id;
+                        fitting_target_driver = st.fitting_target_is_driver;
+                        // Jump straight into Fitting Room workspace on click/enter!
+                        if (in.mouse_click) st.ctrl.set_focus_zone(shell::FocusZone::Content);
+                    }
                     update_bridge = true;
-                    bridge_active = (st.ctrl.active_section() == shell::Section::Party ||
-                                     st.ctrl.active_section() == shell::Section::Character) ||
-                                    st.swap.is_pending() || st.blade_edit.is_pending();
-                    if (st.ctrl.active_section() == shell::Section::Character) {
+                    bridge_presets = (next_sec == shell::Section::Presets &&
+                                      st.presets_subtab == presets_ui::PresetsSubTab::PartyPresets) ||
+                                     st.party_presets_ctrl.is_running();
+                    bridge_active = (next_sec == shell::Section::Party || next_sec == shell::Section::Character ||
+                                     next_sec == shell::Section::Presets) ||
+                                    st.swap.is_pending() || st.blade_edit.is_pending() ||
+                                    st.party_presets_ctrl.is_running();
+                    update_bag = true;
+                    bag_active = (next_sec == shell::Section::Character || next_sec == shell::Section::Presets ||
+                                  next_sec == shell::Section::Inventory || next_sec == shell::Section::Logos);
+                    update_typing = true;
+                    typing_active = false;
+                    update_logos = true;
+                    logos_open_want = (next_sec == shell::Section::Logos);
+                    logos_edits_want = (next_sec == shell::Section::Logos && st.logos_ctrl.edits_unlocked());
+                    if (next_sec == shell::Section::Character) {
                         st.gear_snap = xc2::inventory::gear_snapshot();
                         rebuild_character_data_locked(st, guide::shared_codex_store());
                     }
                 }
+            }
+
+            if (char_action && char_action->kind == character_ui::CharacterCommandKind::OpenFittingRoom) {
+                // Zero-hop in-place switch to embedded Fitting Room locked to this Driver/Blade!
+                fitting_target_id = char_action->is_driver ? char_action->driver_id : char_action->blade_id;
+                fitting_target_driver = char_action->is_driver;
+                st.fitting_target_char_id = fitting_target_id;
+                st.fitting_target_is_driver = fitting_target_driver;
+                release_alvis_studio_locked(st);
+                st.ctrl.select_section(shell::Section::FittingRoom);
+                st.ctrl.set_focus_zone(shell::FocusZone::Content);
+                st.embedded_fitting_open = true;
+                toggle_embedded_fitting = true;
+                embedded_fitting_want_open = true;
+                char_action.reset();
             }
 
             if (char_action && char_action->kind == character_ui::CharacterCommandKind::OpenBladeSwap) {
@@ -1521,6 +2523,7 @@ void register_shell_module() {
                 char_action.reset();
                 update_bridge = true;
                 bridge_active = true;
+                bridge_presets = st.party_presets_ctrl.is_running();
             }
 
             const auto& store = guide::shared_codex_store();
@@ -1534,13 +2537,132 @@ void register_shell_module() {
             }
         }
 
+        if (update_typing) xc2::inventory::shell_bag_set_typing(typing_active);
+        if (update_bag) xc2::inventory::shell_bag_open(bag_active);
+        if (update_logos) sync_logos_boundary(logos_open_want, logos_edits_want);
+        if (update_bridge) sync_status_bridge(bridge_active, bridge_presets);
+
+        if (toggle_embedded_fitting) {
+            guide::open_embedded_fitting_room(embedded_fitting_want_open, fitting_target_id, fitting_target_driver,
+                                              /*discard_draft_on_close=*/false);
+            return true;
+        }
+
+        if (logos_gold_confirm) {
+            logos::panel.confirm_edit([] { return xc2::inventory::shell_run_backup(); });
+            return true;
+        }
+
+        if (stack_cmd && (stack_cmd->kind == logos_ui::StackEditCommand::Kind::SubmitPlan ||
+                          stack_cmd->kind == logos_ui::StackEditCommand::Kind::SubmitUndo)) {
+            const bool is_undo = (stack_cmd->kind == logos_ui::StackEditCommand::Kind::SubmitUndo);
+            const bool ok = xc2::inventory::shell_bag_submit_stack_edit(stack_cmd->plan, is_undo);
+            auto& st = mod();
+            std::lock_guard<std::mutex> lock(st.mu);
+            if (ok) {
+                st.pending_stack_plan = stack_cmd->plan;
+                st.pending_stack_is_undo = is_undo;
+            } else {
+                st.logos_ctrl.note_stack_result(false, is_undo, stack_cmd->plan);
+            }
+            return true;
+        }
+
+        if (inv_cmd) {
+            if (inv_cmd->kind == inventory_ui::InventoryCommandKind::ToggleFavorite) {
+                xc2::inventory::shell_bag_toggle_favorite(inv_cmd->item_id);
+                return true;
+            }
+            if (inv_cmd->kind == inventory_ui::InventoryCommandKind::SubmitBulkSell) {
+                const bool ok = xc2::inventory::shell_bag_submit_sell(inv_cmd->sell_plan);
+                if (!ok) {
+                    auto& st = mod();
+                    std::lock_guard<std::mutex> lock(st.mu);
+                    st.inv_ctrl.exit_sell_mode();
+                    st.inv_ctrl.set_notice("批量清仓未提交：备份失败或实时状态已变化",
+                                           "Bulk sell not submitted: backup failed or live state changed.", true);
+                }
+                return true;
+            }
+        }
+
+        if (loadout_cmd) {
+            using K = presets_ui::LoadoutCommand::Kind;
+            if (loadout_cmd->kind == K::SaveNew || loadout_cmd->kind == K::OverwriteSelected) {
+                const bool ok = xc2::inventory::shell_bag_save_loadout(loadout_cmd->kind == K::OverwriteSelected,
+                                                                       loadout_cmd->preset_index);
+                auto& st = mod();
+                std::lock_guard<std::mutex> lock(st.mu);
+                st.loadout_ctrl.set_notice(ok ? "已保存全队装备快照" : "保存失败（最多 12 组或装备未就绪）",
+                                           ok ? "Saved team equipment loadout snapshot."
+                                              : "Save failed (12-slot cap or gear unavailable).",
+                                           !ok);
+                return true;
+            }
+            if (loadout_cmd->kind == K::DeleteSelected) {
+                const bool ok = xc2::inventory::shell_bag_delete_loadout(loadout_cmd->preset_index);
+                auto& st = mod();
+                std::lock_guard<std::mutex> lock(st.mu);
+                st.loadout_ctrl.set_notice(ok ? "已删除所选全队装备快照" : "删除失败",
+                                           ok ? "Deleted team equipment loadout." : "Delete failed.", !ok);
+                return true;
+            }
+            if (loadout_cmd->kind == K::SubmitApply || loadout_cmd->kind == K::SubmitUndo) {
+                const bool is_undo = (loadout_cmd->kind == K::SubmitUndo);
+                const bool ok = xc2::inventory::shell_bag_submit_loadout(loadout_cmd->plan, is_undo,
+                                                                         loadout_cmd->undo_snapshot);
+                if (!ok) {
+                    auto& st = mod();
+                    std::lock_guard<std::mutex> lock(st.mu);
+                    st.loadout_ctrl.cancel();
+                    st.loadout_ctrl.set_notice("装备快照未提交：备份失败或实时状态已变化",
+                                               "Loadout not submitted: backup failed or live state changed.", true);
+                }
+                return true;
+            }
+        }
+
+        if (preset_cmd) {
+            using K = presets_ui::PartyPresetCommandKind;
+            if (preset_cmd->kind == K::CancelRunning) {
+                xc2::inventory::cancel_restore();
+                return true;
+            }
+            if (preset_cmd->kind == K::ApplyLookOnly) {
+                auto& st = mod();
+                std::lock_guard<std::mutex> lock(st.mu);
+                st.party_presets_ctrl.note_submit_started(formation::Result::Applied, 0);
+                finish_preset_look_locked(st, guide::shared_codex_store());
+                return true;
+            }
+            if (preset_cmd->kind == K::SubmitRestore || preset_cmd->kind == K::SubmitConsumables) {
+                party_presets::Restore plan_copy;
+                {
+                    auto& st = mod();
+                    std::lock_guard<std::mutex> lock(st.mu);
+                    plan_copy = st.party_presets_ctrl.plan();
+                }
+                const auto prog = xc2::inventory::submit_restore(plan_copy, preset_cmd->allow_consumption);
+                auto& st = mod();
+                std::lock_guard<std::mutex> lock(st.mu);
+                st.party_presets_ctrl.note_submit_started(prog.result, prog.completed);
+                if (prog.result != formation::Result::Pending) {
+                    finish_preset_look_locked(st, guide::shared_codex_store());
+                }
+                return true;
+            }
+        }
+
         if (char_action) {
             if (char_action->kind == character_ui::CharacterCommandKind::OpenFittingRoom) {
+                const uint16_t tid = char_action->is_driver ? char_action->driver_id : char_action->blade_id;
+                const bool is_drv = char_action->is_driver;
                 {
                     auto& st = mod();
                     std::lock_guard<std::mutex> lock(st.mu);
                     release_alvis_studio_locked(st);
                 }
+                if (tid) guide::focus_fitting_room_target(tid, is_drv);
                 ui::switch_hub_module("wardrobe");
                 return true;
             }
@@ -1605,7 +2727,6 @@ void register_shell_module() {
             st.field_state.jump_failed = !opened;
             return true;
         }
-        if (update_bridge) sync_status_bridge(bridge_active);
 
         if (cmd.kind == shell::CommandKind::ReturnToF2) {
             ui::return_to_hub_shell();
@@ -1625,6 +2746,39 @@ void register_shell_module() {
         auto& st = mod();
         std::lock_guard<std::mutex> lock(st.mu);
         const auto& store = guide::shared_codex_store();
+
+        presets_ui::PresetsViewData pdata{};
+        pdata.subtab = st.presets_subtab;
+        pdata.party_ctrl = &st.party_presets_ctrl;
+        pdata.party_gate = &st.party_presets_gate;
+        pdata.loadout_ctrl = &st.loadout_ctrl;
+        pdata.loadouts = &st.bag_snap.presets;
+        pdata.equipped_slots = st.bag_snap.equipped_slots.get();
+        pdata.catalog = st.bag_snap.catalog.get();
+        pdata.stock = st.bag_snap.stock.get();
+        pdata.undo_loadout = &st.bag_snap.undo_loadout;
+        pdata.loadout_ready = st.bag_snap.ready;
+        pdata.loadout_epoch = st.bag_snap.epoch;
+
+        inventory_ui::InventoryViewData idata{};
+        idata.ctrl = &st.inv_ctrl;
+        idata.catalog = st.bag_snap.catalog.get();
+        idata.stock = st.bag_snap.stock.get();
+        idata.favorites = &st.bag_snap.favorites;
+        idata.gold = st.bag_snap.gold;
+        idata.ready = st.bag_snap.ready;
+        idata.catalog_ready = st.bag_snap.catalog_ready;
+        idata.epoch = st.bag_snap.epoch;
+
+        logos_ui::LogosViewData ldata{};
+        ldata.ctrl = &st.logos_ctrl;
+        ldata.gold = st.logos_gold_view;
+        ldata.catalog = st.bag_snap.catalog.get();
+        ldata.stock = st.bag_snap.stock.get();
+        ldata.limits = &st.bag_snap.limits;
+        ldata.bag_ready = st.bag_snap.ready;
+        ldata.bag_epoch = st.bag_snap.epoch;
+
         ShellRenderBundle bundle{};
         bundle.swap = &st.swap;
         bundle.party_gate = &st.live_gate;
@@ -1642,6 +2796,11 @@ void register_shell_module() {
         bundle.field_links = &st.field_links;
         bundle.char_ctrl = &st.char_ctrl;
         bundle.char_data = &st.char_data;
+        bundle.presets_data = &pdata;
+        bundle.inventory_data = &idata;
+        bundle.logos_data = &ldata;
+        bundle.fitting_embedded = st.embedded_fitting_open;
+        bundle.fitting_pure_view = st.embedded_fitting_open && guide::embedded_fitting_room_pure_view();
         bundle.blade_studio_tex = st.blade_studio_tex;
         bundle.now_sec = st.last_now_sec;
         draw_shell_frame(c, safe_rect, alpha, st.ctrl, st.party_vm, ui::hub_english(), &bundle);
@@ -1650,6 +2809,7 @@ void register_shell_module() {
 }
 
 void shutdown_shell() {
+    bool close_fitting = false;
     {
         auto& s = mod();
         std::lock_guard<std::mutex> lk(s.mu);
@@ -1658,10 +2818,21 @@ void shutdown_shell() {
         s.swap.on_leave_page();
         s.blade_edit.on_leave_page();
         s.char_ctrl.on_leave_section();
+        s.party_presets_ctrl.on_leave_section();
+        s.loadout_ctrl.cancel();
+        s.inv_ctrl.on_leave_section();
+        s.logos_ctrl.set_edits_unlocked(false);
+        s.logos_ctrl.on_leave_section();
         release_alvis_studio_locked(s);
+        close_fitting = s.embedded_fitting_open;
+        s.embedded_fitting_open = false;
         s.backdrop.release();
     }
-    sync_status_bridge(false);
+    if (close_fitting) guide::open_embedded_fitting_room(false, 0, true, /*discard_draft_on_close=*/true);
+    xc2::inventory::shell_bag_set_typing(false);
+    xc2::inventory::shell_bag_open(false);
+    sync_logos_boundary(false, false);
+    sync_status_bridge(false, false);
 }
 
 }  // namespace xc2::alvis

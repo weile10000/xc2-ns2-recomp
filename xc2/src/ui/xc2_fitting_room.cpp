@@ -890,7 +890,7 @@ struct WardrobeLayout {
     int visible_rows = 8;
     float s_cached = 1.f;
 
-    WardrobeLayout(Rect r, float s) : s_cached(s) {
+    WardrobeLayout(Rect r, float s, bool embedded = false) : s_cached(s) {
         const float top_h = 32.f * s;
         // Cap left roster width so Expanded Fullscreen mode gives all extra width to the 3D StudioViewport.
         const float lw = std::min(r.w * 0.31f, 360.f * s);
@@ -903,9 +903,15 @@ struct WardrobeLayout {
         const float dx = r.x + lw + 14.f * s;
         const float dw = r.w - lw - 14.f * s;
         free_view_btn = {r.x + r.w - 156.f * s, r.y, 156.f * s, top_h};
-        gear_btn = {free_view_btn.x - 142.f * s - 6.f * s, r.y, 142.f * s, top_h};
-        status_btn = {gear_btn.x - 86.f * s - 6.f * s, r.y, 86.f * s, top_h};
-        state_banner = {dx, r.y, std::max(80.f * s, status_btn.x - dx - 8.f * s), top_h};
+        if (embedded) {
+            gear_btn = {};
+            status_btn = {};
+            state_banner = {dx, r.y, std::max(80.f * s, free_view_btn.x - dx - 8.f * s), top_h};
+        } else {
+            gear_btn = {free_view_btn.x - 142.f * s - 6.f * s, r.y, 142.f * s, top_h};
+            status_btn = {gear_btn.x - 86.f * s - 6.f * s, r.y, 86.f * s, top_h};
+            state_banner = {dx, r.y, std::max(80.f * s, status_btn.x - dx - 8.f * s), top_h};
+        }
 
         const float body_y = r.y + top_h + 10.f * s;
         const float body_h = r.h - top_h - 10.f * s;
@@ -4738,6 +4744,7 @@ struct StandaloneWardrobePanel {
         std::lock_guard guard(mu);
         auto &store = shared_codex_store();
         auto &vp = ui::shared_studio_viewport();
+        embedded_in_alvis = false;
         active = value;
         if (!value) {
             library = {};
@@ -4764,7 +4771,51 @@ struct StandaloneWardrobePanel {
         session_initialized = false;
         rebuild_roster();
         focus_current_character(true);
+        apply_pending_handoff_target();
     }
+
+    void opened_embedded(bool value, uint16_t focus_char_id, bool is_driver, bool discard_draft) {
+        std::lock_guard guard(mu);
+        auto &store = shared_codex_store();
+        auto &vp = ui::shared_studio_viewport();
+        if (!value) {
+            active = false;
+            embedded_in_alvis = false;
+            library = {};
+            blade_page = {};
+            reset_picker();
+            if (gear_drawer_was_open) {
+                xc2::inventory::close_gear_drawer();
+                gear_drawer_was_open = false;
+            }
+            preview_owner = preview_weapon = 0;
+            if (discard_draft) {
+                session.cancel_preview();
+                session_initialized = false;
+            }
+            vp.release(ui::studio_logic::ViewportOwner::FittingRoom);
+            return;
+        }
+        embedded_in_alvis = true;
+        active = true;
+        vp.acquire(ui::studio_logic::ViewportOwner::FittingRoom, /*default_anim_bar_expanded=*/false);
+        store.ensure_loading();
+        store.poll_and_refresh(true);
+        seen_data_rev = store.data_rev;
+        seen_state_rev = store.state_rev;
+        const bool preserve_draft = session_initialized && session.team_draft.dirty();
+        if (!preserve_draft) {
+            user_picked_tab = false;
+            session_initialized = false;
+        }
+        rebuild_roster();
+        focus_current_character(!preserve_draft);
+        if (focus_char_id) {
+            select_character_by_id(focus_char_id, is_driver);
+        }
+    }
+
+    void apply_pending_handoff_target();
 
     void tick(float dt_sec) {
         std::lock_guard guard(mu);
@@ -4777,8 +4828,10 @@ struct StandaloneWardrobePanel {
         const bool editing_status = status_open() &&
             (status_tab == 2 || status_tab == 3 || status_tab == 4 || (status_tab == 1 && session.target.is_driver()));
         if ((!status_open() || status_tab != 3) && lineup.result != PartyResult::Pending) lineup = {};
-        const bool presets_open_now = status_open() && status_tab==7;
-        xc2::inventory::status_active(editing_status || presets_open_now,presets_open_now);
+        const bool presets_open_now = !embedded_in_alvis && status_open() && status_tab == 7;
+        if (!embedded_in_alvis) {
+            xc2::inventory::status_active(editing_status || presets_open_now, presets_open_now);
+        }
         if (!editing_status) {
             reset_picker();
             choice_key.reset();
@@ -4860,7 +4913,7 @@ struct StandaloneWardrobePanel {
         if (!active) return false;
         auto &store = shared_codex_store();
         auto &vp = ui::shared_studio_viewport();
-        WardrobeLayout w(r, s);
+        WardrobeLayout w(r, s, embedded_in_alvis);
 
         if (library.renaming || session.editing_name) {
             if (e.cancel) {
@@ -4941,7 +4994,7 @@ struct StandaloneWardrobePanel {
         }
 
         // Top filter tabs, Status / Gear drawers & Free View toggle
-        if (hit_click(e, w.status_btn)) {
+        if (!embedded_in_alvis && hit_click(e, w.status_btn)) {
             session.pending = -1;
             if (gear_drawer_was_open) {
                 xc2::inventory::close_gear_drawer();
@@ -4952,7 +5005,7 @@ struct StandaloneWardrobePanel {
             vp.toggle_drawer(Drawer::FittingStatus);
             return false;
         }
-        if (hit_click(e, w.gear_btn)) {
+        if (!embedded_in_alvis && hit_click(e, w.gear_btn)) {
             session.pending = -1;
             vp.toggle_drawer(Drawer::FittingGear);
             if (gear_open()) {
@@ -5100,7 +5153,7 @@ struct StandaloneWardrobePanel {
         const auto s = c.scale;
         auto &store = shared_codex_store();
         auto &vp = ui::shared_studio_viewport();
-        WardrobeLayout w(r, s);
+        WardrobeLayout w(r, s, embedded_in_alvis);
         const bool en = ui::hub_english();
 
         const auto *cur = current_item();
@@ -5159,8 +5212,10 @@ struct StandaloneWardrobePanel {
             ui::sdf::label(c, w.state_banner.x + 10.f * s, w.state_banner.y + (w.state_banner.h - 14.f * s) * 0.5f,
                            12.f, bcol, btxt, w.state_banner.w - 20.f * s);
         }
-        ui::sdf::mini_pill(c, w.status_btn, tr("状态", "Status"), status_open(), alpha);
-        ui::sdf::mini_pill(c, w.gear_btn, tr("装备与快照", "Gear & Sets"), gear_open(), alpha);
+        if (!embedded_in_alvis) {
+            ui::sdf::mini_pill(c, w.status_btn, tr("状态", "Status"), status_open(), alpha);
+            ui::sdf::mini_pill(c, w.gear_btn, tr("装备与快照", "Gear & Sets"), gear_open(), alpha);
+        }
         draw_free_view_pill(c, w.free_view_btn, store.free_view, s, alpha);
 
         if (!store.loaded) {
@@ -5433,12 +5488,121 @@ struct StandaloneWardrobePanel {
             rline(10, tr("最多 16 字符 · [B/Esc] 取消", "Max 16 chars · [B/Esc] Cancel"), kDim);
         }
     }
+    bool embedded_in_alvis = false;
+    std::mutex handoff_mu;
+    uint16_t pending_target_id = 0;
+    bool pending_target_driver = true;
+    bool has_pending_target = false;
 };
+
+std::mutex g_wardrobe_handoff_mu;
+std::weak_ptr<StandaloneWardrobePanel> g_wardrobe_panel;
+uint16_t g_pending_handoff_id = 0;
+bool g_pending_handoff_driver = true;
+bool g_has_pending_handoff = false;
+
+void StandaloneWardrobePanel::apply_pending_handoff_target() {
+    uint16_t tid = 0;
+    bool is_drv = true;
+    {
+        std::lock_guard lk(g_wardrobe_handoff_mu);
+        if (!g_has_pending_handoff) return;
+        tid = g_pending_handoff_id;
+        is_drv = g_pending_handoff_driver;
+        g_has_pending_handoff = false;
+    }
+    if (tid) {
+        select_character_by_id(tid, is_drv);
+    }
+}
 
 }  // namespace
 
+void focus_fitting_room_target(uint16_t char_id, bool is_driver) {
+    std::lock_guard lk(g_wardrobe_handoff_mu);
+    g_pending_handoff_id = char_id;
+    g_pending_handoff_driver = is_driver;
+    g_has_pending_handoff = (char_id != 0);
+}
+
+FittingRoomSummary fitting_room_summary() {
+    FittingRoomSummary out{};
+    std::shared_ptr<StandaloneWardrobePanel> panel;
+    {
+        std::lock_guard lk(g_wardrobe_handoff_mu);
+        panel = g_wardrobe_panel.lock();
+    }
+    const auto &store = shared_codex_store();
+    out.loaded = store.loaded;
+    if (!panel) return out;
+    std::lock_guard guard(panel->mu);
+    out.draft_dirty = panel->session.team_draft.dirty();
+    out.pending_draft_count = static_cast<int>(panel->session.team_draft.build_apply_changes().size());
+    const auto live_look = fitting::active_look(panel->session.capture_team(store));
+    out.active_transmog_count = static_cast<int>(live_look.size());
+    if (panel->session.target.valid) {
+        out.focused_is_driver = panel->session.target.is_driver();
+        if (const auto *dr = panel->session.driver_entry(store)) out.focused_char_id = static_cast<uint16_t>(dr->id);
+        else if (const auto *bl = panel->session.blade_entry(store)) out.focused_char_id = static_cast<uint16_t>(bl->id);
+    }
+    return out;
+}
+
+void open_embedded_fitting_room(bool open, uint16_t focus_char_id, bool is_driver, bool discard_draft_on_close) {
+    std::shared_ptr<StandaloneWardrobePanel> panel;
+    {
+        std::lock_guard lk(g_wardrobe_handoff_mu);
+        panel = g_wardrobe_panel.lock();
+    }
+    if (!panel) return;
+    panel->opened_embedded(open, focus_char_id, is_driver, discard_draft_on_close);
+}
+
+void tick_embedded_fitting_room(float dt_sec) {
+    std::shared_ptr<StandaloneWardrobePanel> panel;
+    {
+        std::lock_guard lk(g_wardrobe_handoff_mu);
+        panel = g_wardrobe_panel.lock();
+    }
+    if (!panel) return;
+    panel->tick(dt_sec);
+}
+
+bool input_embedded_fitting_room(const ui::HubInputEvent &e, nxrt::gfx::RectF rect, float scale,
+                                 bool *out_consumed_cancel) {
+    std::shared_ptr<StandaloneWardrobePanel> panel;
+    {
+        std::lock_guard lk(g_wardrobe_handoff_mu);
+        panel = g_wardrobe_panel.lock();
+    }
+    if (!panel) return false;
+    const bool consumed_cancel = panel->input(e, rect, scale);
+    if (out_consumed_cancel) *out_consumed_cancel = consumed_cancel;
+    return true;
+}
+
+void draw_embedded_fitting_room(const nxrt::gfx::CanvasBuildCtx &c, nxrt::gfx::RectF rect, float alpha) {
+    std::shared_ptr<StandaloneWardrobePanel> panel;
+    {
+        std::lock_guard lk(g_wardrobe_handoff_mu);
+        panel = g_wardrobe_panel.lock();
+    }
+    if (!panel) return;
+    std::lock_guard guard(panel->mu);
+    panel->draw(c, rect, alpha);
+}
+
+bool embedded_fitting_room_pure_view() {
+    auto &vp = ui::shared_studio_viewport();
+    return vp.is_owned_by(ui::studio_logic::ViewportOwner::FittingRoom) && vp.pure_view();
+}
+
 void register_fitting_room_module() {
     auto p = std::make_shared<StandaloneWardrobePanel>();
+    {
+        std::lock_guard lk(g_wardrobe_handoff_mu);
+        g_wardrobe_panel = p;
+    }
     ui::HubModuleDesc d{};
     d.id = "wardrobe";
     d.title = "试衣间";

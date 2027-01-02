@@ -60,4 +60,38 @@ struct GearCatalogSnapshot {
 };
 GearCatalogSnapshot gear_snapshot();
 bool submit_single_gear_slot(uint32_t owner_id, bool is_driver, uint8_t slot_idx, uint32_t target_item_id);
+
+// Narrow shared bridge for Alvis P5 Presets / Inventory / Logos sections (reuses single catalog,
+// rolling disk backup, native queues, favorites & loadout persistence without duplicating state).
+struct ShellBagSnapshot {
+    bool ready = false;
+    bool catalog_ready = false;
+    bool pending = false;
+    uint64_t epoch = 0;
+    uint32_t gold = 0;
+    int last_result = 0;  // 0=None, 1=Applied/Sold/Saved, 2=Undone, 3=Failed/Stale
+    std::shared_ptr<const ::alvis::bag::Catalog> catalog;
+    std::shared_ptr<const ::alvis::bag::Holdings> stock;
+    std::shared_ptr<const std::vector<::alvis::loadout::EquippedSlot>> equipped_slots;
+    std::map<uint32_t, std::string> owner_names;
+    ::alvis::bag::Selection favorites;
+    std::vector<::alvis::loadout::Preset> presets;
+    std::optional<::alvis::loadout::Preset> undo_loadout;
+    std::map<uint32_t, uint32_t> limits;
+};
+
+void shell_bag_open(bool active);
+ShellBagSnapshot shell_bag_snapshot();
+void shell_bag_set_typing(bool typing);
+std::string shell_bag_take_keys();
+void shell_bag_set_interest(const ::alvis::bag::Selection &ids);
+void shell_bag_toggle_favorite(uint32_t item_id);
+bool shell_bag_submit_sell(const ::alvis::bag::SellPlan &plan);
+bool shell_bag_save_loadout(bool overwrite, int idx);
+bool shell_bag_delete_loadout(int idx);
+bool shell_bag_submit_loadout(const ::alvis::loadout::ApplyPlan &plan, bool is_undo,
+                              std::optional<::alvis::loadout::Preset> undo_snap);
+bool shell_bag_submit_stack_edit(const ::alvis::bag::Plan &plan, bool is_undo);
+bool shell_run_backup();
+std::filesystem::path shell_save_codex_dir();
 } // namespace xc2::inventory
